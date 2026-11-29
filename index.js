@@ -208,6 +208,7 @@ import { proposalResponse } from './lib/proposal-response.js'
 import { createProposalSnapshot } from './lib/proposal-snapshot.js'
 import { resolveProposalTarget } from './lib/proposal-target.js'
 import { normalizeProposalInput } from './lib/proposal-input.js'
+import { createProposalTicket } from './lib/proposal-ticket.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3401,10 +3402,15 @@ export function apply(ctx, config) {
           stopPct: plan.riskPct,
         })
 
-        const ticket = createTicket({
+        const { ticket } = createProposalTicket({
+          createTicket,
+          rememberOrder,
+          audit,
+          auditFile,
+          settings,
           role,
-          pipeline: pipeline.id,
-          fields: check.order,
+          pipeline,
+          order: check.order,
           thesis: args.thesis,
           snapshot,
           confidence: {
@@ -3413,41 +3419,13 @@ export function apply(ctx, config) {
             cap: effectiveCap,
             clamped: info.resolved.clamped === true,
           },
-          evidenceIds: Array.isArray(args.evidenceIds) ? args.evidenceIds : [],
+          evidenceIds: args.evidenceIds,
           book,
           evidenceSnapshot: info.snapshot,
-          // The mode is signed into the ticket: an approval made in paper must not
-          // turn into a live order when the plugin is switched over.
           mode,
-          ttlMs: settings.proposalTtlMs,
-        })
-        // Reserve the duplicate-order fingerprint now, not after placement: two
-        // proposals of the same order used to both pass validate and both fill.
-        rememberOrder({ fingerprint: check.order.fingerprint, ticketId: ticket.id })
-        audit(auditFile, {
-          event: 'ticket.proposed',
-          ticketId: ticket.id,
-          role,
-          request: check.order,
-          snapshot,
-          confidence: effectiveConfidence,
-          evidenceIds: ticket.evidence.evidenceIds,
-          sizing: sizing?.ok
-            ? {
-                p: sizing.p,
-                rewardRisk: sizing.b,
-                edge: sizing.edge,
-                kelly: sizing.raw,
-                recommendedFraction: sizing.recommendedFraction,
-                suggestedNotional: sizing.suggestedNotional,
-                orderNotional: sizing.orderNotional,
-                verdict: sizing.verdict,
-                source: plan.source,
-              }
-            : null,
-          pipeline: pipeline.id,
-          crew: crewCheck.crew ? crewCheck.crew.id : null,
-          book: book || 'live-or-paper',
+          sizing,
+          plan,
+          crewCheck,
         })
         if (idemKey) idempotency.remember(idemKey, { ticketId: ticket.id, fingerprint: idemFingerprint })
         return proposalResponse({
