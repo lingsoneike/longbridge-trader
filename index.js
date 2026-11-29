@@ -197,6 +197,8 @@ import { ticketBlockMessage, ticketVenues, tokenAudienceMessage } from './lib/ti
 import { staleQuoteMessage, priceDriftMessage } from './lib/exec-price.js'
 import { createExecVenue } from './lib/exec-venue.js'
 import { createExecContext } from './lib/exec-context.js'
+import { createDriftGuard } from './lib/exec-drift.js'
+import { createExecRecheck } from './lib/exec-recheck.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3046,6 +3048,22 @@ export function apply(ctx, config) {
     settings,
     num,
   })
+  const enforceDrift = createDriftGuard({ consumeTicket, burnJournal, persistState, priceDriftMessage, price, pct })
+  const recheckExecution = createExecRecheck({
+    validateOrder,
+    settings,
+    dailyCount,
+    dailyNotionalToday,
+    hashNonce,
+    poolLabelFor,
+    marketOf,
+    sessionState,
+    sessionNow,
+    currencyOfSymbol,
+    recentOrders,
+    now: Date.now,
+  })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -3624,80 +3642,29 @@ export function apply(ctx, config) {
           ticketId,
         })
         const { quote, allowance, liveHeld, riskReducing, snapshotPrice, livePrice, hasSnapshot, hasLive } = ctx
-        if (liveLike) {
-          if (exec?.signal?.aborted) throw new Error('调用已取消，未提交订单。')
-          const execCurrency = pending.fields.currency || currencyOfSymbol(pending.fields.symbol)
-          const checked = validateOrder(
-            { ...pending.fields, confirm: brokerVenue ? undefined : args.confirm },
-            {
-              config: settings,
-              mode: 'live',
-              checkConfirm: !brokerVenue,
-              dailyCount: dailyCount(execCurrency),
-              dailyNotional: dailyNotionalToday(execCurrency),
-              // The confirmation is the ticket's own nonce: minted at proposal,
-              // covered by the signature, single use. Only its HMAC is on the
-              // ticket, so the tool path cannot read the code out of state.json.
-              confirmNonceHash: pending.nonceHash,
-              confirmInputHash: hashNonce(args.confirm),
-              quote,
-              recentOrders,
-              ignoreTicketId: ticketId,
-              poolAvailable: allowance.available,
-              poolLabel: poolLabelFor(pending.role, allowance.currency),
-              now: Date.now(),
-              session: sessionState(marketOf(pending.fields.symbol), sessionNow(), { holidays: settings.marketHolidays }),
-              holidays: settings.marketHolidays,
-              reduceRisk: riskReducing,
-              unlimited: shadowBroker ? true : !enforceLimits,
-            },
-          )
-          if (!checked.ok) throw new Error(`[${checked.code}] ${checked.message}`)
-
-          // Burn only after the confirmation passed: otherwise an unauthenticated
-          // caller could kill an approved ticket by executing during a price move.
-          if (hasSnapshot && hasLive) {
-            const drift = Math.abs(livePrice - snapshotPrice) / snapshotPrice
-            if (drift > settings.maxPriceDriftPct) {
-              burnJournal.burn(ticketId)
-              const consumedForDrift = consumeTicket(ticketId)
-              if (consumedForDrift.ok) persistState()
-            throw new Error(priceDriftMessage({ symbol: pending.fields.symbol, snapshotPrice, livePrice, maxDriftPct: settings.maxPriceDriftPct, price, pct }))
-            }
-          }
-        } else if (hasSnapshot && hasLive) {
-          const drift = Math.abs(livePrice - snapshotPrice) / snapshotPrice
-          if (drift > settings.maxPriceDriftPct) {
-            burnJournal.burn(ticketId)
-            const consumedForDrift = consumeTicket(ticketId)
-            if (consumedForDrift.ok) persistState()
-            throw new Error(priceDriftMessage({ symbol: pending.fields.symbol, snapshotPrice, livePrice, maxDriftPct: settings.maxPriceDriftPct, price, pct }))
-          }
-        }
-
-        // The review snapshot can be minutes old: re-check the daily caps against
-        // the counters as they stand right now, before burning the ticket.
-        const recheckCurrency = pending.fields.currency || currencyOfSymbol(pending.fields.symbol)
-        const recheck = validateOrder(
-          { ...pending.fields, confirm: undefined },
-          {
-            config: settings,
-            mode: 'paper',
-            dailyCount: dailyCount(recheckCurrency),
-            dailyNotional: dailyNotionalToday(recheckCurrency),
-            quote,
-            recentOrders,
-            ignoreTicketId: ticketId,
-            poolAvailable: allowance.available,
-            poolLabel: poolLabelFor(pending.role, allowance.currency),
-            now: Date.now(),
-            session: sessionState(marketOf(pending.fields.symbol), sessionNow(), { holidays: settings.marketHolidays }),
-            holidays: settings.marketHolidays,
-            reduceRisk: riskReducing,
-            unlimited: shadowBroker ? true : !enforceLimits,
-          },
-        )
-        if (!recheck.ok) throw new Error(`[${recheck.code}] ${recheck.message}`)
+        if (liveLike && exec?.signal?.aborted) throw new Error('调用已取消，未提交订单。')
+        recheckExecution({
+          pending,
+          ticketId,
+          confirm: args.confirm,
+          brokerVenue,
+          liveLike,
+          quote,
+          allowance,
+          riskReducing,
+          shadowBroker,
+          enforceLimits,
+          afterLive: () =>
+            enforceDrift({
+              ticketId,
+              hasSnapshot,
+              hasLive,
+              snapshotPrice,
+              livePrice,
+              maxPriceDriftPct: settings.maxPriceDriftPct,
+              symbol: pending.fields.symbol,
+            }),
+        })
 
         // The pipeline may have been closed or shrunk between review and execution:
         // a disabled pipeline, an edited whitelist or a used-up budget must stop it.
