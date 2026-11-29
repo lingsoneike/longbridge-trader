@@ -490,7 +490,7 @@ bash scripts/test-blackbox.sh  # black-box: real HTTP listener + tool contracts
 bash scripts/coverage.sh    # run everything with V8 coverage, write coverage/coverage.md
 ```
 
-Current numbers (`bash scripts/coverage.sh`, 131 files): **90.8% of 21,258 lines** (19,310 covered); **first-party 93.5%** of 20,301 lines (vendor SDK excluded). The gate requires every free `lib/` module ≥90%, external adapters ≥80%, and first-party ≥85% as a regression floor — currently green.
+Current numbers (`bash scripts/coverage.sh`, 132 files): **91.0% of 21,306 lines** (19,381 covered); **first-party 93.6%** of 20,349 lines (vendor SDK excluded). The gate requires every free `lib/` module ≥90%, external adapters ≥80%, and first-party ≥85% as a regression floor — currently green.
 Most `lib/` modules are at 94%+ (the new extraction targets `rows`, `trade-plan`,
 `limits-format` and `risk-reduction` are at 100%; `refusal` at 54.5% is the lowest). The
 four modules that talk to the outside world are `vault` 82.4%, `sdk` 83.1%, `evidence`
