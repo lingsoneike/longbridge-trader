@@ -150,6 +150,8 @@ import { ORDERS_DESCRIPTION, ORDERS_PARAMETERS, createOrdersTool } from './lib/t
 import { STATUS_DESCRIPTION, STATUS_PARAMETERS, createStatusTool } from './lib/tools/status.js'
 import { GUARD_DESCRIPTION, GUARD_PARAMETERS, createGuardTool } from './lib/tools/guard.js'
 import { REBALANCE_DESCRIPTION, REBALANCE_PARAMETERS, createRebalanceTool } from './lib/tools/rebalance.js'
+import { OUTLOOK_DESCRIPTION, OUTLOOK_PARAMETERS, createOutlookTool } from './lib/tools/outlook.js'
+import { LEARN_DESCRIPTION, LEARN_PARAMETERS, createLearnTool } from './lib/tools/learn.js'
 import { createWatchdogBlock } from './lib/watchdog-block.js'
 import { brokerExposure, describeExposure, exposureGate } from './lib/exposure.js'
 import { modeState, transition } from './lib/mode.js'
@@ -2977,6 +2979,33 @@ export function apply(ctx, config) {
     poolWeights: pools.weights,
   })
 
+  const outlookTool = createOutlookTool({
+    optionalQuotes,
+    performanceOf,
+    paper,
+    outlookReport,
+    forecastsState,
+    evidenceState,
+    pools,
+    settings,
+    now: Date.now,
+  })
+
+  const learnTool = createLearnTool({
+    currentModel,
+    learning,
+    learningReport,
+    fitSamples,
+    recordForecastSamples,
+    evaluateLearning,
+    applyModel,
+    persistLearning,
+    revertModel,
+    audit,
+    auditFile,
+    learningFile,
+  })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -4161,95 +4190,18 @@ export function apply(ctx, config) {
 
     tool({
       name: 'lb_outlook',
-      description:
-        '审计视图：长短线两池的实际业绩（胜率、已实现盈亏、佣金）+ 各角色预判的命中率与 Brier 分数 + ' +
-        '「高置信度但判错」的条数 + 当前证据强度能支撑多高的置信度。策略调度 Agent 调整权重前应该先看这里。',
-      parameters: {
-        days: { type: 'number', description: '统计窗口天数，默认 30，最多 365。' },
-      },
+      description: OUTLOOK_DESCRIPTION,
+      parameters: OUTLOOK_PARAMETERS,
       output: TEXT_OUTPUT,
-      async execute(args) {
-        const days = Number.isFinite(Number(args.days)) ? Math.max(1, Math.min(365, Math.round(Number(args.days)))) : 30
-        const quotes = (await optionalQuotes()) || {}
-        const perf = performanceOf(paper.state, { days, priceMap: quotes })
-        const now = Date.now()
-
-        return outlookReport({ perf, forecastsState, evidenceState, pools, settings, days, now })
-      },
+      execute: outlookTool,
     }),
 
     tool({
       name: 'lb_learn',
-      description:
-        '置信度模型的校准账本：把已结算的交易和预判当作带标签的样本，拟合「封顶跨度 + 前三来源权重」。' +
-        'tier 基础分与独立佐证/冲突扣分是判断、不参与拟合（20 条样本调 12 个参数只是拟合噪声）。' +
-        '没有证据快照、或结算价是调用方给的样本记为弱样本，不参与拟合。action=status 看当前模型与样本；' +
-        'evaluate 跑一次走查（训练 70% / 留出 30%，留出集 Brier 必须改善 0.005 且参数漂移 ≤0.3）；' +
-        'apply 只在刚通过走查时落地并升一代；revert 回到上一代；history 看调整记录。',
-      parameters: {
-        action: { type: 'string', required: true, description: 'status / evaluate / apply / revert / history。' },
-        note: { type: 'string', description: 'apply 时写进历史的备注（≤200 字）。' },
-      },
+      description: LEARN_DESCRIPTION,
+      parameters: LEARN_PARAMETERS,
       output: TEXT_OUTPUT,
-      async execute(args) {
-        const action = String(args.action || 'status').trim().toLowerCase()
-        const model = currentModel()
-
-        if (action === 'status') {
-          return learningReport.statusText({
-            model,
-            samples: learning.samples,
-            graded: fitSamples(learning.samples),
-            usableBySource: (source) =>
-              (learning.samples || []).filter(
-                (sample) => (sample.win === true || sample.win === false) && sample.source === source,
-              ).length,
-            latest: learning.history[learning.history.length - 1] || null,
-            learningFile,
-          })
-        }
-
-        if (action === 'evaluate') {
-          recordForecastSamples()
-          const result = evaluateLearning(learning.samples, { current: model })
-          return learningReport.evaluateText(result, { samplesTotal: learning.samples.length })
-        }
-
-        if (action === 'apply') {
-          recordForecastSamples()
-          const evaluation = evaluateLearning(learning.samples, { current: model })
-          if (!evaluation.ok) throw new Error(`[LEARNING_HOLD] ${evaluation.message || evaluation.reason}`)
-          const learningBefore = JSON.parse(JSON.stringify(learning))
-          const applied = applyModel(learning, evaluation, { note: args.note })
-          if (!applied.ok) throw new Error(`[${applied.code}] ${applied.message}`)
-          if (!persistLearning()) {
-            Object.assign(learning, learningBefore)
-            throw new Error(`[SAVE_FAILED] 模型没能写入 ${learningFile}，本次升级不生效。`)
-          }
-          audit(auditFile, {
-            event: 'learning.applied',
-            generation: learning.generation,
-            metrics: applied.entry.metrics,
-            note: args.note ? String(args.note).slice(0, 200) : null,
-          })
-          return learningReport.applyText(learning, evaluation, applied)
-        }
-
-        if (action === 'revert') {
-          const learningBefore = JSON.parse(JSON.stringify(learning))
-          const reverted = revertModel(learning)
-          if (!reverted.ok) throw new Error(`[${reverted.code}] ${reverted.message}`)
-          if (!persistLearning()) {
-            Object.assign(learning, learningBefore)
-            throw new Error(`[SAVE_FAILED] 模型没能写入 ${learningFile}，本次回滚不生效。`)
-          }
-          audit(auditFile, { event: 'learning.reverted', generation: learning.generation, note: reverted.entry.note })
-          return learningReport.revertText(learning, reverted)
-        }
-
-        if (action !== 'history') throw new Error('action 只能是 status / evaluate / apply / revert / history。')
-        return learningReport.historyText(learning.history)
-      },
+      execute: learnTool,
     }),
 
     tool({
