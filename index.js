@@ -196,6 +196,7 @@ import { createReviewTool, REVIEW_DESCRIPTION, REVIEW_PARAMETERS } from './lib/t
 import { ticketBlockMessage, ticketVenues, tokenAudienceMessage } from './lib/ticket-exec-guard.js'
 import { staleQuoteMessage, priceDriftMessage } from './lib/exec-price.js'
 import { createExecVenue } from './lib/exec-venue.js'
+import { createExecContext } from './lib/exec-context.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3028,6 +3029,23 @@ export function apply(ctx, config) {
     tokenAudience,
     tokenAudienceMessage,
   })
+  // Quote, allowance, freshness and the holding that decides risk reduction.
+  const prepareExecution = createExecContext({
+    cliQuoteMap,
+    quoteMap,
+    fetchQuotes,
+    publicQuoteMap,
+    poolAllowance,
+    assertPoolAllowance,
+    quoteAgeMs,
+    marketOf,
+    staleQuoteMessage,
+    brokerPaperHeldQty,
+    liveHeldQty,
+    reducesRisk,
+    settings,
+    num,
+  })
   const tools = [
     tool({
       name: 'lb_status',
@@ -3596,63 +3614,16 @@ export function apply(ctx, config) {
         const venue = await resolveExecVenue(pending)
         const { mode, enforceLimits, shadow, shadowBroker, brokerVenue, liveLike, creds, brokerPaperResolved } = venue
 
-        // Fresh price: a proposal made on a stale quote must not execute silently.
-        let quote = cliQuoteMap([pending.fields.symbol])?.[pending.fields.symbol] ?? null
-        if (!quote && creds) {
-          try {
-            quote = quoteMap(await fetchQuotes(creds, [pending.fields.symbol]))[pending.fields.symbol] ?? null
-          } catch {
-            quote = null
-          }
-        }
-        if (!quote && !liveLike) {
-          // Paper mode may run without credentials; the public feed is enough to
-          // notice a ticket that went stale, even if it is not authoritative.
-          const fallback = await publicQuoteMap([pending.fields.symbol])
-          quote = fallback?.[pending.fields.symbol] ?? null
-        }
-        const allowance = poolAllowance(
-          pending.role,
-          pending.fields.symbol,
+        const ctx = await prepareExecution({
+          pending,
           mode,
-          quote ? { [pending.fields.symbol]: quote } : {},
+          liveLike,
+          brokerVenue,
+          brokerPaperResolved,
+          creds,
           ticketId,
-        )
-        assertPoolAllowance(allowance)
-        // A live fill on a quote older than maxQuoteAgeMs is a fill on history: the
-        // drift check below would happily compare today's price with yesterday's.
-        if (liveLike) {
-          const age = quoteAgeMs(quote, Date.now(), { market: marketOf(pending.fields.symbol) })
-          const stale = staleQuoteMessage({ symbol: pending.fields.symbol, age, maxQuoteAgeMs: settings.maxQuoteAgeMs })
-          if (stale) throw new Error(stale)
-        }
-
-        const snapshotPrice = Number(pending.snapshot?.lastDone)
-        const livePrice = num(quote?.lastDone)
-        const hasSnapshot = Number.isFinite(snapshotPrice) && snapshotPrice > 0
-        const hasLive = Number.isFinite(livePrice) && livePrice > 0
-        if (liveLike && !hasLive) {
-          throw new Error(
-            `[NO_QUOTE] ${brokerVenue ? '长桥模拟盘' : '实盘'}执行前必须拿到 ${pending.fields.symbol} 的最新价核对漂移，但行情为空；` +
-              '为了不盲下单，本次拒绝。稍后重试用 lb_execute_ticket，票据仍在有效期内。',
-          )
-        }
-        if (liveLike && !hasSnapshot) {
-          // Without a proposal snapshot there is nothing to compare against, so the
-          // drift guard below would silently not run on a real order.
-          throw new Error(
-            `[NO_SNAPSHOT] 票据 ${ticketId} 没有提案时的价格快照，实盘无法核对漂移，拒绝执行；请重新 lb_propose。`,
-          )
-        }
-        // Only a Sell that the real account can cover is an exit. Fetch the
-        // broker holding once; unknown means "treat it as an entry" (fail closed).
-        const liveHeld =
-          (mode === 'live' || brokerVenue) && String(pending.fields.side) === 'Sell'
-            ? brokerVenue
-              ? await brokerPaperHeldQty(pending.fields.symbol, brokerPaperResolved)
-              : await liveHeldQty(pending.fields.symbol)
-            : null
-        const riskReducing = reducesRisk(pending.fields, { mode, liveHeld })
+        })
+        const { quote, allowance, liveHeld, riskReducing, snapshotPrice, livePrice, hasSnapshot, hasLive } = ctx
         if (liveLike) {
           if (exec?.signal?.aborted) throw new Error('调用已取消，未提交订单。')
           const execCurrency = pending.fields.currency || currencyOfSymbol(pending.fields.symbol)

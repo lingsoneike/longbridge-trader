@@ -8,7 +8,7 @@ import { suite } from './unit/_harness.mjs'
 // 组合根行数有预算（只降不升）。这些是「拆分没有把依赖方向搞反」的护栏，
 // 不是行为测试。
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const INDEX_BUDGET = 4_161
+const INDEX_BUDGET = 4_132
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
