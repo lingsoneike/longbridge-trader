@@ -47,10 +47,11 @@
     "check:syntax": "bash scripts/check-syntax.sh",
     "update:schema": "node scripts/dump-tools.mjs > test/tool-schema.snapshot.json",
     "test:unit": "bash scripts/test-unit.sh",
-    "check": "npm run check:ui && npm run check:docs && npm run check:schema && npm run check:syntax && npm run test:unit && node test/exposure.mjs",
-    "test": "npm run build:ui && bash scripts/test-unit.sh && node test/load.mjs && node test/exposure.mjs && node test/smoke.mjs && node test/gates.mjs && node test/render.mjs && node test/panel.mjs && node test/modes.mjs && bash scripts/test-blackbox.sh && node test/flow.mjs && node test/broker.mjs && node test/parity.mjs && node test/fuzz.mjs && node test/replay.mjs",
+    "check": "npm run check:ui && npm run check:docs && npm run check:schema && npm run check:arch && npm run check:syntax && npm run test:unit && node test/exposure.mjs",
+    "test": "npm run build:ui && bash scripts/test-unit.sh && node test/architecture.mjs && node test/load.mjs && node test/exposure.mjs && node test/smoke.mjs && node test/gates.mjs && node test/render.mjs && node test/panel.mjs && node test/modes.mjs && bash scripts/test-blackbox.sh && node test/flow.mjs && node test/broker.mjs && node test/parity.mjs && node test/fuzz.mjs && node test/replay.mjs",
     "check:schema": "node scripts/check-schema.mjs",
     "coverage:gate": "bash scripts/coverage.sh && node scripts/coverage.mjs --gate --silent",
-    "update:matrix": "node scripts/dump-matrix.mjs"
+    "update:matrix": "node scripts/dump-matrix.mjs",
+    "check:arch": "node test/architecture.mjs"
   }
 }
