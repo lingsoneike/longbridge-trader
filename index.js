@@ -193,6 +193,7 @@ import { createPaperReset, PAPER_RESET_DESCRIPTION, PAPER_RESET_PARAMETERS } fro
 import { createCorporateAction, CORPORATE_ACTION_DESCRIPTION, CORPORATE_ACTION_PARAMETERS } from './lib/tools/corporate-action.js'
 import { createCancelOrder, CANCEL_ORDER_DESCRIPTION, CANCEL_ORDER_PARAMETERS } from './lib/tools/cancel-order.js'
 import { createReviewTool, REVIEW_DESCRIPTION, REVIEW_PARAMETERS } from './lib/tools/review.js'
+import { ticketBlockMessage, ticketVenues, tokenAudienceMessage } from './lib/ticket-exec-guard.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3555,34 +3556,14 @@ export function apply(ctx, config) {
         const ticketId = String(args.ticketId || '').trim()
         if (!ticketId) throw new Error('ticketId 不能为空。')
         const pending = getTicket(ticketId)
-        if (!pending) throw new Error(`[NOT_FOUND] 没有提案 ${ticketId}。`)
-        if (pending.status === 'used') {
-          const prior = (persisted.liveOrders || []).find((row) => row && row.ticketId === ticketId)
-          throw new Error(
-            `[ALREADY_USED] 提案 ${ticketId} 已经执行过了` +
-              (prior?.orderId ? `，券商订单号 ${prior.orderId}` : '，券商订单号没有记下来（可能是模拟盘成交或回报未回写）') +
-              '。不要重复下单；用 lb_orders scope=detail 复核。',
-          )
-        }
-        if (pending.status === 'unconfirmed') {
-          throw new Error(
-            `[BROKER_UNCONFIRMED] 提案 ${ticketId} 上次提交超时，不能再次执行。` +
-              `用 lb_orders scope=today 找 remark lbt:${ticketId}：找到了按回报记账，没找到先用 lb_status 看对账结果。`,
-          )
-        }
-        if (pending.status !== 'approved') {
-          throw new Error(`[NOT_APPROVED] 提案 ${ticketId} 当前是 ${pending.status}，先通过 lb_review。`)
-        }
-        // The burn journal closes the window where state.json could not be written
-        // after the ticket was consumed (drift or a crash): a restart must not
-        // re-arm a ticket whose order may already exist at the broker.
-        // A journal entry only burns the ticket that existed when it was written.
-        // If state.json is lost, ids restart at T000001; without the timestamp a
-        // brand-new ticket would inherit the old burn forever.
-        const burnedAt = burnJournal.get(ticketId)
-        if (burnedAt && Number(pending.createdAt) <= burnedAt) {
-          throw new Error(`[TICKET_BURNED] 提案 ${ticketId} 已经作废（执行或价格漂移后状态未能落盘），不能再执行。`)
-        }
+        const priorOrder = (persisted.liveOrders || []).find((row) => row && row.ticketId === ticketId)
+        const blocked = ticketBlockMessage({
+          ticketId,
+          pending,
+          priorOrderId: priorOrder?.orderId || null,
+          burnedAt: burnJournal.get(ticketId),
+        })
+        if (blocked) throw new Error(blocked)
         // A crew owns its pipeline end to end: the ticket's pipeline must match the
         // token, and a crew-owned pipeline cannot be executed without one. The
         // pipeline itself is re-checked right before the ticket is burned.
@@ -3609,10 +3590,7 @@ export function apply(ctx, config) {
         // A shadow ticket is signed with book=paper/broker-paper: even in live
         // mode it may only fill the simulated ledger or the Longbridge paper
         // account, so it must not require live credentials or a live confirm.
-        const shadow = pending.book === 'paper' && mode === 'live'
-        const shadowBroker = pending.book === 'broker-paper' && mode === 'live'
-        const brokerVenue = broker || shadowBroker
-        const liveLike = (mode === 'live' || broker) && !shadow
+        const { shadow, shadowBroker, brokerVenue, liveLike } = ticketVenues({ pending, mode })
         let creds = null
         let brokerPaperResolved = null
         if (shadowBroker) {
@@ -3629,19 +3607,14 @@ export function apply(ctx, config) {
         else creds = (await credentials()).creds
         // A paper-trading token must never reach the live submit path. The broker
         // would accept it and fill the paper account while the plugin reports live.
-        if (mode === 'live' && !shadow && !shadowBroker && tokenAudience(creds).kind === 'paper') {
-          throw new Error(
-            '[PAPER_TOKEN] 当前 OpenAPI 凭证是模拟盘 token（lb_papertrading），不能执行实盘订单。' +
-              '请换回实盘 accessToken，或切回模拟盘。',
-          )
-        }
-        // And the reverse: a live token must never silently trade the paper account.
-        if (brokerVenue && tokenAudience(creds).kind !== 'paper') {
-          throw new Error(
-            '[PAPER_TOKEN_REQUIRED] 当前 OpenAPI 凭证不是模拟盘 token（lb_papertrading），' +
-              '长桥模拟盘模式拒绝执行；请换回模拟盘 token，或切回实盘。',
-          )
-        }
+        const audienceBlocked = tokenAudienceMessage({
+          mode,
+          shadow,
+          shadowBroker,
+          brokerVenue,
+          kind: tokenAudience(creds).kind,
+        })
+        if (audienceBlocked) throw new Error(audienceBlocked)
 
         // Fresh price: a proposal made on a stale quote must not execute silently.
         let quote = cliQuoteMap([pending.fields.symbol])?.[pending.fields.symbol] ?? null
