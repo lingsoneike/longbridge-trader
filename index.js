@@ -207,6 +207,7 @@ import { createExecLive } from './lib/exec-live.js'
 import { proposalResponse } from './lib/proposal-response.js'
 import { createProposalSnapshot } from './lib/proposal-snapshot.js'
 import { resolveProposalTarget } from './lib/proposal-target.js'
+import { normalizeProposalInput } from './lib/proposal-input.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3184,19 +3185,7 @@ export function apply(ctx, config) {
       },
       output: TEXT_OUTPUT,
       async execute(args) {
-        const role = String(args.role || '').trim().toLowerCase()
-        if (role !== 'short' && role !== 'long') throw new Error('role 只能是 short 或 long。')
-        const fields = {
-          symbol: String(args.symbol || '').trim().toUpperCase(),
-          side: (() => {
-            const raw = String(args.side || '').trim()
-            const lower = raw.toLowerCase()
-            return lower === 'sell' ? 'Sell' : lower === 'buy' ? 'Buy' : raw
-          })(),
-          quantity: Number(args.quantity),
-          orderType: String(args.orderType || 'LO').trim().toUpperCase(),
-          price: args.price === undefined || args.price === null ? null : Number(args.price),
-        }
+        const { role, fields } = normalizeProposalInput(args)
 
         // Pipeline first: it is the object every later cap is measured against.
         // A crew token resolves it; the pipeline argument can never override a token.
