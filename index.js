@@ -201,6 +201,7 @@ import { createDriftGuard } from './lib/exec-drift.js'
 import { createExecRecheck } from './lib/exec-recheck.js'
 import { createExecPregate } from './lib/exec-pregate.js'
 import { createExecBurn } from './lib/exec-burn.js'
+import { createExecPaper } from './lib/exec-paper.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3070,6 +3071,17 @@ export function apply(ctx, config) {
 
   const { burnTicket, executionMeta } = createExecBurn({ consumeTicket, burnJournal, persistState, tierOf })
 
+  const runPaperExecution = createExecPaper({
+    placePaper,
+    releaseTicket,
+    persistState,
+    burnJournal,
+    audit,
+    auditFile,
+    rememberOrder,
+    describeOrder,
+  })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -3678,34 +3690,7 @@ export function apply(ctx, config) {
         const meta = executionMeta({ ticketId, pending, shadow, brokerVenue })
 
         if (mode === 'paper' || shadow) {
-          const result = await placePaper(order, quote, pending.role, meta)
-          if (!result.ok) {
-            // Symmetry with the live path: a paper placement that never reached the
-            // ledger must not leave the ticket burned, or the same idea cannot be
-            // retried after fixing the cause (no cash, market closed, bad lot).
-            const released = releaseTicket(ticketId, { reason: `${result.code}: ${result.message}`.slice(0, 160) })
-            if (released.ok && persistState()) {
-              burnJournal.unburn(ticketId)
-              audit(auditFile, { event: 'ticket.released', ticketId, reason: String(result.code) })
-            }
-            throw new Error(`[${result.code}] ${result.message}`)
-          }
-          rememberOrder({ ...order, ticketId })
-          audit(auditFile, {
-            event: 'ticket.executed',
-            ticketId,
-            mode,
-            book: meta.book,
-            request: order,
-            orderId: result.order?.id,
-          })
-          return (
-            `[${shadow ? 'shadow' : 'paper'}] 已按票据 ${ticketId} 执行：${describeOrder(order)}\n${result.message}` +
-            (result.warning ? `\n⚠️ ${result.warning}` : '') +
-            (shadow
-              ? '\n（实盘模式下的影子单：只进模拟账本，未提交任何真实订单；结果会回灌置信度模型。）'
-              : '\n（模拟盘，未产生真实交易。）')
-          )
+          return runPaperExecution({ order, quote, pending, meta, ticketId, mode, shadow })
         }
 
         // Reserve the daily slot before the broker round-trip: two concurrent live
