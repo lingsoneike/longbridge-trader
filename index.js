@@ -209,6 +209,7 @@ import { createProposalSnapshot } from './lib/proposal-snapshot.js'
 import { resolveProposalTarget } from './lib/proposal-target.js'
 import { normalizeProposalInput } from './lib/proposal-input.js'
 import { createProposalTicket } from './lib/proposal-ticket.js'
+import { proposalShadow } from './lib/proposal-shadow.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3365,26 +3366,16 @@ export function apply(ctx, config) {
         let book = null
         let shadowNote = null
         if (!info.resolved.ok) {
-          const tooLow =
-            info.resolved.code === 'CONFIDENCE_TOO_LOW' || info.resolved.code === 'CONFIDENCE_UNSUPPORTED'
-          const effective = Number(info.resolved.effective ?? args.confidence)
-          const canShadow = mode === 'live' && tooLow && Number.isFinite(effective) && effective > 0
-          if (!canShadow) throw new Error(`[${info.resolved.code}] ${info.resolved.message}`)
-          const paper = await paperCredentials()
-          if (paper) {
-            book = 'broker-paper'
-            const why = info.resolved.code === 'CONFIDENCE_TOO_LOW' ? '低于下限' : '证据撑不到下限'
-            shadowNote =
-              `实盘模式下置信度 ${(effective * 100).toFixed(0)}% ${why}（下限 ${(settings.minConfidence * 100).toFixed(0)}%），` +
-              '不拒单，转为长桥模拟盘影子单：审核后在长桥 paper 账户执行，不需要 confirm、不占实盘额度，结果照样回灌置信度模型。'
-          } else {
-            book = 'paper'
-            const why = info.resolved.code === 'CONFIDENCE_TOO_LOW' ? '低于下限' : '证据撑不到下限'
-            shadowNote =
-              `实盘模式下置信度 ${(effective * 100).toFixed(0)}% ${why}（下限 ${(settings.minConfidence * 100).toFixed(0)}%），` +
-              '不拒单，转为本地模拟盘影子单：只进模拟账本、不碰券商，结果照样回灌置信度模型。' +
-              '（未配置 paperCredentialsFile，且当前凭证不是长桥 paper token，因此无法提交到长桥模拟账户。）'
-          }
+          const shadow = await proposalShadow({
+            resolved: info.resolved,
+            mode,
+            minConfidence: settings.minConfidence,
+            fallbackConfidence: args.confidence,
+            paperCredentials,
+          })
+          if (!shadow) throw new Error(`[${info.resolved.code}] ${info.resolved.message}`)
+          book = shadow.book
+          shadowNote = shadow.note
         }
         const effectiveConfidence = info.resolved.ok ? info.resolved.effective : Number(info.resolved.effective ?? args.confidence)
         const effectiveCap = info.resolved.cap ?? info.agg.cap
