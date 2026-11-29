@@ -1,0 +1,685 @@
+[
+  {
+    "name": "lb_allocate",
+    "description": "调整长短线资金池的权重与策略指令（这是资金分配，不是下单）。权重是两池各占本金的百分比，必须相加等于 1；单次调整幅度上限 20 个百分点，每天最多调一次，且必须写 rationale。必须申报 confidence 并用 evidenceIds 指向已登记证据，生效置信度按证据强度封顶（下限 0.65，目标 0.9）；证据不足时会被下调，lb_outlook 可审计。指令（note/focus/maxNewPositions）是硬约束：focus 之外的标的、超出 maxNewPositions 的新仓会被 lb_propose 直接拒绝。职责边界：这个工具不能下单、不能改单，只能分配额度。工具侧已禁用：任何调用都会返回 HUMAN_ONLY；资金分配只在人自己的面板里做，交易团队不能调池子权重或指令。",
+    "parameters": {
+      "shortWeight": {
+        "type": "number",
+        "description": "短线池权重，0.05~0.95；和 longWeight 必须同时给且相加为 1。"
+      },
+      "longWeight": {
+        "type": "number",
+        "description": "长线池权重，0.05~0.95。"
+      },
+      "shortNote": {
+        "type": "string",
+        "description": "给短线 Agent 的策略指令，≤200 字，例如「只做当日强势股，单笔不超过池内 10%」。"
+      },
+      "longNote": {
+        "type": "string",
+        "description": "给长线 Agent 的策略指令，≤200 字。"
+      },
+      "shortFocus": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "短线重点标的，最多 10 个，如 [\"700.HK\"]；非空即成为硬约束。"
+      },
+      "longFocus": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "长线重点标的，最多 10 个。"
+      },
+      "shortMaxPositions": {
+        "type": "number",
+        "description": "短线池最多同时持有几个新仓，0~20（含已审未执行）。"
+      },
+      "longMaxPositions": {
+        "type": "number",
+        "description": "长线池最多同时持有几个新仓，0~20。"
+      },
+      "rationale": {
+        "type": "string",
+        "required": true,
+        "description": "为什么这样调：引用 lb_performance 的数字，至少 8 个字。"
+      },
+      "confidence": {
+        "type": "number",
+        "required": true,
+        "description": "这次调度判断的置信度（0~1），低于 0.65 直接拒；证据不足会被下调。"
+      },
+      "evidenceIds": {
+        "type": "array",
+        "description": "支撑这次调度的证据编号（E000001 形式）。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "不要填。团队凭证只能交易，带凭证调资金池会被 CREW_SCOPE 拒绝（额度归人）。"
+      }
+    }
+  },
+  {
+    "name": "lb_backtest",
+    "description": "用历史 K 线回测一条规则（ma 均线交叉 / rsi 超买超卖 / breakout 突破），给出收益、胜率、最大回撤和买入持有对比。需要本机已登录的长桥 CLI 提供历史 K 线，结果存进 backtest.json。它回答「这条规则在这个标的上赚过钱没有」，不是收益承诺。",
+    "parameters": {
+      "symbol": {
+        "type": "string",
+        "required": true,
+        "description": "标的代码，例如 700.HK。"
+      },
+      "rule": {
+        "type": "string",
+        "description": "规则：ma（默认）/ rsi / breakout。"
+      },
+      "period": {
+        "type": "string",
+        "description": "K 线周期，默认 day，可选 week / month / min60 等。"
+      },
+      "count": {
+        "type": "number",
+        "description": "取最近多少根 K 线，默认 250，最多 1000。"
+      },
+      "start": {
+        "type": "string",
+        "description": "起始日期 YYYY-MM-DD（给了 start/end 就按日期取历史）。"
+      },
+      "end": {
+        "type": "string",
+        "description": "结束日期 YYYY-MM-DD。"
+      },
+      "fast": {
+        "type": "number",
+        "description": "ma 规则快线，默认 10。"
+      },
+      "slow": {
+        "type": "number",
+        "description": "ma 规则慢线，默认 30。"
+      },
+      "rsiBuy": {
+        "type": "number",
+        "description": "rsi 规则买入阈值，默认 30。"
+      },
+      "rsiSell": {
+        "type": "number",
+        "description": "rsi 规则卖出阈值，默认 70。"
+      },
+      "lookback": {
+        "type": "number",
+        "description": "breakout 规则的突破窗口，默认 20。"
+      }
+    }
+  },
+  {
+    "name": "lb_brief",
+    "description": "生成组合简报：模式、凭证状态、现金、持仓盈亏、今日成交/挂单，以及（可选）关注标的行情。这是给模型看的压缩快照，用于回答“我账户怎么样/今天赚了没”。只读。",
+    "parameters": {
+      "focus": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "想额外关注的标的，例如 [\"700.HK\"]，可省略。"
+      },
+      "detail": {
+        "type": "string",
+        "description": "brief（默认，只给汇总，省 token）或 full（附逐仓明细，等同 lb_positions 简表）。"
+      }
+    }
+  },
+  {
+    "name": "lb_cancel_order",
+    "description": "撤单。插件模拟盘撤销本地挂单；长桥模拟盘调用模拟账户撤单；live 模式调用长桥实盘撤单接口，会真实撤销券商订单。撤单是降低风险的操作，不需要 confirm。",
+    "parameters": {
+      "orderId": {
+        "type": "string",
+        "required": true,
+        "description": "订单号（模拟盘形如 P000001）。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证：撤自己管线的单；撤别人管线的单会被 CREW_SCOPE 拒绝。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "实盘撤非本插件提交的订单属于券商端人工单，只能由人在面板确认；工具路径不接受 CANCEL_ANY。"
+      }
+    }
+  },
+  {
+    "name": "lb_corporate_action",
+    "description": "登记公司行动，修正模拟盘账本：action=split（拆股/合股，ratio 2 表示 1 拆 2、0.5 表示 2 合 1）或 action=dividend（现金派息，perShare 为每股税前金额）。只影响模拟账本，不碰券商。不登记的话，拆股当天价格腰斩会被 lb_guard 当成 -50% 触发止损，然后按市价卖掉。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "split 或 dividend。"
+      },
+      "symbol": {
+        "type": "string",
+        "required": true,
+        "description": "标的代码，例如 700.HK。"
+      },
+      "ratio": {
+        "type": "number",
+        "description": "split：拆股比例，2 表示 1 拆 2，0.5 表示 2 合 1。"
+      },
+      "perShare": {
+        "type": "number",
+        "description": "dividend：每股税前派息金额。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "如果该标的正被某条开着团队的管线持有，必须带那条管线的 crew 凭证——公司行动会改它的持仓与成本。"
+      }
+    }
+  },
+  {
+    "name": "lb_crew",
+    "description": "管线团队：一条管线配一个 agent 团队（方向研究员 / 交易员 / 风控审核 / 执行巡检四顶帽子）。open 会建团队并返回一段可直接粘贴的提示词（含 crew 凭证）：把这段提示词交给一个 subagent，它就只能动这一条管线——管线由凭证反解，给别的管线会被 CREW_SCOPE 拒绝。团队开着的时候，这条管线的下单必须带 crew 凭证（CREW_REQUIRED）；轮换后旧凭证立刻失效。凭证只能交易：白名单/上限/方向/资金都归人，带凭证去改会被拒。工具侧只能 open/list/prompt；rotate/close/remove 是人的终止开关，调用会返回 HUMAN_ONLY，请人在面板里操作。open/prompt 要出示凭证（团队编号不算）；close/remove 不会把管线交回给人——那一步只在人自己的面板里。list 只读；其余会写团队文件与审计；remove 还要 confirm=\"DELETE\"。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "open / list / rotate / close / prompt / remove。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "open：管线编号，例如 PL000001。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证 token（不是团队编号）。open 已有团队时也需要；rotate / close / prompt / remove 必填。"
+      },
+      "name": {
+        "type": "string",
+        "description": "open：团队名字（可不填，默认用管线编号）。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "remove：必须写 DELETE。"
+      }
+    }
+  },
+  {
+    "name": "lb_evidence",
+    "description": "登记/查看/删除「判断依据」的来源，并按来源可靠性和时效打分。action=add 时给 url 或 title，系统按域名分级：交易所/监管披露 0.95 > 公司公告 0.90 > 通讯社 0.80 > 门户媒体 0.60 > 社交 0.35 > 模型推理 0.30；越旧越打折（半衰期从几小时到一个月）。同一站点只按最好的一条计。这些分数决定 lb_propose 能申报的最高置信度。action=list 看已登记证据与某标的的证据强度；action=drop 删掉一条。证据可以挂在某条管线上（pipeline 或 crew 凭证），那条线的置信度才吃这份加分；不挂=全账户级，所有管线都能用。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "add / list / drop。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "这条证据算哪条管线的功课（例如 PL000001）；不填=全账户级，所有管线都能用。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证 token：用它登记会自动记到该团队的管线上。"
+      },
+      "url": {
+        "type": "string",
+        "description": "来源链接（add 用）。短链会被当作来源不明。"
+      },
+      "title": {
+        "type": "string",
+        "description": "这条证据说了什么（add 用，≤200 字）。"
+      },
+      "summary": {
+        "type": "string",
+        "description": "关键数字或结论摘要（≤600 字）。"
+      },
+      "symbol": {
+        "type": "string",
+        "description": "关联标的，例如 700.HK；不填表示对整个市场有效。"
+      },
+      "direction": {
+        "type": "string",
+        "description": "bullish / bearish / neutral，用来检测来源之间是否互相矛盾。"
+      },
+      "kind": {
+        "type": "string",
+        "description": "强制指定等级：filing / company / wire / media / social / internal / unknown。"
+      },
+      "publishedAt": {
+        "type": "string",
+        "description": "发布时间（ISO 或毫秒时间戳）；不填按现在算。"
+      },
+      "evidenceId": {
+        "type": "string",
+        "description": "drop 用，例如 E000001。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "drop 必须写 DROP。"
+      },
+      "limit": {
+        "type": "number",
+        "description": "list 最多显示几条，默认 20。"
+      }
+    }
+  },
+  {
+    "name": "lb_execute_ticket",
+    "description": "执行一张已审核通过的单据。只认 lb_review 签发的票据：未审核、过期、已用过或被改过字段的单一律拒绝。执行前会用最新行情校对提案快照，价格漂移超过阈值就拒绝并作废该票。实盘还要 confirm=这张票的一次性确认码（面板可见）；长桥模拟盘不需要确认码，也不受额度限制。",
+    "parameters": {
+      "ticketId": {
+        "type": "string",
+        "required": true,
+        "description": "已审核通过的提案号。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "仅实盘：这张票的一次性确认码（lb_review 后显示在面板「最近票据」，人读给你）。模拟盘忽略。"
+      },
+      "remark": {
+        "type": "string",
+        "description": "备注，最多 64 字符。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "管线团队凭证（lb_crew open 生成）。团队开着的管线必须带。"
+      }
+    }
+  },
+  {
+    "name": "lb_forecast",
+    "description": "写下可结算的预判（把观点变成账），或结算到期预判。action=create 需要 symbol/direction/horizonDays/confidence；direction 是 up / down / sideways，targetPrice 可选（给了就按结算价是否达到目标价判定，没给按结算价相对基准价的方向判定；不看盘中是否短暂触及）。action=settle 用当时的实际价格结算，结算结果会反馈到置信度系数：长期判错的人拿不到高置信度。可以挂在某条管线上（pipeline 或 crew 凭证），list 时按线看命中率；不挂=全账户级。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "create / settle / list。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "这条预判算哪条管线的（create/list 用）；不填=全账户级。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证 token：create 时自动记到该团队的管线。"
+      },
+      "symbol": {
+        "type": "string",
+        "description": "标的代码（create 必填）。"
+      },
+      "role": {
+        "type": "string",
+        "description": "short / long / allocator，默认 allocator。"
+      },
+      "direction": {
+        "type": "string",
+        "description": "up / down / sideways。"
+      },
+      "targetPrice": {
+        "type": "number",
+        "description": "目标价（可选）。"
+      },
+      "horizonDays": {
+        "type": "number",
+        "description": "预判周期（天），1~365。"
+      },
+      "confidence": {
+        "type": "number",
+        "description": "这条预判的置信度（0.5~1），同样按证据封顶。"
+      },
+      "evidenceIds": {
+        "type": "array",
+        "description": "支撑这条预判的证据编号。"
+      },
+      "thesis": {
+        "type": "string",
+        "description": "一句话理由（≤800 字）。"
+      },
+      "forecastId": {
+        "type": "string",
+        "description": "settle 用，例如 F000001。"
+      },
+      "price": {
+        "type": "number",
+        "description": "settle 用：结算价；不填则按最新行情。"
+      }
+    }
+  },
+  {
+    "name": "lb_guard",
+    "description": "止损/止盈/持有到期巡检。action=scan 只报告触发项；action=apply 按市价在模拟盘平掉触发仓位（写审计，不走票据流程）。实盘不会自动平仓：那是券商条件单的活，本工具只报警。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "description": "scan（默认，只报告）或 apply（模拟盘按市价平仓）。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证（lb_crew open 生成）。有团队开着时 apply 必须带，且只平这条管线自己的仓。"
+      },
+      "stopLossPct": {
+        "type": "number",
+        "description": "止损线，负数，例如 -0.08 表示跌 8% 止损；不填用配置值。"
+      },
+      "takeProfitPct": {
+        "type": "number",
+        "description": "止盈线，正数，例如 0.2 表示涨 20% 止盈；不填用配置值。"
+      },
+      "maxHoldDays": {
+        "type": "number",
+        "description": "持有天数上限，0 表示不按时间平仓；不填用配置值。"
+      }
+    }
+  },
+  {
+    "name": "lb_learn",
+    "description": "置信度模型的校准账本：把已结算的交易和预判当作带标签的样本，拟合「封顶跨度 + 前三来源权重」。tier 基础分与独立佐证/冲突扣分是判断、不参与拟合（20 条样本调 12 个参数只是拟合噪声）。没有证据快照、或结算价是调用方给的样本记为弱样本，不参与拟合。action=status 看当前模型与样本；evaluate 跑一次走查（训练 70% / 留出 30%，留出集 Brier 必须改善 0.005 且参数漂移 ≤0.3）；apply 只在刚通过走查时落地并升一代；revert 回到上一代；history 看调整记录。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "status / evaluate / apply / revert / history。"
+      },
+      "note": {
+        "type": "string",
+        "description": "apply 时写进历史的备注（≤200 字）。"
+      }
+    }
+  },
+  {
+    "name": "lb_orders",
+    "description": "查看订单：今日委托、历史委托或单笔明细。插件模拟盘读本地账本，长桥模拟盘和实盘读券商订单；实盘模式没有 OpenAPI 凭证时只读展示模拟账本里的影子单（book=shadow），不会假装看得到券商委托。只读。",
+    "parameters": {
+      "scope": {
+        "type": "string",
+        "enum": [
+          "today",
+          "history",
+          "detail"
+        ],
+        "description": "today（默认）/ history / detail"
+      },
+      "orderId": {
+        "type": "string",
+        "description": "scope=detail 时必填。"
+      },
+      "symbol": {
+        "type": "string",
+        "description": "只看某个标的。"
+      },
+      "limit": {
+        "type": "number",
+        "description": "最多返回条数，默认 20，最大 100。"
+      },
+      "fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "只返回这些列，例如 [\"id\",\"symbol\",\"status\"]；可用：id、symbol、side、quantity、price、book、status、time、remark（不同账本支持的列略有差异）。"
+      }
+    }
+  },
+  {
+    "name": "lb_outlook",
+    "description": "审计视图：长短线两池的实际业绩（胜率、已实现盈亏、佣金）+ 各角色预判的命中率与 Brier 分数 + 「高置信度但判错」的条数 + 当前证据强度能支撑多高的置信度。策略调度 Agent 调整权重前应该先看这里。",
+    "parameters": {
+      "days": {
+        "type": "number",
+        "description": "统计窗口天数，默认 30，最多 365。"
+      }
+    }
+  },
+  {
+    "name": "lb_paper_reset",
+    "description": "清空模拟盘账本，把模拟资金恢复到初始值。只影响本地模拟数据，不碰真实账户。",
+    "parameters": {
+      "confirm": {
+        "type": "string",
+        "required": true,
+        "description": "必须严格等于 RESET。"
+      }
+    }
+  },
+  {
+    "name": "lb_performance",
+    "description": "按资金池统计交易结果：成交笔数、买卖次数、胜率、已实现盈亏、佣金、持仓浮盈、以及最近每天的实现盈亏。数据来自模拟盘账本（实盘只看得到本插件提交的单，不代表全账户）。策略调度 Agent 用它判断该给哪个池加钱。只读。",
+    "parameters": {
+      "days": {
+        "type": "number",
+        "description": "统计最近多少天，默认 30，最大 365。"
+      }
+    }
+  },
+  {
+    "name": "lb_pipeline",
+    "description": "管理资金管线：一条管线 = 一笔钱 + 一个方向 + 它自己的团队。create 只需要三样：pool（short/long）、capital（这笔钱多少）、theme（方向一句话，例如「港股半导体」「短久期债券」）。币种由资金决定（HKD 做港股、USD 做美股、CNH 做 A 股），市场随之固定；标的白名单与资产类别交给这条管线的团队自己定。每条管线的单笔/总额/每日笔数/每日名义/持仓数上限按资金自动推导（总额=资金、单笔 25%、每日 4 笔且 50%、持仓 5），也可用 caps 覆盖。lb_propose 与 lb_execute_ticket 必须指定管线：白名单外、跨币种、超单笔/每日上限的单一律拒绝（PIPELINE_* 错误码）。模拟盘还硬检查总额、持仓数和跨管线冲突；实盘因券商持仓无法按管线归因，这三项明确不检查（输出 enforced:false），不要当成已覆盖。白名单是硬约束——插件不识别行业分类，方向要由团队写进 symbols。管线有团队时（lb_crew open），下单要带 crew 凭证；但团队凭证只能交易，改白名单/上限/资金一律要人来做。工具侧只读：create/update/enable/disable/remove 是人的操作，调用会返回 HUMAN_ONLY；请人在面板里改。action=list 只读；create 写资金要 confirm=\"CAPITAL\"，update 要 confirm=\"UPDATE\"（改资金再要 CAPITAL），remove 要 confirm=\"DELETE\"；都写审计。新管线的额度之和不能超过所属池的预算（POOL_QUOTA），避免建出一堆永远下不了单的管线。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "required": true,
+        "description": "list / create / update / enable / disable / remove / decisions。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "管线编号，例如 PL000001。"
+      },
+      "pool": {
+        "type": "string",
+        "description": "create：short（短线池）或 long（长线池）。"
+      },
+      "capital": {
+        "type": "number",
+        "description": "create：这条管线的资金，正数（默认币种 HKD）。例如 200000 就是 20 万。"
+      },
+      "currency": {
+        "type": "string",
+        "description": "create：资金币种 HKD / USD / CNH（也接受 CNY 写成 CNH）。"
+      },
+      "theme": {
+        "type": "string",
+        "description": "create / update：方向一句话，例如「港股半导体」「短久期债券」。"
+      },
+      "name": {
+        "type": "string",
+        "description": "create / update：管线名字；不填会用方向当名字。"
+      },
+      "kind": {
+        "type": "string",
+        "description": "可选：资产类别，equity / bond / etf / index / crypto / fund / mixed；不填是 mixed，由团队判断后改。"
+      },
+      "riskLevel": {
+        "type": "string",
+        "description": "可选：风险等级，low / medium / high。"
+      },
+      "markets": {
+        "type": "array",
+        "description": "可选：允许的市场，HK / US / SH / SZ（默认由币种决定）。"
+      },
+      "symbols": {
+        "type": "array",
+        "description": "create / update：标的白名单（最多 200 个）。"
+      },
+      "caps": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "可选：覆盖自动推导的上限 {maxNotional, maxOrderNotional, maxDailyOrders, maxDailyNotional, maxPositions}。"
+      },
+      "note": {
+        "type": "string",
+        "description": "备注，最多 200 字。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "团队凭证（lb_crew open 生成）。凭证只能交易：带凭证改管线配置会被 CREW_SCOPE 拒绝。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "update 需要 UPDATE；改资金需要 CAPITAL；remove 需要 DELETE。"
+      }
+    }
+  },
+  {
+    "name": "lb_pools",
+    "description": "查看长短线资金池：两池权重、按币种的预算/已用/可用、当前策略指令、最近的调整决策。资金池是名义额度上限（现金仍然是同一个账户），短线提案只能动用短线池、长线只能用长线池。只读。短线/长线 Agent 在提出任何交易前应先看这里，知道自己的额度多大、指令是什么。",
+    "parameters": {}
+  },
+  {
+    "name": "lb_positions",
+    "description": "查看持仓与现金。插件模拟盘读本地账本；长桥模拟盘读 paper 账户；实盘优先读券商真实账户（需要 OpenAPI 凭证），没有凭证时用本机长桥 CLI 只读展示真实账户，并单列「影子单持仓」（模拟账本，不是真实持仓）。只读。",
+    "parameters": {
+      "fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "只返回这些列，例如 [\"symbol\",\"quantity\",\"unrealizedPnl\"]；可用：symbol、symbolName、side、quantity、avgCost、lastPrice、marketValue、unrealizedPnl。"
+      }
+    }
+  },
+  {
+    "name": "lb_propose",
+    "description": "提交一笔交易提案（不执行）。role=short 表示短线研判、long 表示长线研判；必须写 thesis（依据，<=800 字）。必须申报 confidence（0~1）并用 evidenceIds 指向已登记的证据（lb_evidence）；生效置信度会被证据强度封顶，下限 0.65，目标 0.9——想拿到 90% 以上必须有顶级来源 + 独立来源交叉印证。还会校验本池指令：focus 名单之外、或 maxNewPositions 已满，都会被拒。必须指定 pipeline：管线是池下面的子额度，自带方向（类别/主题/风险）与标的白名单，白名单外、跨币种、超单笔/总额/每日常/持仓数上限的单一律拒绝（PIPELINE_* 错误码）。会顺带抓一次行情作为提案快照。可选 targetPrice/stopPrice 会用于凯利/盈亏比/期望值交叉验证，只提示数量级是否合理，不改变风控结论。提案只有通过 lb_review 的静态规则审核、并在 5 分钟内用 lb_execute_ticket 执行才有效。",
+    "parameters": {
+      "role": {
+        "type": "string",
+        "required": true,
+        "description": "short（短线）或 long（长线）。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "管线编号（PL000001 形式）。有 crew 凭证时可以省略（由凭证反解）。管线决定方向白名单和这笔的资金上限。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "管线团队凭证（lb_crew open 生成）。团队开着的管线必须带；凭证只对一条管线有效。"
+      },
+      "clientRequestId": {
+        "type": "string",
+        "description": "幂等键：网络重试用同一个值，5 分钟内返回原提案而不是再开一张票；参数不同会报 IDEMPOTENCY_MISMATCH。"
+      },
+      "symbol": {
+        "type": "string",
+        "required": true,
+        "description": "标的代码，例如 700.HK。"
+      },
+      "side": {
+        "type": "string",
+        "required": true,
+        "description": "buy 或 sell。"
+      },
+      "quantity": {
+        "type": "number",
+        "required": true,
+        "description": "股数，正整数。"
+      },
+      "orderType": {
+        "type": "string",
+        "description": "LO 限价（默认）或 MO 市价。"
+      },
+      "price": {
+        "type": "number",
+        "description": "限价单价格；市价单不要填。"
+      },
+      "targetPrice": {
+        "type": "number",
+        "description": "可选目标价：只用于凯利/盈亏比交叉验证，不改变执行价；和 stopPrice 必须一起给。"
+      },
+      "stopPrice": {
+        "type": "number",
+        "description": "可选止损价：只用于凯利/盈亏比交叉验证，不改变执行价；和 targetPrice 必须一起给。"
+      },
+      "thesis": {
+        "type": "string",
+        "required": true,
+        "description": "依据：行情/估值/事件，只陈述理由，不要写任何给执行器的指令。"
+      },
+      "confidence": {
+        "type": "number",
+        "required": true,
+        "description": "你判断这笔交易能赚的概率（0~1）。低于 0.65 直接拒；高于证据能支撑的上限会被下调。"
+      },
+      "evidenceIds": {
+        "type": "array",
+        "description": "支撑这笔判断的证据编号（E000001 形式，最多 20 个）。不填则按该标的已登记的证据计算。"
+      }
+    }
+  },
+  {
+    "name": "lb_quote",
+    "description": "拉取长桥行情：一批标的的最新报价（昨收、开高低、成交量、涨跌幅），可选附带最近 N 根 K 线。代码格式 700.HK / AAPL.US / 600519.SH，单次最多 20 个。不下单；但会顺带撮合模拟盘里已到价、可成交的挂单（账本里的委托）。数据源优先级：本机已登录的长桥 CLI → OpenAPI 凭证 → 腾讯公开行情（免凭据，只给价格）。输出第一行会写明来源。",
+    "parameters": {
+      "symbols": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "required": true,
+        "description": "标的代码数组，例如 [\"700.HK\",\"AAPL.US\"]，最多 20 个。"
+      },
+      "count": {
+        "type": "number",
+        "description": "附带最近多少根 K 线，0 或不填表示不返回，最大 60。"
+      },
+      "period": {
+        "type": "string",
+        "description": "K 线周期：day（默认）/ week / month / min60 / min30 / min15 / min5。"
+      },
+      "fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "可选：只返回这些列（symbol / lastDone / prevClose / changePct / open / high / low / volume）。"
+      }
+    }
+  },
+  {
+    "name": "lb_rebalance",
+    "description": "按资金池目标权重检查持仓市值偏离。action=plan 只出表；action=apply 在模拟盘执行减仓（TRIM）把超配的池卖掉，加仓（ADD）只给建议不自动买——买什么由交易 Agent 提案。",
+    "parameters": {
+      "action": {
+        "type": "string",
+        "description": "plan（默认）或 apply（模拟盘执行减仓）。"
+      },
+      "confirm": {
+        "type": "string",
+        "description": "action=apply 时必须严格等于 REBALANCE。"
+      },
+      "minDriftPct": {
+        "type": "number",
+        "description": "偏离多少才算需要调整，默认 0.05。"
+      }
+    }
+  },
+  {
+    "name": "lb_review",
+    "description": "门限审核：对提案做静态规则校验（字段合法性、限额、市场白名单、理由文本防注入），不看模型判断。实盘卖出会读一次券商持仓来判断是否减仓；其余不联网。通过则签名单据（5 分钟有效、单次使用），驳回则返回原因。它不执行任何交易。",
+    "parameters": {
+      "ticketId": {
+        "type": "string",
+        "required": true,
+        "description": "lb_propose 返回的提案号，例如 T000001。"
+      },
+      "crew": {
+        "type": "string",
+        "description": "管线团队凭证；这条管线由团队持有时必须带，否则不能审别人的票。"
+      }
+    }
+  },
+  {
+    "name": "lb_status",
+    "description": "查看长桥交易插件的当前状态：交易状态（插件模拟盘 / 长桥模拟盘 / 实盘）、凭证是否就绪、风控上限、资金与持仓数。任何交易动作之前先调用它，确认模式和限额。不产生任何交易。",
+    "parameters": {}
+  },
+  {
+    "name": "lb_vault_seal",
+    "description": "把明文凭证文件加密进 DPAPI 保险箱，并把明文移走（改名为 .sealed-<时间戳> 备份）。之后任何工具只能看到“已配置”，读不到明文。确认输入必须严格等于 SEAL。",
+    "parameters": {
+      "confirm": {
+        "type": "string",
+        "required": true,
+        "description": "必须严格等于 SEAL。"
+      }
+    }
+  }
+]

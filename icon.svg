@@ -1,0 +1,10 @@
+<svg width="36" height="36" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three rising candlestick bars standing on a bridge deck over an arch">
+  <path d="M13 53a21 21 0 0 1 38 0" stroke="#7FB3FF" stroke-width="4" stroke-linecap="round"/>
+  <rect x="10" y="38" width="44" height="5" rx="2.5" fill="#2D6BE6"/>
+  <path d="M18.5 23v5" stroke="#1FA971" stroke-width="2" stroke-linecap="round"/>
+  <rect x="15" y="28" width="7" height="10" rx="1.5" fill="#1FA971"/>
+  <path d="M31 18v5" stroke="#1FA971" stroke-width="2" stroke-linecap="round"/>
+  <rect x="27.5" y="23" width="7" height="15" rx="1.5" fill="#1FA971"/>
+  <path d="M43.5 14v5" stroke="#F2A73B" stroke-width="2" stroke-linecap="round"/>
+  <rect x="40" y="19" width="7" height="19" rx="1.5" fill="#F2A73B"/>
+</svg>

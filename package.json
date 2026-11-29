@@ -1,0 +1,56 @@
+{
+  "name": "longbridge-trader",
+  "version": "0.13.0",
+  "private": true,
+  "description": "Longbridge trading copilot with a Web panel: CLI/OpenAPI/public-feed quotes, signed tickets, capital pools and pipelines with whitelisted directions, evidence-capped confidence, low-confidence live proposals routed as shadow paper orders, a self-calibrating evidence model validated on a holdout slice (lb_learn), restart-safe state, stops/rebalancing, backtests, and a paper/live panel that can create and inspect pipelines, and pipelines that are just money + direction, each with its own signed agent-team token. Includes pipeline and team management views (create, inspect, rotate/close/delete a signed agent team), per-pipeline trade journals with realized P&L, and a per-team strategy timeline plus what each team is good at (read from its fills).",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.3 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "vendor",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "check:ui": "node scripts/build-ui.mjs --check",
+    "check:docs": "node scripts/gen-tool-docs.mjs --check",
+    "check:syntax": "bash scripts/check-syntax.sh",
+    "update:schema": "node scripts/dump-tools.mjs > test/tool-schema.snapshot.json",
+    "test:unit": "bash scripts/test-unit.sh",
+    "check": "npm run check:ui && npm run check:docs && npm run check:schema && npm run check:syntax && npm run test:unit && node test/exposure.mjs",
+    "test": "npm run build:ui && bash scripts/test-unit.sh && node test/load.mjs && node test/exposure.mjs && node test/smoke.mjs && node test/gates.mjs && node test/render.mjs && node test/panel.mjs && node test/modes.mjs && bash scripts/test-blackbox.sh && node test/flow.mjs && node test/broker.mjs && node test/parity.mjs && node test/fuzz.mjs && node test/replay.mjs",
+    "check:schema": "node scripts/check-schema.mjs",
+    "coverage:gate": "bash scripts/coverage.sh && node scripts/coverage.mjs --gate --silent",
+    "update:matrix": "node scripts/dump-matrix.mjs"
+  }
+}

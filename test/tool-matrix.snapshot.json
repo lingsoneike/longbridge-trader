@@ -1,0 +1,100 @@
+{
+  "groups": [
+    "market",
+    "trade",
+    "config",
+    "intel",
+    "admin"
+  ],
+  "presets": {
+    "full": {
+      "market": [
+        "lb_backtest",
+        "lb_brief",
+        "lb_orders",
+        "lb_performance",
+        "lb_positions",
+        "lb_quote",
+        "lb_status"
+      ],
+      "trade": [
+        "lb_cancel_order",
+        "lb_execute_ticket",
+        "lb_guard",
+        "lb_propose",
+        "lb_rebalance",
+        "lb_review"
+      ],
+      "config": [
+        "lb_allocate",
+        "lb_crew",
+        "lb_pipeline",
+        "lb_pools"
+      ],
+      "intel": [
+        "lb_evidence",
+        "lb_forecast",
+        "lb_learn",
+        "lb_outlook"
+      ],
+      "admin": [
+        "lb_corporate_action",
+        "lb_paper_reset",
+        "lb_vault_seal"
+      ]
+    },
+    "read-only": {
+      "market": [
+        "lb_brief",
+        "lb_orders",
+        "lb_performance",
+        "lb_positions",
+        "lb_status"
+      ],
+      "trade": [],
+      "config": [
+        "lb_pools"
+      ],
+      "intel": [
+        "lb_outlook"
+      ],
+      "admin": []
+    },
+    "custom": {
+      "market": [
+        "lb_backtest",
+        "lb_brief",
+        "lb_orders",
+        "lb_performance",
+        "lb_positions",
+        "lb_quote",
+        "lb_status"
+      ],
+      "trade": [
+        "lb_cancel_order",
+        "lb_execute_ticket",
+        "lb_guard",
+        "lb_propose",
+        "lb_rebalance",
+        "lb_review"
+      ],
+      "config": [
+        "lb_allocate",
+        "lb_crew",
+        "lb_pipeline",
+        "lb_pools"
+      ],
+      "intel": [
+        "lb_evidence",
+        "lb_forecast",
+        "lb_learn",
+        "lb_outlook"
+      ],
+      "admin": [
+        "lb_corporate_action",
+        "lb_paper_reset",
+        "lb_vault_seal"
+      ]
+    }
+  }
+}

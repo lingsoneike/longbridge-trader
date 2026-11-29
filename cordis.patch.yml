@@ -1,0 +1,86 @@
+# longbridge-trader bundle patch.
+#
+# `dsh.bundle.patch` layer: when this package is installed as a bundle, the
+# profile boot merges this single `insert` row, exactly like a manual mount
+# line in the profile's own cordis.patch.yml. Installing the package under
+# another entry id (an aggregate bundle) is allowed; the row below is the
+# bundle's own default mount.
+#
+# `mode: paper` is the safety default: live orders need the row's config
+# switched to `live` by the user, not by the plugin.
+#
+# Notional caps are per currency. One number (`100000`) applies to every
+# currency; an object sets them separately, which matters because 100000 HKD is
+# 7.8x tighter than 100000 USD. Daily caps reset on the *exchange* trading day
+# of each market, not at local midnight.
+#
+# Confidence gate: every proposal and every allocation must declare a
+# confidence. Anything below `minConfidence` is refused; anything above what the
+# registered evidence supports is lowered to the evidence ceiling (target 0.9).
+# Evidence that supports nothing caps at 0.5, below the 0.65 floor: citing
+# nothing cannot pass the gate.
+- insert:
+    - id: longbridge-trader
+      name: 'longbridge-trader'
+      config:
+        # state machine: paper and broker-paper are unlimited paper venues;
+        # live alone enforces money/count caps. mode: paper|broker-paper|live.
+        # Structural checks (lot/tick/session/whitelist/ticket) always stay.
+        mode: paper
+        maxOrderNotional: { HKD: 100000, USD: 20000, CNH: 100000 }
+        maxDailyOrders: 10
+        maxDailyNotional: { HKD: 300000, USD: 60000, CNH: 300000 }
+        allowedMarkets: [HK, US]
+        credentialsFile: ''
+        # Separate paper token used only for low-confidence live shadow orders.
+        # The main vault holds the live token; this file holds the Longbridge
+        # paper token so shadow orders never touch real money.
+        paperCredentialsFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader/paper-openapi.json'
+        auditFile: ''
+        paperFile: ''
+        poolsFile: ''
+        evidenceFile: ''
+        forecastsFile: ''
+        # Pipelines are created with money + direction only; the pipeline's own
+        # agent team fills the universe. Empty means %USERPROFILE%\.dsh\longbridge-trader\pipelines.json
+        pipelinesFile: ''
+        # One agent team per pipeline; tokens live here. Empty means crews.json
+        crewsFile: ''
+        learningFile: ''
+        paperInitialCash: 1000000
+        quoteTimeoutMs: 15000
+        maxPriceDriftPct: 0.05
+        minConfidence: 0.65
+        targetConfidence: 0.9
+        # Reads only: when Longbridge credentials are absent, quotes fall back to
+        # the public Tencent feed. Set false to disable the fallback entirely.
+        publicQuotes: true
+        # The local Longbridge CLI (already logged in via OAuth) is tried before
+        # the public feed. Set useCli: false to skip it; cliPath pins the binary.
+        useCli: true
+        cliPath: ''
+        stateFile: ''
+        backtestFile: ''
+        # Exit rules used by lb_guard. stopLossPct 0 disables the stop; maxHoldDays
+        # 0 disables the time stop. Percentages are fractions: -0.08 is -8%.
+        stopLossPct: -0.08
+        takeProfitPct: 0.2
+        maxHoldDays: 0
+        minDriftPct: 0.05
+        # Paper realism. A fill is priced at last done moved by slippageBps and
+        # charged the real fee table (stamp duty / levies / SEC+TAF), so the
+        # calibration ledger is not fed by a cost-free fantasy.
+        slippageBps: 5
+        # Resting limit orders expire after this long instead of waiting forever.
+        orderTtlMs: 28800000
+        # Shorts are opt-in: they need margin modelling the simulation only
+        # approximates (50% of notional by default).
+        allowShort: false
+        shortMarginRatio: 0.5
+        # Refuse orders while the market is closed (default). Set true only for
+        # markets whose session hours this plugin does not know.
+        allowOffHoursOrders: false
+        # Per-market holidays, e.g. { HK: ['2026-12-25'], US: ['2026-11-26'] }.
+        marketHolidays: {}
+        # Lot table used when the quote carries no lotSize, e.g. { '700.HK': 100 }.
+        boardLots: {}

@@ -1,0 +1,10 @@
+{
+  "symbol": "700.HK",
+  "quantity": 100,
+  "initialCash": { "HKD": 1000000 },
+  "candles": [
+    { "at": "2026-11-26T02:00:00.000Z", "lastDone": 400, "prevClose": 398, "volume": 1000000 },
+    { "at": "2026-11-26T03:00:00.000Z", "lastDone": 402, "prevClose": 400, "volume": 1200000 },
+    { "at": "2026-11-26T06:00:00.000Z", "lastDone": 405, "prevClose": 402, "volume": 1500000 }
+  ]
+}
