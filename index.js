@@ -200,6 +200,7 @@ import { createExecContext } from './lib/exec-context.js'
 import { createDriftGuard } from './lib/exec-drift.js'
 import { createExecRecheck } from './lib/exec-recheck.js'
 import { createExecPregate } from './lib/exec-pregate.js'
+import { createExecBurn } from './lib/exec-burn.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3067,6 +3068,8 @@ export function apply(ctx, config) {
 
   const preBurn = createExecPregate({ pipelineById, pipelineLabel, pipelineCheck, effectiveMode, pipelines })
 
+  const { burnTicket, executionMeta } = createExecBurn({ consumeTicket, burnJournal, persistState, tierOf })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -3671,30 +3674,8 @@ export function apply(ctx, config) {
 
         preBurn({ pending, ticketId, quote, liveLike, riskReducing, mode })
 
-        const consumed = consumeTicket(ticketId)
-        if (!consumed.ok) throw new Error(`[${consumed.code}] ${consumed.message}`)
-        // Journal the burn before touching state.json: if the JSON write below fails,
-        // the journal still prevents a restart from re-arming the ticket.
-        burnJournal.burn(ticketId)
-        if (persistState() === false) {
-          throw new Error(
-            '[PERSIST_FAILED] 票据已作废，但 state.json 写盘失败：为了不出现「重启后票据复活再执行一次」，本次不执行。请先修好 stateFile 的写权限再重试。',
-          )
-        }
-        const order = consumed.ticket.fields
-        // Attribution: which ticket, which pool, and the strongest evidence behind it.
-        const meta = {
-          ticketId,
-          role: pending.role,
-          pipeline: pending.pipeline ?? null,
-          evidenceIds: pending.evidence?.evidenceIds || [],
-          evidenceTier: tierOf(pending.evidence?.evidenceIds),
-          reason: pending.thesis ? String(pending.thesis).slice(0, 160) : null,
-          book: shadow ? 'shadow' : brokerVenue ? 'broker-paper' : 'paper',
-          venue: brokerVenue ? 'broker-paper' : 'live',
-          claimedConfidence: pending.evidence?.effective ?? pending.evidence?.claimed ?? null,
-          evidenceSnapshot: pending.evidence?.snapshot || [],
-        }
+        const order = burnTicket(ticketId)
+        const meta = executionMeta({ ticketId, pending, shadow, brokerVenue })
 
         if (mode === 'paper' || shadow) {
           const result = await placePaper(order, quote, pending.role, meta)
