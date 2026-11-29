@@ -194,6 +194,7 @@ import { createCorporateAction, CORPORATE_ACTION_DESCRIPTION, CORPORATE_ACTION_P
 import { createCancelOrder, CANCEL_ORDER_DESCRIPTION, CANCEL_ORDER_PARAMETERS } from './lib/tools/cancel-order.js'
 import { createReviewTool, REVIEW_DESCRIPTION, REVIEW_PARAMETERS } from './lib/tools/review.js'
 import { ticketBlockMessage, ticketVenues, tokenAudienceMessage } from './lib/ticket-exec-guard.js'
+import { staleQuoteMessage, priceDriftMessage } from './lib/exec-price.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3643,18 +3644,8 @@ export function apply(ctx, config) {
         // drift check below would happily compare today's price with yesterday's.
         if (liveLike) {
           const age = quoteAgeMs(quote, Date.now(), { market: marketOf(pending.fields.symbol) })
-          if (age === null) {
-            throw new Error(
-              `[STALE_QUOTE] ${pending.fields.symbol} 的行情没有时间戳，无法确认它是不是旧价；` +
-                '实盘宁可拒绝也不在无法判定时效的价格上成交，请换一个行情源或稍后重试。',
-            )
-          }
-          if (age > settings.maxQuoteAgeMs) {
-            throw new Error(
-              `[STALE_QUOTE] ${pending.fields.symbol} 的行情已经是 ${Math.round(age / 60000)} 分钟前的，` +
-                `超过 maxQuoteAgeMs=${Math.round(settings.maxQuoteAgeMs / 1000)} 秒；实盘不在旧价上成交，请重新取行情。`,
-            )
-          }
+          const stale = staleQuoteMessage({ symbol: pending.fields.symbol, age, maxQuoteAgeMs: settings.maxQuoteAgeMs })
+          if (stale) throw new Error(stale)
         }
 
         const snapshotPrice = Number(pending.snapshot?.lastDone)
@@ -3721,10 +3712,7 @@ export function apply(ctx, config) {
               burnJournal.burn(ticketId)
               const consumedForDrift = consumeTicket(ticketId)
               if (consumedForDrift.ok) persistState()
-              throw new Error(
-                `[PRICE_DRIFT] ${pending.fields.symbol} 已从提案时的 ${price(snapshotPrice)} 走到 ${price(livePrice)}` +
-                  `（${pct(drift)}，阈值 ${pct(settings.maxPriceDriftPct)}）。这张票作废，请重新提案。`,
-              )
+            throw new Error(priceDriftMessage({ symbol: pending.fields.symbol, snapshotPrice, livePrice, maxDriftPct: settings.maxPriceDriftPct, price, pct }))
             }
           }
         } else if (hasSnapshot && hasLive) {
@@ -3733,10 +3721,7 @@ export function apply(ctx, config) {
             burnJournal.burn(ticketId)
             const consumedForDrift = consumeTicket(ticketId)
             if (consumedForDrift.ok) persistState()
-            throw new Error(
-              `[PRICE_DRIFT] ${pending.fields.symbol} 已从提案时的 ${price(snapshotPrice)} 走到 ${price(livePrice)}` +
-                `（${pct(drift)}，阈值 ${pct(settings.maxPriceDriftPct)}）。这张票作废，请重新提案。`,
-            )
+            throw new Error(priceDriftMessage({ symbol: pending.fields.symbol, snapshotPrice, livePrice, maxDriftPct: settings.maxPriceDriftPct, price, pct }))
           }
         }
 
