@@ -156,6 +156,7 @@ import {
 } from './lib/outlook.js'
 import { performanceOf, calibrationFromTrades, pipelineLedger } from './lib/perf.js'
 import { sealCredentials, readPlainCredentials, quarantinePlainFile, isVaultAvailable } from './lib/vault.js'
+import { createVaultSeal, VAULT_SEAL_DESCRIPTION, VAULT_SEAL_PARAMETERS } from './lib/tools/vault-seal.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -5224,28 +5225,22 @@ export function apply(ctx, config) {
 
     tool({
       name: 'lb_vault_seal',
-      description:
-        '把明文凭证文件加密进 DPAPI 保险箱，并把明文移走（改名为 .sealed-<时间戳> 备份）。' +
-        '之后任何工具只能看到“已配置”，读不到明文。确认输入必须严格等于 SEAL。',
-      parameters: {
-        confirm: { type: 'string', required: true, description: '必须严格等于 SEAL。' },
-      },
+      description: VAULT_SEAL_DESCRIPTION,
+      parameters: VAULT_SEAL_PARAMETERS,
       output: TEXT_OUTPUT,
-      async execute(args) {
-        if (!confirmPhraseMatches(args, 'SEAL', { trim: false })) throw new Error('要把凭证封存，必须把 confirm 设成 SEAL。')
-        if (!isVaultAvailable()) throw new Error('当前环境没有可用的 DPAPI（仅 Windows 支持）。')
-        const plainFile = settings.credentialsFile || undefined
-        const plain = readPlainCredentials(plainFile)
-        if (!plain) throw new Error('没找到可封存的明文凭证；请先按 README 写入 %USERPROFILE%\\.longbridge\\openapi.json。')
-        const vaultPath = sealCredentials(plain)
-        const backup = quarantinePlainFile(plainFile)
-        audit(auditFile, { event: 'vault.sealed', vault: vaultPath, plaintextBackup: backup })
-        return [
-          `凭证已加密到 ${vaultPath}（DPAPI，仅当前 Windows 用户可解）。`,
-          backup ? `明文已移动为 ${backup}，确认工具能正常拉到行情后可手动删除。` : '没有找到明文文件需要移动。',
-        ].join('\n')
-      },
+      execute: createVaultSeal({
+        settings,
+        auditFile,
+        audit,
+        vault: {
+          isAvailable: isVaultAvailable,
+          readPlainCredentials,
+          sealCredentials,
+          quarantinePlainFile,
+        },
+      }),
     }),
+
 
     tool({
       name: 'lb_cancel_order',
