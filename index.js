@@ -195,6 +195,7 @@ import { createCancelOrder, CANCEL_ORDER_DESCRIPTION, CANCEL_ORDER_PARAMETERS } 
 import { createReviewTool, REVIEW_DESCRIPTION, REVIEW_PARAMETERS } from './lib/tools/review.js'
 import { ticketBlockMessage, ticketVenues, tokenAudienceMessage } from './lib/ticket-exec-guard.js'
 import { staleQuoteMessage, priceDriftMessage } from './lib/exec-price.js'
+import { createExecVenue } from './lib/exec-venue.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3012,6 +3013,21 @@ export function apply(ctx, config) {
 
   const allocateTool = createAllocateTool({ humanOnly })
 
+  // One read of the live mode per execution, shared by every later gate.
+  const resolveExecVenue = createExecVenue({
+    effectiveMode,
+    limitsEnforced,
+    paperOnly,
+    paperOnlyRefusal,
+    ticketModeMismatch,
+    ticketVenues,
+    paperCredentials,
+    brokerPaperAccount,
+    requireCredentials,
+    credentials,
+    tokenAudience,
+    tokenAudienceMessage,
+  })
   const tools = [
     tool({
       name: 'lb_status',
@@ -3576,46 +3592,9 @@ export function apply(ctx, config) {
         })
         if (!crewCheck.ok) throw new Error(`[${crewCheck.code}] ${crewCheck.message}`)
 
-        const mode = effectiveMode()
-        // The mode is read once and every later gate uses this value. Reading it
-        // again after an await was how a mid-flight switch to paper could still
-        // reach the live submit path with live credentials.
-        const enforceLimits = limitsEnforced()
-        const paperOnlyBlocked = paperOnlyRefusal({ paperOnly, mode, action: 'execute' })
-        if (paperOnlyBlocked) throw new Error(paperOnlyBlocked)
-        const broker = mode === 'broker-paper'
-        // An approval belongs to the mode it was granted in: switching paper→live in
-        // between must not upgrade an old paper ticket into a broker order.
-        const modeCheck = ticketModeMismatch(pending, mode)
-        if (modeCheck) throw new Error(`[${modeCheck.code}] ${modeCheck.message}`)
-        // A shadow ticket is signed with book=paper/broker-paper: even in live
-        // mode it may only fill the simulated ledger or the Longbridge paper
-        // account, so it must not require live credentials or a live confirm.
-        const { shadow, shadowBroker, brokerVenue, liveLike } = ticketVenues({ pending, mode })
-        let creds = null
-        let brokerPaperResolved = null
-        if (shadowBroker) {
-          brokerPaperResolved = await paperCredentials()
-          if (!brokerPaperResolved) {
-            throw new Error(
-              '[PAPER_TOKEN_REQUIRED] 这张影子单要提交到长桥模拟账户，但当前没有模拟盘凭证；' +
-                '请配置 paperCredentialsFile，或切到长桥模拟盘后再执行。',
-            )
-          }
-          creds = (await brokerPaperAccount(brokerPaperResolved)).creds
-        } else if (mode === 'live' && !shadow) creds = await requireCredentials()
-        else if (broker) creds = (await brokerPaperAccount()).creds
-        else creds = (await credentials()).creds
-        // A paper-trading token must never reach the live submit path. The broker
-        // would accept it and fill the paper account while the plugin reports live.
-        const audienceBlocked = tokenAudienceMessage({
-          mode,
-          shadow,
-          shadowBroker,
-          brokerVenue,
-          kind: tokenAudience(creds).kind,
-        })
-        if (audienceBlocked) throw new Error(audienceBlocked)
+        // Venue + credentials, decided once. See lib/exec-venue.js for the matrix.
+        const venue = await resolveExecVenue(pending)
+        const { mode, enforceLimits, shadow, shadowBroker, brokerVenue, liveLike, creds, brokerPaperResolved } = venue
 
         // Fresh price: a proposal made on a stale quote must not execute silently.
         let quote = cliQuoteMap([pending.fields.symbol])?.[pending.fields.symbol] ?? null
