@@ -199,6 +199,7 @@ import { createExecVenue } from './lib/exec-venue.js'
 import { createExecContext } from './lib/exec-context.js'
 import { createDriftGuard } from './lib/exec-drift.js'
 import { createExecRecheck } from './lib/exec-recheck.js'
+import { createExecPregate } from './lib/exec-pregate.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3064,6 +3065,8 @@ export function apply(ctx, config) {
     now: Date.now,
   })
 
+  const preBurn = createExecPregate({ pipelineById, pipelineLabel, pipelineCheck, effectiveMode, pipelines })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -3666,40 +3669,7 @@ export function apply(ctx, config) {
             }),
         })
 
-        // The pipeline may have been closed or shrunk between review and execution:
-        // a disabled pipeline, an edited whitelist or a used-up budget must stop it.
-        const ticketPipeline = pending.pipeline ? pipelineById(pipelines, pending.pipeline) : null
-        if (pending.pipeline && !ticketPipeline) {
-          throw new Error(
-            `[PIPELINE_UNKNOWN] 票据绑定的管线 ${pending.pipeline} 已经不在了（被删或未加载），票据作废，请重新提案。`,
-          )
-        }
-        if (ticketPipeline) {
-          if (ticketPipeline.enabled === false) {
-            throw new Error(`[PIPELINE_DISABLED] 管线 ${pipelineLabel(ticketPipeline)} 已停用，票据不能执行。`)
-          }
-          const pipeCheck = pipelineCheck(
-            ticketPipeline,
-            pending.fields,
-            quote,
-            ticketId,
-            liveLike ? 'live' : 'paper',
-            riskReducing,
-          )
-          if (!pipeCheck.ok) throw new Error(`[${pipeCheck.code}] ${pipeCheck.message}`)
-        }
-
-        // Last look before the irreversible step: every slow check above (credentials,
-        // quote, holdings, drift) awaited long enough for the panel to switch modes.
-        // Submitting a live order while the panel says "本地模拟" is exactly the
-        // confusion this refuses; the ticket is NOT burnt, so a retry still works.
-        const modeAfterChecks = effectiveMode()
-        if (modeAfterChecks !== mode) {
-          throw new Error(
-            `[MODE_CHANGED] 执行过程中交易模式从 ${mode} 变成了 ${modeAfterChecks}，这笔单没有提交；` +
-              '票据仍然有效，切回原模式后重试，或重新提案。',
-          )
-        }
+        preBurn({ pending, ticketId, quote, liveLike, riskReducing, mode })
 
         const consumed = consumeTicket(ticketId)
         if (!consumed.ok) throw new Error(`[${consumed.code}] ${consumed.message}`)
