@@ -72,13 +72,13 @@ cat coverage/coverage.md
 
 | 文件 | 行覆盖 |
 | --- | --- |
-| 全部 | **91.8%**（19944/21724，140 文件）；**自有代码 94.5%**（19617/20767，排除第三方 `vendor/`） |
-| `index.js`（组合根） | 82.6%（3925/4753） |
+| 全部 | **92.2%**（20089/21784，141 文件）；**自有代码 94.9%**（19762/20827，排除第三方 `vendor/`） |
+| `index.js`（组合根） | 83.9%（3852/4591） |
 | `vendor/longbridge/index.js`（第三方胶水） | 34.2% |
 | 外部适配器 `sdk.js` / `evidence.js` / `vault.js` / `tooling.js` | 84.6% / 87.1% / 93.9% / 98.5%（gate 要求 ≥80%） |
 | 其余 `lib/` 自由模块 | 全部 ≥90%（绝大多数 100%；`reconcile` 99.1%、`protections` 96.7%、`ticket-state` 96.8%、`pre-trade` 97.8%） |
 
-检查条数：契约层 164 条（load 24 · exposure 6 · smoke 16 · gates 61 · render 5 · panel 6 · modes 13 · flow 20 · broker 6 · parity 4 · fuzz 1 · replay 2），白盒 1574 条（139 个文件），黑盒 84 条（14 个文件：http 16 · tools 11 · directives 7 · fields 4 · protections 3 · lifecycle 3 · venue 3 · live 14 · routes 5 · admin 7 · watchdog-run 2 · errors 5 · market-open 2 · exposure 2）。
+检查条数：契约层 164 条（load 24 · exposure 6 · smoke 16 · gates 61 · render 5 · panel 6 · modes 13 · flow 20 · broker 6 · parity 4 · fuzz 1 · replay 2），白盒 1580 条（140 个文件），黑盒 84 条（14 个文件：http 16 · tools 11 · directives 7 · fields 4 · protections 3 · lifecycle 3 · venue 3 · live 14 · routes 5 · admin 7 · watchdog-run 2 · errors 5 · market-open 2 · exposure 2）。
 
 看数注意：
 
