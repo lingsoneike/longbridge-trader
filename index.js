@@ -202,6 +202,7 @@ import { createExecRecheck } from './lib/exec-recheck.js'
 import { createExecPregate } from './lib/exec-pregate.js'
 import { createExecBurn } from './lib/exec-burn.js'
 import { createExecPaper } from './lib/exec-paper.js'
+import { createBrokerCredentials } from './lib/broker-credentials.js'
 import { createExecLive } from './lib/exec-live.js'
 import {
   CLI_SOURCE,
@@ -814,23 +815,6 @@ export function apply(ctx, config) {
    * Opening a short is still an entry and still counts.
    */
 
-  async function credentials() {
-    return resolveCredentials(ctx, settings)
-  }
-
-  async function requireCredentials() {
-    const resolved = await credentials()
-    if (!resolved.creds) {
-      throw new Error(
-        `尚未配置长桥 OpenAPI 凭证。\n${(resolved.missing || []).map((m) => `- ${m}`).join('\n')}\n` +
-          '到 open.longbridge.com 完成开发者认证、创建应用后，把 App Key / App Secret / Access Token 写入 ' +
-          '`%USERPROFILE%\\.longbridge\\openapi.json`（或设置 credentialsFile），格式：' +
-          '{"appKey":"…","appSecret":"…","accessToken":"…"}。',
-      )
-    }
-    return resolved.creds
-  }
-
   function contexts(creds) {
     return getContexts(creds)
   }
@@ -883,6 +867,16 @@ export function apply(ctx, config) {
       return false
     }
   }
+
+  const { credentials, requireCredentials, paperCredentials, brokerPaperAccount } = createBrokerCredentials({
+    ctx,
+    settings,
+    readCredentialsFile,
+    resolveCredentials,
+    tokenAudience,
+    contexts,
+    withTimeout,
+  })
 
   /** Company names for a handful of symbols (CLI static, cached). Name lookup is a
    *  nicety: if the CLI cannot answer, callers fall back to the code itself. */
@@ -966,38 +960,6 @@ export function apply(ctx, config) {
    *  A live account and a paper account need different access tokens. If the user
    *  configured a separate paper credential file, use it; otherwise accept the
    *  current credentials only when they are already a paper token. */
-  async function paperCredentials() {
-    if (settings.paperCredentialsFile) {
-      const direct = readCredentialsFile(settings.paperCredentialsFile)
-      if (direct?.creds && tokenAudience(direct.creds).kind === 'paper') return direct
-    }
-    try {
-      const resolved = await credentials()
-      if (resolved.creds && tokenAudience(resolved.creds).kind === 'paper') return resolved
-    } catch {
-      // no credentials at all
-    }
-    return null
-  }
-
-  /** The Longbridge paper account: credentials only, never the CLI.
-   *  The CLI token belongs to the user's live OAuth session; using it here would
-   *  silently turn a paper-mode operation into a live-account read. */
-  async function brokerPaperAccount(resolved = null) {
-    const cred = resolved || (await paperCredentials())
-    if (!cred?.creds) {
-      throw new Error('[PAPER_TOKEN_REQUIRED] 长桥模拟盘需要 OpenAPI 模拟盘凭证；当前没有可用凭证。')
-    }
-    const audience = tokenAudience(cred.creds)
-    if (audience.kind !== 'paper') {
-      throw new Error(
-        '[PAPER_TOKEN_REQUIRED] 当前凭证不是长桥模拟盘 token（lb_papertrading），' +
-          '拒绝把它当作模拟账户使用；请换回模拟盘 token。',
-      )
-    }
-    return { creds: cred.creds, trade: contexts(cred.creds).trade }
-  }
-
   async function brokerPaperPositions(resolved = null) {
     const { trade } = await brokerPaperAccount(resolved)
     const positions = await withTimeout(trade.stockPositions(), settings.quoteTimeoutMs, '拉取模拟盘持仓')
@@ -3071,6 +3033,8 @@ export function apply(ctx, config) {
   const preBurn = createExecPregate({ pipelineById, pipelineLabel, pipelineCheck, effectiveMode, pipelines })
 
   const { burnTicket, executionMeta } = createExecBurn({ consumeTicket, burnJournal, persistState, tierOf })
+
+
 
   const runPaperExecution = createExecPaper({
     placePaper,
