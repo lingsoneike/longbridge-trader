@@ -210,6 +210,7 @@ import { resolveProposalTarget } from './lib/proposal-target.js'
 import { normalizeProposalInput } from './lib/proposal-input.js'
 import { createProposalTicket } from './lib/proposal-ticket.js'
 import { proposalShadow } from './lib/proposal-shadow.js'
+import { computeProposalSizing } from './lib/proposal-sizing.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3377,20 +3378,19 @@ export function apply(ctx, config) {
           book = shadow.book
           shadowNote = shadow.note
         }
-        const effectiveConfidence = info.resolved.ok ? info.resolved.effective : Number(info.resolved.effective ?? args.confidence)
-        const effectiveCap = info.resolved.cap ?? info.agg.cap
-
-        // Kelly is a sanity check on size, not a second risk gate: the order has
-        // already passed every hard cap above. Equity is only known for the paper
-        // book; live shows the fractions without inventing an account value.
-        const plan = proposalTradePlan(args, check.order, snapshot, settings)
-        const sizingEquity = effectiveMode() === 'paper' ? num(allowance.view?.equity?.[currency]) : null
-        const sizing = sizingCheck({
-          equity: sizingEquity,
-          notional: check.order.notional,
-          confidence: effectiveConfidence,
-          rewardRisk: plan.rewardRisk,
-          stopPct: plan.riskPct,
+        const { effectiveConfidence, effectiveCap, plan, sizing, sizingEquity } = computeProposalSizing({
+          resolved: info.resolved,
+          agg: info.agg,
+          args,
+          order: check.order,
+          snapshot,
+          settings,
+          allowance,
+          currency,
+          mode,
+          num,
+          proposalTradePlan,
+          sizingCheck,
         })
 
         const { ticket } = createProposalTicket({
