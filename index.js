@@ -205,6 +205,7 @@ import { createExecPaper } from './lib/exec-paper.js'
 import { createBrokerCredentials } from './lib/broker-credentials.js'
 import { createExecLive } from './lib/exec-live.js'
 import { proposalResponse } from './lib/proposal-response.js'
+import { createProposalSnapshot } from './lib/proposal-snapshot.js'
 import {
   CLI_SOURCE,
   cliKlineHistory,
@@ -3068,6 +3069,18 @@ export function apply(ctx, config) {
     price,
   })
 
+  const snapshotFor = createProposalSnapshot({
+    credentials,
+    cliQuoteMap,
+    quoteMap,
+    fetchQuotes,
+    publicQuoteMap,
+    num,
+    now: () => Date.now(),
+    CLI_SOURCE,
+    FEED_SOURCE,
+  })
+
   const tools = [
     tool({
       name: 'lb_status',
@@ -3240,60 +3253,7 @@ export function apply(ctx, config) {
           }
         }
 
-        let snapshot = null
-        const resolved = await credentials()
-        const cliSnapshot = cliQuoteMap([fields.symbol])?.[fields.symbol]
-        if (cliSnapshot) {
-          snapshot = {
-            symbol: fields.symbol,
-            lastDone: num(cliSnapshot.lastDone),
-            prevClose: num(cliSnapshot.prevClose),
-            // The board lot is part of the snapshot: review reads it back from the
-            // ticket, and HK live rules cannot check a hand lot without it.
-            lotSize: Number.isInteger(Number(cliSnapshot.lotSize)) && Number(cliSnapshot.lotSize) > 0
-              ? Number(cliSnapshot.lotSize)
-              : null,
-            // The time the quote was fetched (CLI gives no exchange timestamp), so
-            // the drift check knows how old the number is rather than when we asked.
-            at: num(cliSnapshot.timestamp) || Date.now(),
-            quotedAt: cliSnapshot.quotedAt || null,
-            source: cliSnapshot.source || CLI_SOURCE,
-          }
-        } else if (resolved.creds) {
-          try {
-            const q = quoteMap(await fetchQuotes(resolved.creds, [fields.symbol]))[fields.symbol]
-            if (q) {
-              snapshot = {
-                symbol: fields.symbol,
-                lastDone: num(q.lastDone),
-                prevClose: num(q.prevClose),
-                lotSize: Number.isInteger(Number(q.lotSize)) && Number(q.lotSize) > 0 ? Number(q.lotSize) : null,
-                at: num(q.timestamp) || Date.now(),
-                quotedAt: q.quotedAt || null,
-                source: q.source || 'openapi',
-              }
-            }
-          } catch {
-            snapshot = null
-          }
-        }
-        if (!snapshot) {
-          // No credentials, or the live call failed: a public snapshot still beats
-          // nothing, and it is all the paper price-drift check can use.
-          const fallback = await publicQuoteMap([fields.symbol])
-          const q = fallback?.[fields.symbol]
-          if (q) {
-            snapshot = {
-              symbol: fields.symbol,
-              lastDone: num(q.lastDone),
-              prevClose: num(q.prevClose),
-              lotSize: Number.isInteger(Number(q.lotSize)) && Number(q.lotSize) > 0 ? Number(q.lotSize) : null,
-              at: num(q.timestamp) || Date.now(),
-              quotedAt: q.quotedAt || null,
-              source: q.source || FEED_SOURCE,
-            }
-          }
-        }
+        const snapshot = await snapshotFor(fields.symbol)
         // One symbol belongs to one pool: say so now, not when the order is placed.
         const clash = paper.poolConflict(fields.symbol, role)
         if (clash) throw new Error(`[POOL_CONFLICT] ${clash}`)
