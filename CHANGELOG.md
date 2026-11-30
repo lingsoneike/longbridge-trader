@@ -4,6 +4,16 @@ Defect history stays in `FIXES.md`; this file records behavior and surface chang
 
 ## 0.13.0 — unreleased
 
+### 风控与观测（第五轮）
+
+- 保护锁按场地（local / broker）隔离，`lastCloseAt` 与权益曲线同样分场地。
+- 新增 `lib/order-truth.js`：撤单按成交明细返回 `{filled, remaining}`，只释放未成交额度。
+- 预测结算冻结 `basisAt` 与 `evidenceProfile`；到期 24 小时后结算标 `late` 且降为弱样本。
+- 留出集按 `sampleKey` 持久化消耗，耗尽返回 `HOLDOUT_EXHAUSTED`。
+- `lb_observe` 支持 `format: 'json'` 信封与 `seq` 游标；审计记录带单调序号。
+- 对账 runner 版本化 gate：`lib/reconcile-gate.js`，watchdog / 启动 / 未知提交后触发。
+- `lb_outlook` 增加 `eligible / eligibleHitRate`，Brier 与 delta 只统计可定价样本。
+
 ### Added
 
 - **Tool catalog and exposure.** 24 tools carry `{group, risk, mutating}` metadata;

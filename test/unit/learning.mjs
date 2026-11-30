@@ -265,6 +265,16 @@ s.test('evaluateLearning: a consistent losing sample sets the model on the holdo
   assert.equal(r.reason, '留出集 Brier 0.8603 → 0.8082，改善 0.0521')
 })
 
+s.test('evaluateLearning: a consumed holdout cannot judge a second candidate', () => {
+  const first = evaluateLearning(losingSamples(30), { now: NOW })
+  assert.equal(first.ok, true)
+  assert.equal(first.holdoutKeys.length, 9)
+  const second = evaluateLearning(losingSamples(30), { now: NOW, consumedHoldout: first.holdoutKeys })
+  assert.equal(second.ok, false)
+  assert.equal(second.code, 'HOLDOUT_EXHAUSTED')
+  assert.match(second.message, /旧的留出样本已消耗/)
+})
+
 s.test('evaluateLearning: all-winning history misses the Brier margin and holds', () => {
   const r = evaluateLearning(winningSamples(30), { now: NOW })
   assert.equal(r.ok, false)
@@ -298,6 +308,8 @@ s.test('applyModel: bumps the generation and records the full audit entry', () =
   const state = defaultLearningState()
   const evaluation = evaluateLearning(losingSamples(30), { now: NOW })
   const r = applyModel(state, evaluation, { now: NOW, note: '  keep it  ' })
+  assert.equal(r.ok, true)
+  assert.equal(state.holdoutSeen.length, 9, 'the rows that judged this generation are consumed')
   assert.equal(r.ok, true)
   assert.equal(state.generation, 1)
   assert.equal(state.model.generation, 1)
@@ -604,6 +616,17 @@ s.test('loadLearning: stored samples and history are capped at their limits', ()
 s.test('saveLearning: returns false when the target cannot be replaced', () => {
   const targetDir = s.dir('learn')
   assert.equal(saveLearning(targetDir, defaultLearningState()), false, 'renaming a file over a directory fails')
+})
+
+s.test('replaying the same samples yields the same candidate', () => {
+  const first = evaluateLearning(losingSamples(30), { now: NOW })
+  const second = evaluateLearning(losingSamples(30), { now: NOW })
+  // `updatedAt` is wall-clock metadata, not a fitted parameter: compare the model
+  // itself through the fields the replay must reproduce.
+  assert.equal(second.candidate.capSpan, first.candidate.capSpan)
+  assert.equal(second.candidate.capFloor, first.candidate.capFloor)
+  assert.deepEqual(second.holdout, first.holdout)
+  assert.deepEqual(second.diff, first.diff)
 })
 
 await s.run()

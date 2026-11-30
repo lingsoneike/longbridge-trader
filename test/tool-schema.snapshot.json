@@ -400,6 +400,10 @@
       "since": {
         "type": "number",
         "description": "events 只要这个毫秒时间戳之后的记录（可选）。"
+      },
+      "format": {
+        "type": "string",
+        "description": "text（默认，人读）或 json（agent 读，带 schemaVersion 与 nextCursor）。"
       }
     }
   },

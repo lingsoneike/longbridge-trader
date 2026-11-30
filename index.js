@@ -139,6 +139,7 @@ import {
   planGuardActions,
 } from './lib/watchdog.js'
 import { reconcileGateRefusal } from './lib/reconcile.js'
+import { initialReconcileGate, advanceReconcileGate } from './lib/reconcile-gate.js'
 import { describePreTrade, preTradeCheck, preTradeMessage } from './lib/pre-trade.js'
 import { createProposalGate } from './lib/proposal-gate.js'
 import { POOLS_DESCRIPTION, createPoolsTool } from './lib/tools/pools.js'
@@ -510,29 +511,41 @@ export function apply(ctx, config) {
     return state
   }
 
-  function protectionClosedTrades() {
+  // Only the book that produced the loss may arm its own venue lock. Broker
+  // closes are not reconstructable offline, so the broker scope starts empty
+  // rather than borrowing the sandbox's history.
+  function protectionVenue() {
+    return mode === 'live' ? 'broker' : 'local'
+  }
+
+  function protectionClosedTrades(venue = protectionVenue()) {
+    if (venue !== 'local') return []
     return closedTradesFromOrders(paper.state?.orders)
   }
 
   /** @returns {{active:Array<object>, state:object}} locks that block new entries now. */
-  function protectionSnapshot(now = Date.now()) {
+  function protectionSnapshot(now = Date.now(), venue = protectionVenue()) {
     const state = protectionsState()
     const result = evaluateProtections({
       now,
-      closedTrades: protectionClosedTrades(),
-      equityCurve: state.equityCurve,
+      venue,
+      closedTrades: protectionClosedTrades(venue),
+      equityCurve: (Array.isArray(state.equityCurve) ? state.equityCurve : []).filter(
+        (point) => (point?.venue || 'local') === venue,
+      ),
       config: settings.watchdog.protections,
       state,
     })
     const before = JSON.stringify(state.active)
-    const priorKeys = new Set(state.active.map((lock) => `${lock.scope}:${lock.code}`))
+    const priorKeys = new Set(state.active.map((lock) => `${lock.venue || 'local'}:${lock.scope}:${lock.code}`))
     state.active = result.nextState.active
     if (JSON.stringify(state.active) !== before) {
       persistState()
       for (const lock of state.active) {
-        if (priorKeys.has(`${lock.scope}:${lock.code}`)) continue
+        if (priorKeys.has(`${lock.venue || 'local'}:${lock.scope}:${lock.code}`)) continue
         audit(auditFile, {
           event: 'protection.open',
+          venue: lock.venue || 'local',
           scope: lock.scope,
           code: lock.code,
           reason: lock.reason,
@@ -543,8 +556,8 @@ export function apply(ctx, config) {
     return { active: result.active, state }
   }
 
-  function entryProtections(symbol) {
-    const { active } = protectionSnapshot()
+  function entryProtections(symbol, venue = protectionVenue()) {
+    const { active } = protectionSnapshot(Date.now(), venue)
     return entryLocks(active, symbol)
   }
 
@@ -763,7 +776,9 @@ export function apply(ctx, config) {
   let lastReconcile = { unknown: 0, at: 0 }
   // Startup gate: until one reconcile has actually run in a broker mode, opening
   // proposals stay closed. Paper mode has no broker rows to reconcile.
-  let reconcileGate = { checked: false, unknown: 0, at: null }
+  const bootId = randomUUID()
+  let reconcileGate = initialReconcileGate(bootId)
+  let reconcileInFlight = null
   const idempotency = createIdempotency()
 
   /** Persist an intent before the broker call; returns false if state.json failed. */
@@ -1337,7 +1352,7 @@ export function apply(ctx, config) {
       // realised P&L and must not lock the symbol against itself.
       if (Number.isFinite(Number(result.order?.realizedPnl))) {
         const saved = protectionsState()
-        saved.lastCloseAt[String(order.symbol).toUpperCase()] = Date.now()
+        saved.lastCloseAt[`${protectionVenue()}:${String(order.symbol).toUpperCase()}`] = Date.now()
         persistState()
       }
       // `quantity` is the unfilled remainder after a partial fill; charging the
@@ -1620,6 +1635,91 @@ export function apply(ctx, config) {
     return ordersFetcher(trade, venue)
   }
 
+  /**
+   * Reconcile without the panel. Startup, an unknown submit and the watchdog
+   * all call this, so a machine that never opens the UI still converges. The
+   * gate is shared by reference through `reconcileGate`; callers read it via
+   * getters, never a captured copy.
+   */
+  async function reconcileNow(reason = 'manual') {
+    const modeNow = effectiveMode()
+    if (modeNow !== 'live' && modeNow !== 'broker-paper') return { skipped: '纸面模式无需对账' }
+    if (reconcileInFlight) return reconcileInFlight
+    reconcileInFlight = (async () => {
+      let trade = null
+      try {
+        if (modeNow === 'broker-paper') {
+          trade = (await brokerPaperAccount()).trade
+        } else {
+          const resolved = await credentials()
+          if (resolved?.creds) trade = contexts(resolved.creds).trade
+        }
+      } catch (error) {
+        reconcileGate = advanceReconcileGate(reconcileGate, {
+          error: `读不到券商账户：${explainError(error)}`,
+          source: reason,
+          reason,
+        })
+        return { error: reconcileGate.lastError }
+      }
+      if (!trade) {
+        reconcileGate = advanceReconcileGate(reconcileGate, {
+          error: '读不到券商交易上下文',
+          source: reason,
+          reason,
+        })
+        return { error: reconcileGate.lastError }
+      }
+      let orders
+      try {
+        orders = await brokerOrdersFor(trade, modeNow)
+      } catch (error) {
+        reconcileGate = advanceReconcileGate(reconcileGate, {
+          error: `读不到券商委托：${explainError(error)}`,
+          source: reason,
+          reason,
+        })
+        return { error: reconcileGate.lastError }
+      }
+      if (!orders) {
+        reconcileGate = advanceReconcileGate(reconcileGate, {
+          error: '券商委托列表返回空响应',
+          source: reason,
+          reason,
+        })
+        return { error: reconcileGate.lastError }
+      }
+      const reconciled = reconcileStep({
+        brokerLike: true,
+        brokerTrade: trade,
+        intents: persisted.liveOrders,
+        orders: orders.rows || orders.all || [],
+        now: Date.now(),
+        statusName: brokerStatusName,
+        previousUnknown: reconcileGate.unknown,
+      })
+      if (reconciled.changes.length) {
+        persisted.liveOrders = reconciled.intents
+        persistState()
+      }
+      if (reconciled.audit) audit(auditFile, { event: 'live.reconcile', mode: modeNow, ...reconciled.audit })
+      lastReconcile = { unknown: reconciled.result.unknown, at: reconciled.result.at }
+      reconcileGate = advanceReconcileGate(reconcileGate, {
+        checked: true,
+        unknown: reconciled.result.unknown,
+        at: reconciled.result.at,
+        source: reason,
+        reason,
+      })
+      return { ok: true, gate: reconcileGate }
+    })()
+    try {
+      return await reconcileInFlight
+    } finally {
+      reconcileInFlight = null
+    }
+  }
+
   function brokerPerformanceFor(trade) {
     return performanceFetcher(trade)
   }
@@ -1694,8 +1794,14 @@ export function apply(ctx, config) {
       }
       if (reconciled.audit) audit(auditFile, { event: 'live.reconcile', mode, ...reconciled.audit })
       lastReconcile = { unknown: reconciled.result.unknown, at: reconciled.result.at }
-      reconcileGate = reconciled.gate
-      reconcileBlock = reconciled.block
+      reconcileGate = advanceReconcileGate(reconcileGate, {
+        checked: true,
+        unknown: reconciled.result.unknown,
+        at: reconciled.result.at,
+        source: 'snapshot',
+        reason: 'ui-snapshot',
+      })
+      reconcileBlock = { ...reconciled.block, revision: reconcileGate.revision, source: reconcileGate.source, lastError: reconcileGate.lastError }
     }
 
     const guardRows = brokerLike
@@ -2504,6 +2610,9 @@ export function apply(ctx, config) {
     const startedAt = Date.now()
     try {
       const mode = effectiveMode()
+      // A machine that never opens the panel still needs the reconcile to
+      // advance: the gate is what lets execution through in broker modes.
+      if (mode !== 'paper') await reconcileNow('watchdog').catch(() => {})
       // Broker modes read the broker book; paper mode reads its own ledger.
       const brokerPositions = mode === 'paper' ? null : await brokerGuardPositions()
       const symbols = watchdogSymbols(brokerPositions || [])
@@ -2564,7 +2673,7 @@ export function apply(ctx, config) {
         const total = equityInBase(equity, settings.fx)
         const last = saved.equityCurve[saved.equityCurve.length - 1]
         if (Number.isFinite(total.total) && total.total > 0 && (!last || startedAt - Number(last.at) >= 3_600_000)) {
-          saved.equityCurve.push({ at: startedAt, equity: total.total })
+          saved.equityCurve.push({ at: startedAt, equity: total.total, venue: 'local' })
           if (saved.equityCurve.length > 1000) saved.equityCurve = saved.equityCurve.slice(-1000)
           persistState()
         }
@@ -2917,7 +3026,7 @@ export function apply(ctx, config) {
     protectionSnapshot,
     protectionRules,
     protectionStatus,
-    reconcileGate,
+    reconcile: () => reconcileGate,
     orphanLiveIntents,
     persisted,
     listTickets,
@@ -2951,6 +3060,7 @@ export function apply(ctx, config) {
   })
 
   const observeHandler = createObserveTool({
+    bootId: () => bootId,
     effectiveMode,
     startedAt: pluginStartedAt,
     now: () => Date.now(),
@@ -3103,6 +3213,9 @@ export function apply(ctx, config) {
     burnJournal,
     audit,
     auditFile,
+    onUnknown: () => {
+      reconcileNow('unknown-submit').catch(() => {})
+    },
     rememberOrder,
     describeOrder,
   })
@@ -3336,7 +3449,7 @@ export function apply(ctx, config) {
         const gateMode = effectiveMode()
         const gate = createProposalGate({
           reconcileGateRefusal,
-          entryProtections,
+          entryProtections: (symbol) => entryProtections(symbol, gateMode === 'live' ? 'broker' : 'local'),
           lockReason,
           splitRefusal,
           maxQuoteAgeMs: settings.maxQuoteAgeMs,
@@ -3640,7 +3753,7 @@ export function apply(ctx, config) {
         // to refuse without consuming the ticket.
         const dynamic = execDynamicRefusal({
           riskReducing,
-          locks: entryProtections(pending.fields.symbol),
+          locks: entryProtections(pending.fields.symbol, liveLike ? 'broker' : 'local'),
           lockReason,
           reconcileChecked: liveLike ? Boolean(reconcileGate.checked) : true,
           reconcileUnknown: liveLike ? reconcileGate.unknown : 0,
@@ -3876,6 +3989,16 @@ export function apply(ctx, config) {
       }
     }
   }, 'longbridge-trader: tools')
+
+  // Startup reconcile is best-effort: a slow or dead broker must not delay the
+  // plugin loading, and a failed attempt is recorded on the gate instead of
+  // being thrown into the host.
+  ctx.effect(() => {
+    const timer = setTimeout(() => {
+      reconcileNow('startup').catch(() => {})
+    }, 0)
+    return () => clearTimeout(timer)
+  }, 'longbridge-trader: startup reconcile')
 }
 
 

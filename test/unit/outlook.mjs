@@ -167,8 +167,10 @@ s.test('createForecast: builds the documented item with upper-cased ids and trun
     effectiveConfidence: 0.75,
     evidenceIds: Array.from({ length: 20 }, (_, i) => `E${i}`),
     evidenceSnapshot: Array.from({ length: 6 }, (_, i) => ({ tier: 'wire', i })),
+    evidenceProfile: null,
     thesis: 'x'.repeat(800),
     createdAt: NOW,
+    basisAt: NOW,
     dueAt: NOW + 3 * DAY,
     settledAt: null,
     outcome: null,
@@ -316,7 +318,7 @@ s.test('settleForecast: the grading price source decides priceWeak', () => {
 s.test('forecastStats: empty ledger has null rates and a zero calibration delta', () => {
   assert.deepEqual(forecastStats(defaultForecastState(), { now: NOW }), {
     role: null, pipelineId: null, total: 0, settled: 0, open: 0, wins: 0, flats: 0,
-    hitRate: null, brier: null, delta: 0, overdue: [],
+    hitRate: null, eligible: 0, eligibleHitRate: null, brier: null, delta: 0, overdue: [],
   })
 })
 
@@ -448,6 +450,20 @@ s.test('confidenceAudit: limit keeps the newest rows (limit 0 means no slicing)'
   assert.deepEqual(confidenceAudit(state, { items: [] }, { limit: 2 }).rows.map((r) => r.id), ['F3', 'F4'])
   // slice(-0) === slice(0), so limit 0 returns everything. Documented current behaviour.
   assert.deepEqual(confidenceAudit(state, { items: [] }, { limit: 0 }).rows.map((r) => r.id), ['F0', 'F1', 'F2', 'F3', 'F4'])
+})
+
+await s.run()
+
+s.test('settleForecast: a settle more than a day late is weak, not evidence', () => {
+  const state = defaultForecastState()
+  const r = createForecast(state, { symbol: '700.hk', direction: 'up', confidence: 0.7, horizonDays: 1, basePrice: 100, baseSource: 'market', now: NOW })
+  assert.equal(r.ok, true)
+  const settled = settleForecast(state, r.item.id, { price: 105, now: NOW + DAY + 25 * 60 * 60 * 1000, priceSource: '腾讯财经' })
+  assert.equal(settled.ok, true)
+  assert.equal(settled.item.late, true)
+  assert.equal(settled.item.priceWeak, true)
+  const early = settleForecast(state, r.item.id, { price: 106, now: NOW + DAY + 60_000, priceSource: '腾讯财经' })
+  assert.equal(early.code, 'ALREADY_SETTLED')
 })
 
 await s.run()

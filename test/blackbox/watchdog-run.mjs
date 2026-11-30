@@ -48,7 +48,9 @@ const app = await boot({
   publicQuotes: false,
   useCli: true,
   cliPath: 'fake-longbridge',
-  watchdog: { enabled: true, intervalMs: 1000, autoClose: true },
+  // autoClose stays off: whether the venue is open depends on the wall clock, and
+  // this suite must observe the same ledger on a Monday morning and a Sunday.
+  watchdog: { enabled: true, intervalMs: 1000, autoClose: false },
 })
 const s = suite('blackbox-watchdog')
 

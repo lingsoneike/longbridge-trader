@@ -148,10 +148,30 @@ s.test('a malformed persisted lock is ignored rather than trusted forever', () =
   assert.deepEqual(result.active, [])
 })
 
-s.test('nextState keeps only scope/code/reason/since/until', () => {
+s.test('nextState keeps only scope/code/reason/since/until/venue', () => {
   const state = { active: [{ scope: 'GLOBAL', code: 'COOLDOWN', reason: 'r', since: NOW - HOUR, until: NOW + HOUR, extra: 1 }] }
   const result = evaluateProtections({ now: NOW, config: config(), state })
-  assert.deepEqual(Object.keys(result.nextState.active[0]).sort(), ['code', 'reason', 'scope', 'since', 'until'])
+  assert.deepEqual(Object.keys(result.nextState.active[0]).sort(), ['code', 'reason', 'scope', 'since', 'until', 'venue'])
+})
+
+s.test('locks belong to the venue that produced them', () => {
+  const now = Date.now()
+  const config = { stoplossGuard: { enabled: true, lookbackHours: 24, tradeLimit: 1, stopMinutes: 120 } }
+  const trades = [{ closedAt: now - 60_000, pnl: -10 }]
+  const local = evaluateProtections({ now, venue: 'local', closedTrades: trades, config, state: { active: [] } })
+  assert.equal(local.active.length, 1)
+  assert.equal(local.active[0].venue, 'local')
+  // The same history evaluated for the broker venue yields nothing: the sandbox
+  // loss cannot mute live trading.
+  const broker = evaluateProtections({
+    now,
+    venue: 'broker',
+    closedTrades: [],
+    config,
+    state: { active: [{ venue: 'local', scope: 'global', code: 'STOPLOSS_GUARD', reason: 'x', since: now, until: now + 60_000 }] },
+  })
+  assert.equal(broker.active.length, 0)
+  assert.deepEqual(broker.nextState.active, [])
 })
 
 await s.run()

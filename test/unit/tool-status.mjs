@@ -36,7 +36,7 @@ function make(overrides = {}) {
     protectionSnapshot: () => ({ active: [] }),
     protectionRules: () => [],
     protectionStatus: () => '当前没有解锁中的保护',
-    reconcileGate: { checked: false, unknown: 0 },
+    reconcile: () => overrides.reconcileGateState || { checked: false, unknown: 0, revision: 0, source: null, at: null, lastError: null },
     orphanLiveIntents: () => [],
     persisted: { liveOrders: [] },
     listTickets: () => [],

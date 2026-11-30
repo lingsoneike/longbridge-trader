@@ -88,7 +88,7 @@ await check('default exposure registers all 25 tools', () => {
 full.disposeAll()
 
 const readOnly = boot({ toolExposure: 'read-only' })
-await check('read-only exposure registers exactly the seven read tools', () => {
+await check('read-only exposure registers exactly the eight read tools', () => {
   assert.deepEqual(readOnly.names, [
     'lb_brief',
     'lb_observe',
