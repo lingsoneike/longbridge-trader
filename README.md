@@ -27,6 +27,7 @@ beats the current model on a held-out slice (`lb_learn`).
 | [protections.md](docs/protections.md) | stop-loss guard, drawdown guard, cooldown |
 | [security.md](docs/security.md) | threat model, modes, tickets, audit, credentials |
 | [token.md](docs/token.md) | response shaping and the byte cap |
+| [discipline.md](docs/discipline.md) | discipline instrumentation and the daily report |
 | [roadmap.md](docs/roadmap.md) | what is planned and what is done |
 | [release.md](docs/release.md) | release-note template |
 
