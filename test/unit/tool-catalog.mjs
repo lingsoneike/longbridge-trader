@@ -24,7 +24,7 @@ const s = suite('tool-catalog')
 s.test('catalog: names are unique and known to the registry', () => {
   const names = TOOL_CATALOG.map((entry) => entry.name)
   assert.equal(new Set(names).size, names.length)
-  assert.equal(names.length, 24)
+  assert.equal(names.length, 25)
   for (const name of names) assert.ok(name.startsWith('lb_'))
   assert.ok(isKnownTool('lb_status'))
   assert.ok(!isKnownTool('lb_order'))
@@ -43,7 +43,7 @@ s.test('catalog: every row has a known group, risk and matching mutating flag', 
 s.test('catalog: the read-only allowlist contains only non-mutating tools', () => {
   assert.deepEqual(
     [...READ_ONLY_TOOLS].sort(),
-    ['lb_brief', 'lb_orders', 'lb_outlook', 'lb_performance', 'lb_pools', 'lb_positions', 'lb_status'],
+    ['lb_brief', 'lb_observe', 'lb_orders', 'lb_outlook', 'lb_performance', 'lb_pools', 'lb_positions', 'lb_status'],
   )
   for (const name of READ_ONLY_TOOLS) {
     const entry = CATALOG_BY_NAME.get(name)
@@ -96,7 +96,7 @@ s.test('resolveToolExposure: custom with no enabled group warns instead of silen
 })
 
 s.test('visibleToolNames: full, read-only and custom surfaces', () => {
-  assert.equal(visibleToolNames('full', undefined).size, 24)
+  assert.equal(visibleToolNames('full', undefined).size, 25)
   assert.deepEqual([...visibleToolNames('read-only', undefined)].sort(), [...READ_ONLY_TOOLS].sort())
 
   const market = visibleToolNames('custom', { market: true })

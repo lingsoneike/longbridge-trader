@@ -35,6 +35,16 @@ s.test('summary counts errors per tool and keeps the last error', () => {
   assert.equal(summary.lastError, null)
 })
 
+s.test('sinceBoot counts every call even after the ring wraps', () => {
+  const bootLedger = createAuditLedger({ ringSize: 2, now: () => clock })
+  for (let i = 0; i < 5; i += 1) bootLedger.record({ tool: 'lb_status', ok: i !== 0, ms: 1 })
+  const summary = bootLedger.summary()
+  assert.equal(summary.calls, 2, 'the ring only remembers two rows')
+  assert.equal(summary.sinceBoot.calls, 5, 'the process saw all five')
+  assert.equal(summary.sinceBoot.errors, 1)
+  assert.equal(summary.sinceBoot.byTool.lb_status, 5)
+})
+
 s.test('the ring keeps only the newest rows', () => {
   ledger.record({ tool: 'lb_quote', ok: true, ms: 3 })
   ledger.record({ tool: 'lb_orders', ok: true, ms: 4 })

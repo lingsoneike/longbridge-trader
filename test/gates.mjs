@@ -781,7 +781,7 @@ t('live intents merge by clientRequestId and preserve their pipeline', () => {
   assert.equal(findLiveIntent(rows, { orderId: '123456' }).clientRequestId, 'c-2')
 })
 
-t('rejected and stale live intents are pruned', () => {
+t('rejected live intents are pruned, unresolved ones survive any age', () => {
   const now = Date.now()
   const rows = [
     newLiveIntent({ clientRequestId: 'c-keep', ticketId: 'T1', state: 'unknown' }, now),
@@ -789,7 +789,8 @@ t('rejected and stale live intents are pruned', () => {
     newLiveIntent({ clientRequestId: 'c-old', ticketId: 'T3', state: 'unknown' }, now - 31 * 86_400_000),
   ]
   const kept = pruneLiveIntents(rows, now)
-  assert.deepEqual(kept.map((row) => row.clientRequestId), ['c-keep'])
+  // 31 天前仍未对上的意图不能静默删掉：它可能真的是一条券商已受理的实盘单。
+  assert.deepEqual(kept.map((row) => row.clientRequestId), ['c-keep', 'c-old'])
 })
 
 t('kelly fraction matches the closed form and flags no edge', () => {

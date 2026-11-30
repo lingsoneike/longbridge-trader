@@ -329,30 +329,26 @@ s.test('reconcileLiveIntents counts a settled broker status and nulls absent fil
   })
 })
 
-s.test('reconcileLiveIntents drops intents past the retention window as stale', () => {
+s.test('a stale intent is matched before age is allowed to drop it', () => {
   const result = reconcileLiveIntents({
     intents: [
       { clientRequestId: 'c13a', orderId: 'O13a', state: 'accepted', at: NOW - 4 * DAY },
       { clientRequestId: 'c13b', orderId: 'O13b', state: 'filled', at: NOW - 4 * DAY },
     ],
-    // Stale wins over the broker row: the intent is gone from the book anyway.
+    // The broker did report O13a; age must not delete a report that exists.
     orders: [{ orderId: 'O13a', status: 'Filled' }],
     now: NOW,
   })
-  assert.deepEqual(result, {
-    patches: [
-      { clientRequestId: 'c13a', orderId: 'O13a', state: 'stale', drop: true },
-      // A filled intent stays filled when dropped: dropping is not un-filling.
-      { clientRequestId: 'c13b', orderId: 'O13b', state: 'filled', drop: true },
+  assert.equal(result.matched, 1)
+  assert.equal(result.unknown, 0)
+  assert.equal(result.stale, 1)
+  assert.deepEqual(
+    result.patches.map((row) => [row.clientRequestId, row.state, row.drop || false]),
+    [
+      ['c13a', 'filled', false],
+      ['c13b', 'filled', true],
     ],
-    unresolved: [],
-    matched: 0,
-    settled: 0,
-    unknown: 0,
-    stale: 2,
-    examined: 2,
-    at: NOW,
-  })
+  )
 })
 
 s.test('an intent with no submission time is reported, never dropped as stale', () => {

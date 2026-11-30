@@ -37,6 +37,7 @@ beats the current model on a held-out slice (`lb_learn`).
 | --- | --- | --- | --- | --- |
 | `lb_backtest` | replay ma / rsi / breakout on CLI candles, log the run | market | local | local only |
 | `lb_brief` | compressed portfolio snapshot | market | none | none |
+| `lb_observe` | read-only health / events / learning view for collaborating agents | market | none | none |
 | `lb_orders` | today / history / one order | market | none | none |
 | `lb_performance` | per-pool fills, win rate, realized P/L, last N days | market | none | none |
 | `lb_positions` | positions + cash (paper ledger, the live account via the CLI, and shadow fills) | market | none | none |
@@ -490,7 +491,7 @@ bash scripts/test-blackbox.sh  # black-box: real HTTP listener + tool contracts
 bash scripts/coverage.sh    # run everything with V8 coverage, write coverage/coverage.md
 ```
 
-Current numbers (`bash scripts/coverage.sh`, 167 files): **94.1% of 22,848 lines** (21,495 covered); **first-party 96.7%** of 21,891 lines (vendor SDK excluded). The gate requires every free `lib/` module ≥90%, external adapters ≥80%, and first-party ≥85% as a regression floor — currently green.
+Current numbers (`bash scripts/coverage.sh`, 169 files): **93.8% of 23,157 lines** (21,728 covered); **first-party 96.4%** of 22,200 lines (vendor SDK excluded). The gate requires every free `lib/` module ≥90%, external adapters ≥80%, and first-party ≥85% as a regression floor — currently green.
 Most `lib/` modules are at 94%+ (the new extraction targets `rows`, `trade-plan`,
 `limits-format` and `risk-reduction` are at 100%; `refusal` at 54.5% is the lowest). The
 four modules that talk to the outside world are `vault` 82.4%, `sdk` 83.1%, `evidence`

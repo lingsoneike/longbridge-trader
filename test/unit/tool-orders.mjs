@@ -98,6 +98,31 @@ s.test('broker today renders orders, unknown intents and the truncation note', a
   assert.match(text, /已截断：返回 1\/2 条/)
 })
 
+s.test('broker-paper reads the paper account, never the live credentials', async () => {
+  let liveCalled = false
+  const text = await make({
+    modeOf: () => 'broker-paper',
+    brokerPaperAccount: async () => ({
+      creds: { token: 'p' },
+      trade: {
+        todayOrders: async () => [
+          { orderId: 'PB1', symbol: '700.HK', side: 1, quantity: 100, executedQuantity: 0, price: 400, status: 3, submittedAt: '2026-11-30T02:00:00Z' },
+        ],
+      },
+    }),
+    credentials: async () => {
+      liveCalled = true
+      return { creds: { token: 'l' } }
+    },
+    contexts: () => {
+      throw new Error('live contexts must not be opened in broker-paper')
+    },
+  })({ scope: 'today' })
+  assert.match(text, /【长桥模拟盘订单】/)
+  assert.match(text, /PB1/)
+  assert.equal(liveCalled, false)
+})
+
 s.test('broker detail requires an orderId', async () => {
   const tool = make({ modeOf: () => 'live', credentials: async () => ({ creds: { token: 'l' } }) })
   await assert.rejects(() => tool({ scope: 'detail' }), /必须给 orderId/)

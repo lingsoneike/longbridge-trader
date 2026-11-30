@@ -403,7 +403,7 @@ s.test('forecastStats: flats are counted separately and earn a calibration bonus
   assert.equal(r.flats, 1)
   assert.equal(r.settled, 5)
   assert.equal(r.hitRate, 1)
-  assert.equal(r.brier, 0.01) // (0.9 - 1)^2, five times
+  assert.equal(r.brier, 0.04) // (0.8 effective - 1)^2, five times: the cap is judged, not the raw 0.9
   assert.equal(r.delta, 0.03, 'five wins at 100% earns +3pp')
 })
 

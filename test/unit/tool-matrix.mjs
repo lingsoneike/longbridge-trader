@@ -36,9 +36,9 @@ s.test('every group is populated and the full preset covers the catalog', () => 
   assert.deepEqual([...visibleToolNames('full')].sort(), [...ALL].sort())
 })
 
-s.test('read-only hides every mutating tool and keeps seven inspectors', () => {
+s.test('read-only hides every mutating tool and keeps eight inspectors', () => {
   const visible = visibleToolNames('read-only')
-  assert.equal(visible.size, 7)
+  assert.equal(visible.size, 8)
   for (const name of visible) {
     const tool = TOOL_CATALOG.find((row) => row.name === name)
     assert.equal(tool.mutating, false, `${name} is mutating but visible read-only`)

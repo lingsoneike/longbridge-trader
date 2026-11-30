@@ -272,12 +272,13 @@ test('a re-typed forecast is not a second sample', () => {
 })
 
 test('samples that cannot move the model are marked weak', () => {
-  const noSnapshot = sampleFromForecast({ id: 'F900001', outcome: 'win', effectiveConfidence: 0.9, evidenceSnapshot: [], priceSource: 'longbridge' })
+  const noSnapshot = sampleFromForecast({ id: 'F900001', outcome: 'win', confidence: 0.9, effectiveConfidence: 0.9, evidenceSnapshot: [], priceSource: 'longbridge' })
   assert.equal(noSnapshot.weak, true)
   assert.ok(noSnapshot.weakReasons.includes('no-snapshot'))
   const typedPrice = sampleFromForecast({
     id: 'F900002',
     outcome: 'loss',
+    confidence: 0.9,
     effectiveConfidence: 0.9,
     evidenceSnapshot: [{ tier: 'filing', freshness: 0.9, site: 'hkexnews.hk', direction: 'bullish' }],
     priceSource: '调用方提供',
@@ -287,6 +288,7 @@ test('samples that cannot move the model are marked weak', () => {
   const clean = sampleFromForecast({
     id: 'F900003',
     outcome: 'win',
+    confidence: 0.9,
     effectiveConfidence: 0.9,
     evidenceSnapshot: [{ tier: 'filing', freshness: 0.9, site: 'hkexnews.hk', direction: 'bullish' }],
     priceSource: 'longbridge',

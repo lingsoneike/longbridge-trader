@@ -29,9 +29,9 @@ function make(overrides = {}) {
     cliReady: () => false,
     currentState: () => ({ id: 'paper', label: '插件模拟盘' }),
     settings,
-    TOOL_CATALOG: new Array(24).fill({}),
+    TOOL_CATALOG: new Array(25).fill({}),
     visibleTools: new Set(['lb_status']),
-    hiddenToolCount: 23,
+    hiddenToolCount: 24,
     paperOnly: false,
     protectionSnapshot: () => ({ active: [] }),
     protectionRules: () => [],
@@ -82,7 +82,7 @@ s.test('paper status covers limits, exposure, gate, credentials and ledger', asy
   const text = await make()('paper')
   assert.match(text, /模式：插件模拟盘（paper）/)
   assert.match(text, /插件模拟盘限额生效/)
-  assert.match(text, /工具暴露：full（已注册 1\/24 个工具，隐藏 23 个）；paperOnly 未开启/)
+  assert.match(text, /工具暴露：full（已注册 1\/25 个工具，隐藏 24 个）；paperOnly 未开启/)
   assert.match(text, /对账闸：本次进程尚未对账/)
   assert.match(text, /保护策略：全部关闭（watchdog\.protections）；当前没有解锁中的保护/)
   assert.match(text, /凭证：未配置（缺少 App Key）/)

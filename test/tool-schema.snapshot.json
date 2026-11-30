@@ -386,6 +386,24 @@
     }
   },
   {
+    "name": "lb_observe",
+    "description": "运行观测（只读）。view=health（默认）看模式、对账、保护锁、未解决实盘意图、巡检与调用计数；view=events 看本次启动最近几次工具调用与错误（limit、since）；view=learning 看学习样本、弱样本、模型代与最近一次 apply。",
+    "parameters": {
+      "view": {
+        "type": "string",
+        "description": "health（默认）/ events / learning。"
+      },
+      "limit": {
+        "type": "number",
+        "description": "events 最多返回几条，默认 10，最大 50。"
+      },
+      "since": {
+        "type": "number",
+        "description": "events 只要这个毫秒时间戳之后的记录（可选）。"
+      }
+    }
+  },
+  {
     "name": "lb_orders",
     "description": "查看订单：今日委托、历史委托或单笔明细。插件模拟盘读本地账本，长桥模拟盘和实盘读券商订单；实盘模式没有 OpenAPI 凭证时只读展示模拟账本里的影子单（book=shadow），不会假装看得到券商委托。只读。",
     "parameters": {

@@ -19,9 +19,11 @@ s.test('scopedTradePerf keeps only the pipeline row when the pipeline has trades
   if (scoped.byRole.short) throw new Error('other roles must not leak across scopes')
 })
 
-s.test('scopedTradePerf falls back to the whole account when the pipeline has no row', () => {
-  if (scopedTradePerf(perf, 'PL000002', 'short') !== perf) throw new Error('unknown pipeline should fall back')
-  if (scopedTradePerf(perf, null, 'short') !== perf) throw new Error('no pipeline should fall back')
+s.test('a pipeline with no closed trades gets an empty slice, not the account record', () => {
+  const empty = scopedTradePerf(perf, 'PL000002', 'short')
+  if (empty.byRole.short) throw new Error('a new pipeline must not inherit the account win rate')
+  if (Object.keys(empty.byTier).length !== 0) throw new Error('tiers must stay empty')
+  if (scopedTradePerf(perf, null, 'short') !== perf) throw new Error('no pipeline still uses the account record')
 })
 
 s.test('scopedTradePerf defaults the role label to short', () => {

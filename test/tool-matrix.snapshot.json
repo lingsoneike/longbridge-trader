@@ -11,6 +11,7 @@
       "market": [
         "lb_backtest",
         "lb_brief",
+        "lb_observe",
         "lb_orders",
         "lb_performance",
         "lb_positions",
@@ -46,6 +47,7 @@
     "read-only": {
       "market": [
         "lb_brief",
+        "lb_observe",
         "lb_orders",
         "lb_performance",
         "lb_positions",
@@ -64,6 +66,7 @@
       "market": [
         "lb_backtest",
         "lb_brief",
+        "lb_observe",
         "lb_orders",
         "lb_performance",
         "lb_positions",

@@ -231,25 +231,26 @@ s.test('pruneLiveIntents rejects non-arrays and non-object rows', () => {
   assert.deepEqual(pruneLiveIntents(rows, NOW).map((row) => row.clientRequestId), ['keep'])
 })
 
-s.test('pruneLiveIntents drops rejected and older-than-30-days intents', () => {
+s.test('pruneLiveIntents drops rejected rows but never an unresolved intent', () => {
   const rows = [
     newLiveIntent({ clientRequestId: 'keep-unknown', state: 'unknown' }, NOW),
     newLiveIntent({ clientRequestId: 'rejected', state: 'rejected' }, NOW),
+    // Age never erases a live/unknown intent: it is the only local trace of an
+    // order that may exist at the broker.
     newLiveIntent({ clientRequestId: 'stale', state: 'unknown' }, NOW - 31 * DAY),
-    // Exactly at the 30-day boundary is still kept (cutoff comparison is >=).
     { clientRequestId: 'boundary', state: 'unknown', updatedAt: iso(NOW - 30 * DAY) },
     { clientRequestId: 'just-past', state: 'unknown', updatedAt: iso(NOW - 30 * DAY - 1) },
   ]
   assert.deepEqual(
     pruneLiveIntents(rows, NOW).map((row) => row.clientRequestId),
-    ['keep-unknown', 'boundary'],
+    ['keep-unknown', 'stale', 'boundary', 'just-past'],
   )
 })
 
 s.test('pruneLiveIntents falls back to at when updatedAt is missing', () => {
   const rows = [
-    { clientRequestId: 'fresh', at: iso(NOW - DAY) },
-    { clientRequestId: 'stale', at: iso(NOW - 40 * DAY) },
+    { clientRequestId: 'fresh', state: 'filled', at: iso(NOW - DAY) },
+    { clientRequestId: 'stale', state: 'filled', at: iso(NOW - 40 * DAY) },
   ]
   assert.deepEqual(pruneLiveIntents(rows, NOW).map((row) => row.clientRequestId), ['fresh'])
 })
@@ -265,21 +266,29 @@ s.test('pruneLiveIntents keeps rows whose timestamp cannot be parsed', () => {
   assert.equal(pruneLiveIntents(rows, NOW).length, 3)
   // A broken updatedAt used to shadow a valid stale `at`, so such a row was
   // kept forever; prune now falls back to the next usable timestamp.
-  const shadowed = [{ clientRequestId: 'shadow', updatedAt: 'bad', at: iso(NOW - 400 * DAY) }]
+  const shadowed = [{ clientRequestId: 'shadow', state: 'filled', updatedAt: 'bad', at: iso(NOW - 400 * DAY) }]
   assert.equal(pruneLiveIntents(shadowed, NOW).length, 0)
 })
 
-s.test('pruneLiveIntents caps the result at MAX_LIVE_INTENTS without mutating input', () => {
-  const rows = Array.from({ length: MAX_LIVE_INTENTS + 1 }, (_, i) => ({
-    clientRequestId: `r${i}`,
+s.test('the cap evicts settled rows, never unresolved ones', () => {
+  const live = Array.from({ length: MAX_LIVE_INTENTS + 1 }, (_, i) => ({
+    clientRequestId: `live${i}`,
     state: 'unknown',
     updatedAt: iso(NOW),
   }))
-  const pruned = pruneLiveIntents(rows, NOW)
+  // Non-terminal intents are all kept even beyond the cap.
+  assert.equal(pruneLiveIntents(live, NOW).length, MAX_LIVE_INTENTS + 1)
+
+  const settled = Array.from({ length: MAX_LIVE_INTENTS + 1 }, (_, i) => ({
+    clientRequestId: `done${i}`,
+    state: 'filled',
+    updatedAt: iso(NOW),
+  }))
+  const pruned = pruneLiveIntents(settled, NOW)
   assert.equal(pruned.length, MAX_LIVE_INTENTS)
-  assert.equal(pruned[0].clientRequestId, 'r1')
-  assert.equal(pruned[pruned.length - 1].clientRequestId, `r${MAX_LIVE_INTENTS}`)
-  assert.equal(rows.length, MAX_LIVE_INTENTS + 1)
+  assert.equal(pruned[0].clientRequestId, 'done1')
+  assert.equal(pruned[pruned.length - 1].clientRequestId, `done${MAX_LIVE_INTENTS}`)
+  assert.equal(settled.length, MAX_LIVE_INTENTS + 1)
 })
 
 await s.run()

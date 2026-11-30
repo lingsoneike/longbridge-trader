@@ -81,8 +81,8 @@ function boot(config) {
 }
 
 const full = boot({})
-await check('default exposure registers all 24 tools', () => {
-  assert.equal(full.names.length, 24)
+await check('default exposure registers all 25 tools', () => {
+  assert.equal(full.names.length, 25)
   assert.ok(full.names.includes('lb_execute_ticket'))
 })
 full.disposeAll()
@@ -91,6 +91,7 @@ const readOnly = boot({ toolExposure: 'read-only' })
 await check('read-only exposure registers exactly the seven read tools', () => {
   assert.deepEqual(readOnly.names, [
     'lb_brief',
+    'lb_observe',
     'lb_orders',
     'lb_outlook',
     'lb_performance',
@@ -108,6 +109,7 @@ await check('custom exposure only registers the enabled group', () => {
   assert.deepEqual(market.names, [
     'lb_backtest',
     'lb_brief',
+    'lb_observe',
     'lb_orders',
     'lb_performance',
     'lb_positions',
@@ -125,14 +127,14 @@ none.disposeAll()
 
 const typo = boot({ toolExposure: 'readonly' })
 await check('an unknown exposure value is read-only, never full', () => {
-  assert.equal(typo.names.length, 7)
+  assert.equal(typo.names.length, 8)
   assert.ok(!typo.names.includes('lb_execute_ticket'))
 })
 typo.disposeAll()
 
 const paperOnly = boot({ paperOnly: true })
 await check('paper-only does not change the surface but is visible in lb_status', async () => {
-  assert.equal(paperOnly.names.length, 24)
+  assert.equal(paperOnly.names.length, 25)
   const status = paperOnly.byName.get('lb_status')
   assert.ok(status, 'lb_status registered')
   const text = await status.execute({}, {})

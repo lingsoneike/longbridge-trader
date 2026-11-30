@@ -6,8 +6,8 @@
 
 | 套件 | 管什么 |
 | --- | --- |
-| `load.mjs` | 插件能被 `apply()` 装上，默认 `full` 暴露下 24 个工具全部注册 |
-| `exposure.mjs` | 工具暴露策略真的落到注册层：full 24 / read-only 7 / custom 按组 / 非法值降级 read-only / paper-only 写进 `lb_status` |
+| `load.mjs` | 插件能被 `apply()` 装上，默认 `full` 暴露下 25 个工具全部注册 |
+| `exposure.mjs` | 工具暴露策略真的落到注册层：full 25 / read-only 8 / custom 按组 / 非法值降级 read-only / paper-only 写进 `lb_status` |
 | `smoke.mjs` | 每个工具接受空参数时不崩，核心工具在场 |
 | `gates.mjs` | 风控闸门：限额、池、管线、手数、时段、重复单、拆股重算 |
 | `render.mjs` | `client.js` 在 stub React 下能渲染，格式化函数正确 |
@@ -44,7 +44,7 @@ await s.run()
 `_env.mjs` 按宿主的方式装机：临时 `USERPROFILE`、stub `dsh-tools`、`apply()` 一次，然后把插件注册的 routes 接到一个真实的 `http.createServer` 上。测试文件**不 import `lib/`**。
 
 - `http.mjs`（16 项）：3 条路由的成功与失败面——鉴权 fail-closed（`AUTH_UNAVAILABLE`）、跨域（`CROSS_ORIGIN`）、Content-Type（`NOT_JSON`）、坏 JSON（`INVALID_JSON`）、非对象（`INVALID_REQUEST`）、64KB 上限（`BODY_TOO_LARGE`）、方法不符（405 + `allow`）、未知动作（`BAD_ACTION`）、模拟盘 token 缺失（`PAPER_TOKEN_REQUIRED`）、实盘确认词（`CONFIRM_REQUIRED`）、dispose 后路由消失。
-- `tools.mjs`（11 项）：24 个工具的清单与参数约束、空参数下"要么返回文本要么带码拒绝"、`[CODE]` 可分支、确认词提示、结果里不出现模板占位或 `undefined`。
+- `tools.mjs`（11 项）：25 个工具的清单与参数约束、空参数下"要么返回文本要么带码拒绝"、`[CODE]` 可分支、确认词提示、结果里不出现模板占位或 `undefined`。
 - `directives.mjs`（7 项）：`fields` 裁剪与未知字段、`detail=brief|full`、平仓绕过 focus/仓位上限、重复提案拒绝。
 - `protections.mjs`（3 项）：止损守卫触发后拒绝新开仓、平仓放行、`lb_status` 显示锁定。
 - `lifecycle.mjs`（2 项）：部分成交撤单返回 `filled/remaining` 且回滚未成交额度；孤儿 journal 在 `lb_status` 列出。
@@ -72,13 +72,13 @@ cat coverage/coverage.md
 
 | 文件 | 行覆盖 |
 | --- | --- |
-| 全部 | **94.1%**（21,495/22,848，167 文件）；**自有代码 96.7%**（21,168/21,891，排除第三方 `vendor/`） |
-| `index.js`（组合根） | 90.3%（3,252/3,603） |
+| 全部 | **93.8%**（21,728/23,157，169 文件）；**自有代码 96.4%**（21,401/22,200，排除第三方 `vendor/`） |
+| `index.js`（组合根） | 89.7%（3,299/3,678） |
 | `vendor/longbridge/index.js`（第三方胶水） | 34.2% |
 | 外部适配器 `sdk.js` / `evidence.js` / `vault.js` / `tooling.js` | 84.6% / 87.1% / 93.9% / 98.5%（gate 要求 ≥80%） |
 | 其余 `lib/` 自由模块 | 全部 ≥90%（绝大多数 100%；`reconcile` 99.1%、`protections` 96.7%、`ticket-state` 96.8%、`pre-trade` 97.8%） |
 
-检查条数：契约层 168 条（load 24 · architecture 4 · exposure 6 · smoke 16 · gates 61 · render 5 · panel 6 · modes 13 · flow 20 · broker 6 · parity 4 · fuzz 1 · replay 2），白盒 1719 条（166 个文件），黑盒 85 条（14 个文件：http 16 · tools 11 · directives 7 · fields 4 · protections 3 · lifecycle 3 · venue 3 · live 14 · routes 6 · admin 7 · watchdog-run 2 · errors 5 · market-open 2 · exposure 2）。
+检查条数：契约层 168 条（load 24 · architecture 4 · exposure 6 · smoke 16 · gates 61 · render 5 · panel 6 · modes 13 · flow 20 · broker 6 · parity 4 · fuzz 1 · replay 2），白盒 1729 条（167 个文件），黑盒 85 条（14 个文件：http 16 · tools 11 · directives 7 · fields 4 · protections 3 · lifecycle 3 · venue 3 · live 14 · routes 6 · admin 7 · watchdog-run 2 · errors 5 · market-open 2 · exposure 2）。
 
 看数注意：
 

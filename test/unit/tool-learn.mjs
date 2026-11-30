@@ -54,10 +54,10 @@ s.test('status prints samples, usable-by-source and the newest history entry', a
   assert.equal(await tool({}), 'samples 3 usable filing 2 latest 3')
 })
 
-s.test('evaluate records forecast samples first and passes the total', async () => {
+s.test('evaluate judges existing samples without importing new ones', async () => {
   const { tool, calls } = make()
   assert.equal(await tool({ action: 'evaluate' }), 'eval true total 3')
-  assert.deepEqual(calls[0], ['record'])
+  assert.deepEqual(calls, [], 'evaluate must not append settled forecasts')
 })
 
 s.test('apply audits the new generation and truncates the note', async () => {

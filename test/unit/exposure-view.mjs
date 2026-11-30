@@ -26,6 +26,24 @@ s.test('each exposure currency gets a converted budget, or null', () => {
   assert.equal(budgets.JPY, null, 'a missing rate must stay unknown, not zero')
 })
 
+s.test('the prospective currency gets a budget row before any exposure exists', () => {
+  const fx = { base: 'HKD', rates: { HKD: 1, USD: 7.8 } }
+  const view = { base: [{ budgetBase: 10000 }], fx }
+  const budgets = exposureBudgets({ currencies: ['HKD'] }, view, { currency: 'USD', notional: 100 })
+  assert.equal(Math.round(budgets.USD), 1282)
+  const block = exposureBlock({
+    brokerLike: true,
+    positions: [],
+    orders: [],
+    baseRows: view.base,
+    fx,
+    prospective: { currency: 'USD', notional: 2000 },
+    currencyOf,
+  })
+  assert.equal(block.gate.any, true, 'a first buy in a new currency is still compared with its budget')
+  assert.match(block.gate.label, /USD/)
+})
+
 s.test('the block counts priced and unpriced positions and gates the buy', () => {
   const block = exposureBlock({
     brokerLike: true,

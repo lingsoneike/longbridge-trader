@@ -1,4 +1,4 @@
-// Black-box contract for the 24 tools the plugin registers.
+// Black-box contract for the 25 tools the plugin registers.
 //
 // The panel and the model both reach the plugin through this surface, so the
 // checks here are about shape and failure behaviour, not internals: every tool
@@ -12,7 +12,7 @@ const s = suite('blackbox-tools')
 const app = await boot({ mode: 'paper' })
 
 const NAMES = [
-  'lb_status', 'lb_quote', 'lb_positions', 'lb_orders', 'lb_brief', 'lb_propose', 'lb_review',
+  'lb_status', 'lb_observe', 'lb_quote', 'lb_positions', 'lb_orders', 'lb_brief', 'lb_propose', 'lb_review',
   'lb_execute_ticket', 'lb_pipeline', 'lb_pools', 'lb_performance', 'lb_allocate', 'lb_crew',
   'lb_evidence', 'lb_forecast', 'lb_outlook', 'lb_learn', 'lb_vault_seal', 'lb_cancel_order',
   'lb_paper_reset', 'lb_corporate_action', 'lb_guard', 'lb_rebalance', 'lb_backtest',
@@ -48,7 +48,7 @@ async function outcome(name, args) {
   }
 }
 
-s.test('the tool surface is exactly the documented 24 tools', () => {
+s.test('the tool surface is exactly the documented 25 tools', () => {
   assert.equal(app.tools.size, NAMES.length)
   assert.deepEqual([...app.tools.keys()].sort(), [...NAMES].sort())
   for (const [name, definition] of app.tools) {

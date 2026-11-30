@@ -74,7 +74,7 @@ s.test('the registered surface matches the snapshot', () => {
 
 s.test('the surface is exactly the catalog', () => {
   assert.equal(surface.length, TOOL_CATALOG.length)
-  assert.equal(surface.length, 24)
+  assert.equal(surface.length, 25)
   for (const entry of TOOL_CATALOG) {
     assert.ok(surface.some((tool) => tool.name === entry.name), `missing ${entry.name}`)
   }

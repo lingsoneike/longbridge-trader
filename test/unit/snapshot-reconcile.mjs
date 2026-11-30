@@ -51,7 +51,7 @@ s.test('a rising unknown count is audited even with no patches', () => {
 })
 
 s.test('a drop patch removes the intent', () => {
-  const old = { clientRequestId: 'c2', ticketId: 'T2', state: 'accepted', orderId: 'O1', at: now - 10 * 86400000 }
+  const old = { clientRequestId: 'c2', ticketId: 'T2', state: 'filled', orderId: 'O1', at: now - 10 * 86400000 }
   const step = reconcileStep({
     brokerLike: true,
     brokerTrade: {},

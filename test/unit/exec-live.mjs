@@ -44,6 +44,28 @@ function make(overrides = {}) {
 
 const order = () => ({ symbol: '700.HK', side: 'Buy', quantity: 100, notional: 41240, currency: 'HKD', price: 412.4, book: 'live', venue: 'live' })
 
+s.test('the submit path is told which mode it was approved for', async () => {
+  const { base, result } = make()
+  let seen = null
+  base.placeLive = async (creds, order, remark, meta) => {
+    seen = meta.expectedMode
+    return result
+  }
+  const run = createExecLive(base)
+  await run({
+    creds: {},
+    order: order(),
+    remark: 'r',
+    meta: { pipeline: null, venue: 'live' },
+    ticketId: 'T1',
+    pending: {},
+    mode: 'live',
+    brokerVenue: false,
+    shadowBroker: false,
+  })
+  assert.equal(seen, 'live')
+})
+
 s.test('reserves the daily slot before submitting and reports the live order', async () => {
   const { calls, base } = make()
   const run = createExecLive(base)

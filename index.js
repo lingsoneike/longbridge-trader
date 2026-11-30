@@ -149,6 +149,7 @@ import { POSITIONS_DESCRIPTION, POSITIONS_PARAMETERS, createPositionsTool } from
 import { ORDERS_DESCRIPTION, ORDERS_PARAMETERS, createOrdersTool } from './lib/tools/orders.js'
 import { STATUS_DESCRIPTION, STATUS_PARAMETERS, createStatusTool } from './lib/tools/status.js'
 import { GUARD_DESCRIPTION, GUARD_PARAMETERS, createGuardTool } from './lib/tools/guard.js'
+import { OBSERVE_DESCRIPTION, OBSERVE_PARAMETERS, createObserveTool } from './lib/tools/observe.js'
 import { REBALANCE_DESCRIPTION, REBALANCE_PARAMETERS, createRebalanceTool } from './lib/tools/rebalance.js'
 import { OUTLOOK_DESCRIPTION, OUTLOOK_PARAMETERS, createOutlookTool } from './lib/tools/outlook.js'
 import { LEARN_DESCRIPTION, LEARN_PARAMETERS, createLearnTool } from './lib/tools/learn.js'
@@ -200,6 +201,7 @@ import { createExecContext } from './lib/exec-context.js'
 import { createDriftGuard } from './lib/exec-drift.js'
 import { createExecRecheck } from './lib/exec-recheck.js'
 import { createExecPregate } from './lib/exec-pregate.js'
+import { execDynamicRefusal } from './lib/exec-dynamic.js'
 import { createExecBurn } from './lib/exec-burn.js'
 import { createExecPaper } from './lib/exec-paper.js'
 import { createBrokerCredentials } from './lib/broker-credentials.js'
@@ -466,6 +468,9 @@ export function apply(ctx, config) {
   function effectiveMode() {
     return mode === 'live' ? 'live' : mode === 'broker-paper' ? 'broker-paper' : 'paper'
   }
+  // Uptime is about this process, not the account: it resets when DSH restarts the
+  // plugin, which is exactly when "has the watchdog run yet?" gets asked.
+  const pluginStartedAt = Date.now()
   // Duplicate-order fingerprints are short-lived (2 minutes) but survive a restart:
   // otherwise a crash between proposal and execution re-opens the double-submit
   // window that the fingerprint exists to close.
@@ -1097,14 +1102,20 @@ export function apply(ctx, config) {
       return { exposure: null, gate: null, note: `读不到券商持仓：${explainError(error)}` }
     }
     if (!trade) return { exposure: null, gate: null, note: '读不到券商账户，未计算敞口。' }
-    const orders = await brokerOrdersFor(trade, mode === 'broker-paper' ? 'broker-paper' : 'live').catch(() => null)
+    let orders
+    try {
+      orders = await brokerOrdersFor(trade, mode === 'broker-paper' ? 'broker-paper' : 'live')
+    } catch (error) {
+      return { exposure: null, gate: null, note: `读不到券商未成交委托：${explainError(error)}` }
+    }
+    if (!orders) return { exposure: null, gate: null, note: '读不到券商未成交委托，未计算敞口。' }
     const exposure = brokerExposure({
       positions,
       orders: orders?.rows || [],
       currencyOf: currencyOfSymbol,
     })
     const view = poolView('paper', {})
-    const budgets = exposureBudgets(exposure, { base: view.base, fx: view.fx })
+    const budgets = exposureBudgets(exposure, { base: view.base, fx: view.fx }, prospective)
     const gate = exposureGate({ exposure, budgets, prospective })
     return { exposure, gate, note: null, label: describeExposure(exposure, gate) }
   }
@@ -1120,7 +1131,23 @@ export function apply(ctx, config) {
     if (String(order?.side || '') !== 'Buy') return null
     const prospective = prospectiveNotionalOf(order)
     const room = await brokerExposureNow(prospective)
-    if (room?.gate?.any) {
+    // Fail closed: unreadable positions/orders or a currency with no budget is
+    // not evidence that the account is inside its limit.
+    if (!room || !room.gate) {
+      throw new Error(
+        `[EXPOSURE_UNVERIFIED] ${room?.note || '读不到券商敞口'} 在 block 模式下无法确认本笔买入是否超预算，` +
+          '本次不提交；把 brokerExposureGate 设为 warn 可只告警。',
+      )
+    }
+    const unverified = (room.gate.rows || []).filter((row) => row.verdict === 'unknown')
+    if (unverified.length) {
+      throw new Error(
+        `[EXPOSURE_UNVERIFIED] 这些币种没有可用预算或汇率：${unverified
+          .map((row) => row.currency)
+          .join('、')}；block 模式下无法确认本笔买入，本次不提交。`,
+      )
+    }
+    if (room.gate.any) {
       throw new Error(
         `[EXPOSURE_OVER_BUDGET] ${room.label} 券商持仓、未成交买入与本笔买入合计已超出池预算，` +
           '在券商端减仓或调高预算前不再提交新的买入；把 brokerExposureGate 设为 warn 可只告警。',
@@ -1393,6 +1420,17 @@ export function apply(ctx, config) {
         venueLabel,
       })
       if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code, definitive: refusal.definitive })
+    }
+    // Buying power can take a broker round-trip, and the panel can switch modes
+    // while it waits. Re-check here (no await follows before submitOrder) so a
+    // live order cannot be sent after the user switched to paper.
+    if (meta.expectedMode && effectiveMode() !== meta.expectedMode) {
+      throw Object.assign(
+        new Error(
+          `[MODE_CHANGED] 等待券商购买力期间交易模式从 ${meta.expectedMode} 变成了 ${effectiveMode()}，这笔单没有提交；票据仍然有效。`,
+        ),
+        { code: 'MODE_CHANGED', definitive: true },
+      )
     }
     // Persist the intent BEFORE the broker call. A timeout can mean the order
     // exists; without this row there is no id to reconcile and nothing to cancel.
@@ -2912,6 +2950,21 @@ export function apply(ctx, config) {
     cashCheck,
   })
 
+  const observeHandler = createObserveTool({
+    effectiveMode,
+    startedAt: pluginStartedAt,
+    now: () => Date.now(),
+    reconcile: () => reconcileGate,
+    unresolvedIntents: () => (persisted.liveOrders || []).filter(isUnresolvedIntent).length,
+    locks: () => protectionsState().active || [],
+    watchdog: () => watchdogState,
+    audit: () => auditLedger.summary(),
+    learning,
+    currentModel,
+    fitSamples,
+    settings,
+  })
+
   const guardTool = createGuardTool({
     settings,
     NL,
@@ -3094,6 +3147,16 @@ export function apply(ctx, config) {
       output: TEXT_OUTPUT,
       async execute() {
         return statusHandler(mode)
+      },
+    }),
+
+    tool({
+      name: 'lb_observe',
+      description: OBSERVE_DESCRIPTION,
+      parameters: OBSERVE_PARAMETERS,
+      output: TEXT_OUTPUT,
+      async execute(args) {
+        return observeHandler(args)
       },
     }),
 
@@ -3571,6 +3634,21 @@ export function apply(ctx, config) {
             }),
         })
 
+        // The review snapshot can be minutes old: protections may have opened
+        // or reconcile may have lost an order in the meantime. Re-check the two
+        // dynamic gates immediately before burning, and before the last chance
+        // to refuse without consuming the ticket.
+        const dynamic = execDynamicRefusal({
+          riskReducing,
+          locks: entryProtections(pending.fields.symbol),
+          lockReason,
+          reconcileChecked: liveLike ? Boolean(reconcileGate.checked) : true,
+          reconcileUnknown: liveLike ? reconcileGate.unknown : 0,
+          reconcileThreshold: settings.reconcileUnknownThreshold,
+          mode,
+        })
+        if (dynamic) throw new Error(dynamic.message)
+
         preBurn({ pending, ticketId, quote, liveLike, riskReducing, mode })
 
         const order = burnTicket(ticketId)
@@ -3580,7 +3658,7 @@ export function apply(ctx, config) {
           return runPaperExecution({ order, quote, pending, meta, ticketId, mode, shadow })
         }
 
-                return runLiveExecution({
+        return runLiveExecution({
           creds,
           order,
           remark: args.remark,

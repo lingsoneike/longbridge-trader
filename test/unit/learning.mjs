@@ -386,6 +386,7 @@ s.test('normalizeSample: full sample is normalized field by field', () => {
     claimed: 0.9,
     snapshot: [{ tier: 'filing', freshness: 1, site: 'hkex', direction: 'bullish', verified: true }],
     win: true,
+    effective: null,
     pnl: 12.3457,
     priceSource: 'market',
     priceWeak: false,
@@ -404,10 +405,10 @@ s.test('normalizeSample: empty sample degrades to a weak forecast sample', () =>
   assert.equal(n.symbol, null)
   assert.equal(n.claimed, null)
   assert.deepEqual(n.snapshot, [])
-  assert.equal(n.win, false)
+  assert.equal(n.win, null, 'a missing outcome is not a loss')
   assert.equal(n.pnl, null)
   assert.equal(n.weak, true)
-  assert.deepEqual(n.weakReasons, ['no-snapshot', 'no-claimed'])
+  assert.deepEqual(n.weakReasons, ['no-snapshot', 'no-claimed', 'no-outcome'])
   assert.ok(Math.abs(n.at - Date.now()) < 5000, 'defaults to the current clock')
 })
 
@@ -416,7 +417,7 @@ s.test('normalizeSample: snapshot entries are clamped and bad tiers become unkno
     tier: i === 0 ? 'bogus' : 'filing', freshness: i === 1 ? 9 : i === 2 ? -3 : 0.5,
     site: 'x'.repeat(100), direction: i === 3 ? 'sideways' : 'bullish', verified: i === 0 ? 'yes' : true,
   }))
-  const n = normalizeSample({ claimed: 0.7, snapshot: items })
+  const n = normalizeSample({ claimed: 0.7, snapshot: items, win: true })
   assert.equal(n.snapshot.length, 6, 'at most six sources are kept')
   assert.equal(n.snapshot[0].tier, 'unknown')
   assert.equal(n.snapshot[0].verified, false, 'only a real true counts as verified')
@@ -424,22 +425,22 @@ s.test('normalizeSample: snapshot entries are clamped and bad tiers become unkno
   assert.equal(n.snapshot[2].freshness, 0.05)
   assert.equal(n.snapshot[3].direction, 'neutral')
   assert.equal(n.snapshot[0].site.length, 80)
-  assert.equal(n.weak, false, 'a snapshot with claimed confidence is usable')
+  assert.equal(n.weak, false, 'a labeled snapshot with claimed confidence is usable')
 })
 
 s.test('normalizeSample: weak reasons accumulate from source, base and claimed', () => {
   const n = normalizeSample({
-    claimed: 0, snapshot: GOOD_SNAPSHOT, priceSource: '调用方报价', baseSource: 'caller', ref: 'w1',
+    claimed: 0, snapshot: GOOD_SNAPSHOT, priceSource: '调用方报价', baseSource: 'caller', ref: 'w1', win: true,
   })
   assert.equal(n.claimed, null)
   assert.equal(n.priceWeak, false)
   assert.equal(n.weak, true)
   assert.deepEqual(n.weakReasons, ['caller-price', 'base caller', 'no-claimed'])
 
-  const flagged = normalizeSample({ claimed: 0.6, snapshot: GOOD_SNAPSHOT, priceWeak: true })
+  const flagged = normalizeSample({ claimed: 0.6, snapshot: GOOD_SNAPSHOT, priceWeak: true, win: true })
   assert.deepEqual(flagged.weakReasons, ['caller-price'])
 
-  const stored = normalizeSample({ claimed: 0.6, snapshot: GOOD_SNAPSHOT, weak: true })
+  const stored = normalizeSample({ claimed: 0.6, snapshot: GOOD_SNAPSHOT, weak: true, win: true })
   assert.deepEqual(stored.weakReasons, ['stored-weak'])
   assert.equal(stored.weak, true)
 })
@@ -449,6 +450,15 @@ s.test('normalizeSample: out-of-range claimed confidence and oversized refs are 
   assert.equal(n.claimed, null)
   assert.equal(n.ref.length, 40)
   assert.equal(normalizeSample({ claimed: 0.5 }).claimed, 0.5)
+})
+
+s.test('an unlabeled sample is skipped, never counted as a loss', () => {
+  const n = normalizeSample({ claimed: 0.8, snapshot: GOOD_SNAPSHOT, win: undefined })
+  assert.equal(n.win, null)
+  assert.ok(n.weakReasons.includes('no-outcome'))
+  const r = fitSamples([n, normalizeSample({ claimed: 0.8, snapshot: GOOD_SNAPSHOT, win: true })])
+  assert.equal(r.settled, 1, 'only the labeled row is settled')
+  assert.equal(r.usable.length, 1)
 })
 
 s.test('fitSamples: usable excludes open and weak samples but counts weak ones', () => {
@@ -490,7 +500,8 @@ s.test('sampleFromForecast: only settled win/loss forecasts become samples', () 
   assert.equal(n.source, 'forecast')
   assert.equal(n.ref, 'F000001')
   assert.equal(n.at, NOW)
-  assert.equal(n.claimed, 0.8, 'effectiveConfidence wins over confidence')
+  assert.equal(n.claimed, 0.6, 'claimed is the number the caller stated')
+  assert.equal(n.effective, 0.8, 'the evidence cap is stored separately')
   assert.equal(n.win, true)
   assert.equal(n.pipelineId, 'PL000002')
   assert.equal(n.weak, false, 'priceWeak is not inherited by default')

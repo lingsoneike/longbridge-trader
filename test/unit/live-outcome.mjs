@@ -21,9 +21,16 @@ s.test('a bare network error becomes unknown and journals as unknown', () => {
   assert.deepEqual(outcome, { unknown: true, state: 'unknown' })
 })
 
-s.test('a bare non-network error becomes definitive and journals as rejected', () => {
+s.test('a bare error after submit was sent is unknown, whatever its type', () => {
   const error = boom({ code: 'BAD_REQUEST' })
   const outcome = classifySubmitError(error, { isNetworkError: () => false })
+  assert.equal(error.definitive, false)
+  assert.deepEqual(outcome, { unknown: true, state: 'unknown' })
+})
+
+s.test('a bare error before the request was sent stays definitive', () => {
+  const error = boom({ code: 'BAD_REQUEST' })
+  const outcome = classifySubmitError(error, { isNetworkError: () => false, sent: false })
   assert.equal(error.definitive, true)
   assert.deepEqual(outcome, { unknown: false, state: 'rejected' })
 })
