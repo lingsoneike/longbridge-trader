@@ -741,3 +741,7 @@ The access token expires; replace it and re-seal when authenticated calls return
   every backtest of a non-HK name.
 
 Nothing here is investment advice.
+
+### v2 本地模拟组合与学习预览
+
+在 Runtime 试点基础上增加受管团队共享额度、保守 Episode 核对、观察实验登记和只读批量预检。无经审批的组合政策时仅一个受管团队可激活。使用说明、迁移风险及仍待宿主验证的能力见 [第三阶段说明](docs/team-v2-portfolio-learning.md)。
