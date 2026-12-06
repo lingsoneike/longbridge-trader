@@ -190,12 +190,12 @@ s.test('upsertLiveIntent ignores an intent with no ids and appends it', () => {
   assert.equal(next[1].updatedAt, iso(NOW))
 })
 
-s.test('upsertLiveIntent keeps only the newest MAX_LIVE_INTENTS rows', () => {
+s.test('upsertLiveIntent retains all unresolved rows over the cap', () => {
   const now = NOW
   const rows = Array.from({ length: MAX_LIVE_INTENTS }, (_, i) => newLiveIntent({ clientRequestId: `r${i}` }, now))
   const next = upsertLiveIntent(rows, newLiveIntent({ clientRequestId: 'newest' }, now), now + 1)
-  assert.equal(next.length, MAX_LIVE_INTENTS)
-  assert.equal(next[0].clientRequestId, 'r1') // r0 fell off the front
+  assert.equal(next.length, MAX_LIVE_INTENTS + 1)
+  assert.equal(next[0].clientRequestId, 'r0')
   assert.equal(next[next.length - 1].clientRequestId, 'newest')
 })
 

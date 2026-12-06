@@ -10,7 +10,10 @@ const script = path.resolve(import.meta.dirname, '../../scripts/discipline-repor
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discipline-'))
+  // Anchor on local noon: the report buckets by local calendar day, so a
+  // "now minus N hours" fixture falls into yesterday right after midnight.
   const day = new Date()
+  day.setHours(12, 0, 0, 0)
   const stamp = (hoursAgo) => new Date(day.getTime() - hoursAgo * 3600_000).toISOString()
   const rows = [
     { ts: stamp(3), event: 'ticket.proposed', ticketId: 'T1', pipeline: 'PL000010', role: 'short',
@@ -54,7 +57,9 @@ s.test('today\'s markdown scores discipline from the audit rows', () => {
 
 s.test('an uninstrumented historical row is not accused', () => {
   const dir = fixture()
-  const old = { ts: new Date(Date.now() - 3600_000).toISOString(), event: 'ticket.proposed', ticketId: 'T3',
+  const noon = new Date()
+  noon.setHours(12, 0, 0, 0)
+  const old = { ts: new Date(noon.getTime() - 3600_000).toISOString(), event: 'ticket.proposed', ticketId: 'T3',
     request: { symbol: '0941.HK', side: 'Buy', notional: 5000 }, pipeline: 'PL000010' }
   fs.appendFileSync(path.join(dir, 'audit.jsonl'), JSON.stringify(old) + '\n')
   fs.appendFileSync(path.join(dir, 'audit.jsonl'), JSON.stringify({ ts: old.ts, event: 'ticket.reviewed', ticketId: 'T3', approved: true }) + '\n')

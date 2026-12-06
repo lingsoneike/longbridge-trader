@@ -546,7 +546,7 @@ s.test('a live-journal intent (ISO at, no orderId) matches by remark instead of 
   assert.equal(typeof intent.at, 'string')
   const result = reconcileLiveIntents({
     intents: [intent],
-    orders: [{ orderId: 'O-iso', remark: 'lbt:T-iso', status: 'New', executedQuantity: 0 }],
+    orders: [{ orderId: 'O-iso', remark: 'lbt:T-iso', status: 'New', executedQuantity: 0, symbol: '700.HK', side: 'Buy', quantity: 100 }],
     now: NOW + MINUTE,
   })
   assert.equal(result.stale, 0)
