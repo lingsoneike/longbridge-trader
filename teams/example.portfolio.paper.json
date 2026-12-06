@@ -1,0 +1,12 @@
+{
+  "generation": 1,
+  "maxActiveTeams": 2,
+  "maxConcurrentCycles": 1,
+  "currencies": {
+    "HKD": {
+      "maxConfiguredCapital": 120000,
+      "maxDailyNotional": 9000,
+      "maxDailyOrders": 3
+    }
+  }
+}

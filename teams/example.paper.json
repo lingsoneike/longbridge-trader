@@ -1,0 +1,10 @@
+{
+  "apiVersion": "team/v2", "kind": "TradingTeam",
+  "metadata": {"pipeline":"PL000010","generation":1},
+  "spec": {
+    "mode":"paper", "pool":"short", "currency":"HKD", "capital":60000,
+    "symbols":["700.HK","9988.HK"],
+    "schedule":{"timezone":"Asia/Hong_Kong","everyMinutes":30,"pilotUntil":"2027-01-31T16:00:00+08:00"},
+    "risk":{"maxOrderNotional":3000,"maxDailyNotional":9000,"maxOrdersPerDay":3,"maxOrdersPerCycle":1,"maxMarketDataAgeMs":60000,"minThesisChars":40,"minEvidence":1}
+  }
+}
