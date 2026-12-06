@@ -6,7 +6,66 @@ const { POOL_LABEL, CAP_FIELDS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS
 const { Card, Field, Badge, Empty, Stat, Meter } = primitives
 const { Table } = table
 const { Modal } = modal
-  function PipelineDetailModal({ detail, busy, error, brief, active = true, onClose, onToggle, onSaveCaps, onSaveSymbols, onCrewOpen, onCrewCreate, onCrewRotate, onCrewClose }) {
+  function KnowledgeReferences({ pipeline, onAction }) {
+    const [data, setData] = React.useState(null)
+    const [busy, setBusy] = React.useState(false)
+    const [error, setError] = React.useState('')
+    async function run(operation, row) {
+      setBusy(true)
+      setError('')
+      try {
+        if (row) await onAction(`knowledge-reference-${operation}`, { pipeline, id: row.id, version: row.version, confirm: 'CHANGE_KNOWLEDGE_REFERENCE' })
+        setData(await onAction('knowledge-reference-list', { pipeline }))
+      } catch (e) { setError(e?.message || '无法更新知识引用。') }
+      finally { setBusy(false) }
+    }
+    const states = { published: '可读取', superseded: '已被替换', withdrawn: '已撤回', missing: '找不到版本', 'not-applicable': '不符合白名单' }
+    return h(Card, { title: '策略知识版本' },
+      h('p', null, '选中知识后自动使用最新已发布内容；撤回即停。引用不授予交易权限。'),
+      h('button', { className: 'lbt-btn', type: 'button', disabled: busy, onClick: () => run('list') }, '读取知识版本'),
+      error && h('p', { role: 'alert' }, error),
+      data && h('div', null,
+        h('h4', null, '当前引用'),
+        !data.references.length && h('p', null, '尚未引用知识。'),
+        ...data.references.map(row => h('div', { key: row.id }, `${row.card?.title ?? row.id} · v${row.version} · ${states[row.state] ?? row.state} `,
+          h('button', { className: 'lbt-btn', type: 'button', disabled: busy, onClick: () => run('remove', row) }, '移除此引用'))),
+        h('h4', null, '可选版本'),
+        ...data.available.filter(row => !data.references.some(ref => ref.id === row.id && ref.version === row.version)).map(row =>
+          h('div', { key: row.id }, `${row.title} · ${row.symbol ?? '通用参考'} · v${row.version} `,
+            h('button', { className: 'lbt-btn', type: 'button', disabled: busy, onClick: () => run('pin', row) }, '确认引用此版本')))))
+  }
+  function AgentPolicy({ pipeline, onAction }) {
+    const [policy, setPolicy] = React.useState(null)
+    const [busy, setBusy] = React.useState(false)
+    const [message, setMessage] = React.useState('')
+    const labels = { inspect: '查询', evidence: '证据登记', manage: '管理申请', propose: '提案', trade: '逐笔交易申请', 'paper-direct': '模拟盘直授权', knowledge: '知识库候选卡与试跑' }
+    async function run(save) {
+      setBusy(true)
+      setMessage('')
+      try {
+        const result = await onAction(`pipeline-agent-policy-${save ? 'save' : 'get'}`, {
+          pipeline, ...(save ? { policy, confirm: 'SAVE_PIPELINE_AGENT_POLICY' } : {}),
+        })
+        setPolicy(result.policy)
+        if (save) setMessage('已保存，旧绑定已撤销。')
+      } catch (error) { setMessage(error?.message || '无法更新授权策略。') }
+      finally { setBusy(false) }
+    }
+    return h(Card, { title: 'Agent 授权策略' },
+      h('p', null, '策略随管线保存，不自动授予任何身份。保存会撤销现有绑定。'),
+      h('button', { type: 'button', disabled: busy, onClick: () => run(false) }, '读取策略'),
+      policy && h('fieldset', { disabled: busy },
+        ...Object.entries(labels).map(([permission, label]) => h('label', { key: permission },
+          h('input', { type: 'checkbox', checked: policy.permissions.includes(permission), onChange: event => {
+            const checked = event.target.checked
+            setPolicy(prev => ({ ...prev, permissions: checked ? [...prev.permissions, permission] : prev.permissions.filter(p => p !== permission) }))
+          } }), label)),
+        h('p', null, '已确认的绑定不按时间到期。撤销、换队、切换模式或重启后需要重新配对。'),
+        h('button', { type: 'button',
+          onClick: () => run(true) }, '确认保存并撤销旧绑定')),
+      message && h('p', { role: 'status' }, message))
+  }
+  function PipelineDetailModal({ onPolicyAction, detail, busy, error, brief, active = true, onClose, onToggle, onSaveCaps, onSaveSymbols, onCrewOpen, onCrewCreate, onCrewRotate, onCrewClose }) {
     const data = detail?.data || null
     const pipeline = data?.pipeline || null
     const [caps, setCaps] = React.useState(null)
@@ -53,6 +112,8 @@ const { Modal } = modal
       }, pipeline.enabled ? '停用这条线' : '启用这条线'),
     },
 
+        onPolicyAction && h(KnowledgeReferences, { key: `knowledge:${pipeline.id}`, pipeline: pipeline.id, onAction: onPolicyAction }),
+        onPolicyAction && h(AgentPolicy, { key: pipeline.id, pipeline: pipeline.id, onAction: onPolicyAction }),
         h('dl', { className: 'lbt-kv' },
           h('dt', null, '方向'), h('dd', null, pipeline.direction),
           h('dt', null, '资金'), h('dd', null, pipeline.capitalText || (pipeline.capital ? `${num(pipeline.capital.amount, 0)} ${pipeline.capital.currency}` : '—')),

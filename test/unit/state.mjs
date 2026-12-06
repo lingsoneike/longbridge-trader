@@ -332,7 +332,7 @@ s.test('loadState trusts the stored date of a pipeline counter', () => {
   assert.equal(state.pipelineDaily.byPipeline.bad, undefined)
 })
 
-s.test('loadState keeps cancellable live orders and drops stale/blank rows', () => {
+s.test('loadState keeps unverified legacy orders and drops blank rows', () => {
   const cutoff = NOW - 30 * 86_400_000
   const rows = [
     { orderId: 'OLD', updatedAt: new Date(cutoff - 1).toISOString() },
@@ -344,18 +344,18 @@ s.test('loadState keeps cancellable live orders and drops stale/blank rows', () 
   ]
   const file = s.json('state.json', rawState({ liveOrders: rows }))
   const { state } = loadState(file, { now: NOW })
-  assert.deepEqual(state.liveOrders.map((row) => row.orderId ?? row.clientRequestId), ['CR-1', 'KEEP', 'BAD-DATE'])
+  assert.deepEqual(state.liveOrders.map((row) => row.orderId ?? row.clientRequestId), ['OLD', 'CR-1', 'KEEP', 'BAD-DATE'])
 })
 
-s.test('loadState caps live-order and recent-order memory at 500/200', () => {
+s.test('loadState retains unverified live orders and caps recent-order memory at 200', () => {
   const liveOrders = []
   for (let i = 0; i < 505; i += 1) liveOrders.push({ orderId: `o${i}` })
   const recentOrders = []
   for (let i = 0; i < 205; i += 1) recentOrders.push({ fingerprint: `f${i}`, at: NOW - 1000 })
   const file = s.json('state.json', rawState({ liveOrders, recentOrders }))
   const { state } = loadState(file, { now: NOW })
-  assert.equal(state.liveOrders.length, 500)
-  assert.equal(state.liveOrders[0].orderId, 'o5')
+  assert.equal(state.liveOrders.length, 505)
+  assert.equal(state.liveOrders[0].orderId, 'o0')
   assert.equal(state.liveOrders.at(-1).orderId, 'o504')
   assert.equal(state.recentOrders.length, 200)
   assert.equal(state.recentOrders[0].fingerprint, 'f5')
@@ -392,8 +392,8 @@ s.test('saveState writes a version-2 document atomically', () => {
   assert.deepEqual(saved.paperDaily, { byCurrency: {} })
   assert.deepEqual(saved.pipelineDaily, { byPipeline: { PL1: { date: '2026-01-05', count: 1, notional: 100 } } })
   assert.deepEqual(saved.paperPipelineDaily, { byPipeline: {} })
-  assert.equal(saved.liveOrders.length, 500)
-  assert.equal(saved.liveOrders[0].orderId, 'o10')
+  assert.equal(saved.liveOrders.length, 510)
+  assert.equal(saved.liveOrders[0].orderId, 'o0')
   assert.equal(saved.recentOrders.length, 200)
   // every selectable mode survives a restart; only unknown values are dropped
   assert.equal(saved.mode, 'broker-paper')

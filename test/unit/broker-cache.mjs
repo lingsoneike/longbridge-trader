@@ -90,4 +90,25 @@ s.test('invalidate forces the next read to hit the broker again', async () => {
   assert.equal(h.calls(), 2)
 })
 
+s.test('account identity also isolates a stale fallback', async () => {
+  const accountA = {}, accountB = {}
+  const fetch = createCachedFetcher({ ttlMs: 100, accountOf: account => account,
+    load: async account => { if (account === accountB) throw new Error('B unavailable'); return { rows: ['A'] } } })
+  await fetch(accountA)
+  assert.deepEqual(Object.keys(await fetch(accountB)).sort(), ['at', 'note'])
+})
+
+s.test('invalidation stops a delayed request from repopulating the cache', async () => {
+  let release
+  let calls = 0
+  const fetch = createCachedFetcher({ ttlMs: 100, now: () => 0,
+    load: () => ++calls === 1 ? new Promise(resolve => { release = resolve }) : { rows: ['fresh'] } })
+  const pending = fetch()
+  fetch.invalidate()
+  release({ rows: ['old'] })
+  assert.deepEqual(await pending, { rows: ['old'] })
+  assert.deepEqual(await fetch(), { rows: ['fresh'] })
+  assert.equal(calls, 2)
+})
+
 await s.run()

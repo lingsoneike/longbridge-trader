@@ -8,6 +8,8 @@
     "sidebar.label": "交易",
     "views": "面板视图",
     "view.trade": "交易总览",
+    "view.workspace": "工作区",
+    "workspace.open": "进入工作区",
     "view.pipelines": "管线管理",
     "view.crews": "团队管理",
     "view.settings": "设置",

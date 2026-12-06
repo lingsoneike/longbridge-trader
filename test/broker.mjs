@@ -43,7 +43,7 @@ writeFileSync(join(stubDir, 'index.js'), 'export function defineTool(options) { 
 process.env.DSH_INSTALL_DIR = join(root, 'stub', 'install')
 
 const entry = new URL('../index.js', import.meta.url)
-const mod = await import(pathToFileURL(entry.pathname.replace(/^\//, '')).href)
+const mod = await import(entry.href)
 
 const tools = new Map()
 const ctx = {

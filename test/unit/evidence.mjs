@@ -578,6 +578,15 @@ s.test('verifyEvidenceUrl 拒绝本机/私有地址，避免 SSRF', async () => 
   }
 })
 
+s.test('verifyEvidenceUrl 不接受非港交所 XLSX 或伪装为 XLSX 的 HTML', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => new Response('<p>2801.HK</p>', { headers: { 'content-type': 'text/html' } })
+  try {
+    assert.deepEqual(await verifyEvidenceUrl('https://1.1.1.1/2801.xlsx', { symbol: '2801.HK' }),
+      { verified: false, reason: 'xlsx-source-unsupported' })
+  } finally { globalThis.fetch = previous }
+})
+
 // ------------------------------------------------------------------- storage
 
 s.test('defaultEvidenceState 每次返回独立的干净状态', () => {

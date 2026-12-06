@@ -27,26 +27,32 @@
         # live alone enforces money/count caps. mode: paper|broker-paper|live.
         # Structural checks (lot/tick/session/whitelist/ticket) always stay.
         mode: paper
+        # Keep live locked; only an authenticated operator can submit limits to the broker simulator.
+        paperOnly: true
+        allowBrokerPaperReadOnly: true
+        allowBrokerPaperOrders: true
+        allowAgentPaperPairing: true
+        allowAgentKnowledgeReview: true
+        watchdog: { enabled: false }
+        toolExposure: read-only
         maxOrderNotional: { HKD: 100000, USD: 20000, CNH: 100000 }
         maxDailyOrders: 10
         maxDailyNotional: { HKD: 300000, USD: 60000, CNH: 300000 }
         allowedMarkets: [HK, US]
         credentialsFile: ''
-        # Separate paper token used only for low-confidence live shadow orders.
-        # The main vault holds the live token; this file holds the Longbridge
-        # paper token so shadow orders never touch real money.
-        paperCredentialsFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader/paper-openapi.json'
-        auditFile: ''
-        paperFile: ''
-        poolsFile: ''
-        evidenceFile: ''
-        forecastsFile: ''
+        # Optional dedicated simulation credential file; never use the live token.
+        paperCredentialsFile: 'C:/Users/ZhangLe/.longbridge/openapi-paper.json'
+        auditFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/audit.jsonl'
+        paperFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/paper.json'
+        poolsFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/pools.json'
+        evidenceFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/evidence.json'
+        forecastsFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/forecasts.json'
         # Pipelines are created with money + direction only; the pipeline's own
         # agent team fills the universe. Empty means %USERPROFILE%\.dsh\longbridge-trader\pipelines.json
-        pipelinesFile: ''
+        pipelinesFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/pipelines.json'
         # One agent team per pipeline; tokens live here. Empty means crews.json
-        crewsFile: ''
-        learningFile: ''
+        crewsFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/crews.json'
+        learningFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/learning.json'
         paperInitialCash: 1000000
         quoteTimeoutMs: 15000
         maxPriceDriftPct: 0.05
@@ -59,8 +65,13 @@
         # the public feed. Set useCli: false to skip it; cliPath pins the binary.
         useCli: true
         cliPath: ''
-        stateFile: ''
-        backtestFile: ''
+        # Experimental v2 local-paper pilot; empty preserves legacy mode.
+        # Configure a reviewed team/v2 JSON-compatible spec here; activates only from panel.
+        teamPilotSpecs: [{"apiVersion":"team/v2","kind":"TradingTeam","metadata":{"pipeline":"PL000002","generation":1},"spec":{"mode":"paper","pool":"short","currency":"HKD","capital":60000,"symbols":["9988.HK"],"schedule":{"timezone":"Asia/Hong_Kong","everyMinutes":30,"pilotUntil":"2026-12-02T16:00:00+08:00"},"risk":{"maxOrderNotional":10000,"maxDailyNotional":20000,"maxOrdersPerDay":2,"maxOrdersPerCycle":1,"maxMarketDataAgeMs":60000,"minThesisChars":40,"minEvidence":1},"runtime":{"requireCycle":true,"leaseSeconds":300}}}]
+        # null: only one managed team active. Multi-team requires explicit panel approval.
+        teamPortfolioPolicy: null
+        stateFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/state.json'
+        backtestFile: 'C:/Users/ZhangLe/.dsh/longbridge-trader-v2-validation/backtests.json'
         # Exit rules used by lb_guard. stopLossPct 0 disables the stop; maxHoldDays
         # 0 disables the time stop. Percentages are fractions: -0.08 is -8%.
         stopLossPct: -0.08

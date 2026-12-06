@@ -10,6 +10,8 @@ define('core/locale', [], () => {
     'panel.sidebar.label': 'Trading',
     'panel.views': 'Panel views',
     'panel.view.trade': 'Trading',
+    'panel.view.workspace': 'Workspace',
+    'panel.workspace.open': 'Open workspace',
     'panel.view.pipelines': 'Pipelines',
     'panel.view.crews': 'Teams',
     'panel.view.settings': 'Settings',

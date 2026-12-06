@@ -1,7 +1,27 @@
+import { createTeamPilot } from './lib/team/pilot.js'
+import { createPaperReadonlyProbe } from './lib/team/paper-readonly-probe.js'
+import { inspectBrokerPaperOrders } from './lib/team/broker-paper-preflight.js'
+import { agentPaperOrderTarget, agentPaperReplaceTerms } from './lib/team/agent-paper-order-target.js'
+import { createAgentPaperConfirmation } from './lib/team/agent-paper-confirmation.js'
+import { createAgentPaperPairingTool } from './lib/team/agent-paper-pairing-tool.js'
+import { DatabaseSync } from 'node:sqlite'
+import { createKnowledgeStore } from './lib/team/knowledge-store.js'
+import { checkCollaborationKnowledge, evaluateKnowledge } from './lib/team/knowledge-decision.js'
+import { createKnowledgeReferences } from './lib/team/knowledge-references.js'
+import { distillKnowledge } from './lib/team/knowledge-distill.js'
+import { createPipelineAgentPolicies } from './lib/team/pipeline-agent-policy.js'
+import { createAgentPaperDirectBudget, prepareAgentPaperBudgetReservation } from './lib/team/agent-paper-direct-budget.js'
+import { createAgentPaperBindings } from './lib/team/agent-paper-binding.js'
+import { createAgentPaperManagement } from './lib/team/agent-paper-management.js'
+import { createCollaboration } from './lib/team/collaboration.js'
+import { createCollaborationHost } from './lib/team/collaboration-host.js'
+import { loadCollaborationReports } from './lib/team/collaboration-reports.js'
+import { workspacePilotDraft } from './lib/team/workspace-draft.js'
+import { expandHome as teamExpandHome } from './lib/sdk.js'
 // Longbridge trading assistant for DeepSeek Harness.
 // Quotes, portfolio, paper trading and (explicitly gated) live orders through the
 // official Longbridge OpenAPI. Default mode is a local simulation.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { loadSdk, getContexts, resolveCredentials, explainError, tokenAudience, readCredentialsFile } from './lib/sdk.js'
 import {
   num,
@@ -65,7 +85,7 @@ import { crewsView, ticketsView } from './lib/panel-rows.js'
 import { pipelineView as buildPipelineView } from './lib/pipeline-view.js'
 import { poolAllowance as buildPoolAllowance, poolView as buildPoolView } from './lib/pool-view.js'
 import { sourceLabel } from './lib/quote-source.js'
-import { humanOnly, uiError } from './lib/ui-errors.js'
+import { humanOnly, isUiError, uiError } from './lib/ui-errors.js'
 import { brokerStatusName } from './lib/broker-status.js'
 import { liveFillSummary } from './lib/fill-summary.js'
 import { clampLimit, confirmPhraseMatches } from './lib/tool-args.js'
@@ -95,6 +115,7 @@ import { sizingCheck } from './lib/quant.js'
 import {
   createTicket,
   reviewTicket,
+  checkApprovedTicket,
   consumeTicket,
   getTicket,
   listTickets,
@@ -262,7 +283,7 @@ import { learningView } from './lib/learning-view.js'
 import { limitsView } from './lib/limits-view.js'
 import { fxView } from './lib/fx-view.js'
 import { guardView } from './lib/guard-view.js'
-import { modeSwitchRefusal } from './lib/mode-switch.js'
+import { modeOptionsFor, modeSwitchRefusal } from './lib/mode-switch.js'
 import { guardEmptyMessage, guardSkippedLines, guardThresholds, maxHoldDaysOf } from './lib/guard-params.js'
 import { rebalanceRows, rebalanceTitle } from './lib/rebalance-view.js'
 import { createQuoteFeed } from './lib/quote-feed.js'
@@ -296,7 +317,7 @@ import {
 import { capabilitiesFor } from './lib/capabilities.js'
 import { brokerGuardRows } from './lib/broker-guard.js'
 import { brokerPerformanceFromOrders } from './lib/broker-perf.js'
-import { brokerOrderRow as normalizeBrokerOrder, brokerStatusName as brokerStatusFrom, mergeBrokerOrders } from './lib/broker-orders.js'
+import { brokerOrderRow, mergeBrokerOrders } from './lib/broker-orders.js'
 import { runBacktest, RULE_IDS, loadBacktests, saveBacktest } from './lib/backtest.js'
 import {
   createBacktest,
@@ -393,7 +414,13 @@ export function apply(ctx, config) {
   const sessionNow = () => (Number.isFinite(settings.testNow) ? settings.testNow : Date.now())
   // Paper-only is a restriction, never a permission: config or the environment
   // can turn it on, and nothing can turn it back off at runtime.
-  const paperOnly = settings.paperOnly || process.env.LONGBRIDGE_TRADER_PAPER_ONLY === '1'
+  const environmentPaperOnly = process.env.LONGBRIDGE_TRADER_PAPER_ONLY === '1'
+  const paperOnly = settings.paperOnly || environmentPaperOnly
+  const allowBrokerPaperReadOnly = settings.paperOnly && settings.allowBrokerPaperReadOnly
+  const allowBrokerPaperOrders = settings.paperOnly && settings.allowBrokerPaperOrders && !environmentPaperOnly
+  const brokerPaperTickets = new Map()
+  const brokerPaperCancelable = new Map()
+  const brokerPaperRequestScopes = new Map()
   // Registered tool names follow the exposure setting. Hidden tools are simply
   // absent from the surface; a half-alive stub would still tell the model the
   // tool exists and invite retries that can only fail.
@@ -403,7 +430,17 @@ export function apply(ctx, config) {
     settings.paperInitialCash && typeof settings.paperInitialCash === 'object'
       ? settings.paperInitialCash
       : { HKD: settings.paperInitialCash }
-  const paper = new PaperLedger(settings.paperFile || defaultPaperFile(), seedCash)
+  const stateFile = settings.stateFile || defaultStateFile()
+  const collaborationReports = loadCollaborationReports(`${teamExpandHome(stateFile)}.collaboration-reports.json`)
+  const teamPilot = createTeamPilot({
+    rawSpecs: config?.teamPilotSpecs ?? [], rawPortfolio: config?.teamPortfolioPolicy ?? null,
+    file: `${teamExpandHome(stateFile)}.teams.sqlite`, now: sessionNow, holidays: settings.marketHolidays,
+    slippageBps: settings.slippageBps, paperLedger: () => paper,
+  })
+  ctx.effect(() => () => teamPilot.close(), 'longbridge-trader: team pilot store')
+  const paper = new PaperLedger(settings.paperFile || defaultPaperFile(), seedCash, {
+    strict: teamPilot.enabled, expectExisting: teamPilot.expectsPaper(),
+  })
   const loadedPools = loadPools(settings.poolsFile)
   let pools = loadedPools.state
   const loadedEvidence = loadEvidence(settings.evidenceFile || defaultEvidenceFile())
@@ -413,7 +450,6 @@ export function apply(ctx, config) {
 
   // Tickets, the signing key and today's counters survive a restart. Without
   // this a crash silently re-arms the daily order cap and voids approved tickets.
-  const stateFile = settings.stateFile || defaultStateFile()
   const loadedState = loadState(stateFile)
   const persisted = loadedState.state
   const stateNotes = [...loadedState.notes]
@@ -442,13 +478,14 @@ export function apply(ctx, config) {
   // But config must still be able to demote: if the operator edits mode back to
   // paper, a stale `live` in state.json must not resurrect real trading after a
   // restart. Config paper wins; config live lets the panel's choice decide.
-  let mode = settings.mode === 'paper'
+  let mode = paperOnly || settings.mode === 'paper'
     ? 'paper'
     : settings.mode === 'broker-paper'
       ? 'broker-paper'
       : ['live', 'broker-paper', 'paper'].includes(persisted.mode)
         ? persisted.mode
         : settings.mode
+  let modeEpoch = 0
   // One place decides the capability set: PAPER and BROKER_PAPER have no money
   // or count caps, LIVE enforces every cap. Call sites ask `limitsEnforced`,
   // not `mode`, so a new venue cannot silently inherit the wrong limits.
@@ -459,7 +496,7 @@ export function apply(ctx, config) {
     return currentState().limits
   }
   if (persisted.mode && persisted.mode !== settings.mode) {
-    const reason = settings.mode === 'paper'
+    const reason = paperOnly || settings.mode === 'paper'
       ? '配置要求模拟盘，已忽略 state.json 的券商模式记录'
       : `按 state.json 恢复为 ${mode === 'live' ? '实盘' : mode === 'broker-paper' ? '长桥模拟盘' : '插件模拟盘'}`
     stateNotes.push(`${reason}（配置里写的是 ${settings.mode}）。`)
@@ -779,7 +816,7 @@ export function apply(ctx, config) {
   const bootId = randomUUID()
   let reconcileGate = initialReconcileGate(bootId)
   let reconcileInFlight = null
-  const idempotency = createIdempotency()
+  const idempotency = createIdempotency({ directory: `${teamExpandHome(stateFile)}.proposal-keys` })
 
   /** Persist an intent before the broker call; returns false if state.json failed. */
   function rememberLiveIntent(intent) {
@@ -989,7 +1026,11 @@ export function apply(ctx, config) {
    *  current credentials only when they are already a paper token. */
   async function brokerPaperPositions(resolved = null) {
     const { trade } = await brokerPaperAccount(resolved)
-    const positions = await withTimeout(trade.stockPositions(), settings.quoteTimeoutMs, '拉取模拟盘持仓')
+    return readTradePositions(trade, '长桥模拟')
+  }
+
+  async function readTradePositions(trade, label) {
+    const positions = await withTimeout(trade.stockPositions(), settings.quoteTimeoutMs, `拉取${label}持仓`)
     return (positions?.channels || []).flatMap((channel) =>
       (channel.positions || []).map((p) => ({
         symbol: p.symbol,
@@ -1302,9 +1343,37 @@ export function apply(ctx, config) {
 
   /** One compact block; never changes the risk verdict, only explains the size. */
 
-  async function placePaper(order, quote, poolId, meta = {}) {
+  async function placeProtectionPaper(order, quote, poolId, meta, source = 'guard') {
+    return placePaper(order, quote, poolId, meta, { id: randomUUID(), source, reason: meta.reason })
+  }
+
+  async function placePaper(order, quote, poolId, meta = {}, protection = null) {
+    if (paper.loadProblem) return { ok: false, code: paper.loadProblem, message: '模拟账本不可用，请恢复匹配的备份。' }
+    meta.assertAuthorized?.()
+    const pilotOwned = teamPilot.has(meta.pipeline)
+    const protectedSymbol = teamPilot.list().some(row => (row.spec?.symbols || pipelineById(pipelines,row.pipeline)?.symbols || []).includes(order.symbol))
+    let reservation = null
+    let teamProtection = null
+    if (pilotOwned || protectedSymbol) {
+      // Internal guard/watchdog can only reduce a proven long holding. No other
+      // un-ticketed path can place orders on a pilot symbol.
+      const held = paper.state.positions?.[order.symbol]
+      const safeExit = protection && effectiveMode() === 'paper' && held?.book === 'paper' &&
+        held?.pipeline === meta.pipeline && order.side === 'Sell' && Number(order.quantity) > 0 && Number(order.quantity) <= Number(held.quantity)
+      if (safeExit) {
+        teamProtection = protection
+      } else {
+        if (!pilotOwned || !meta.pilotTicket) return {ok:false,code:'TEAM_SCOPE',message:'试点标的只允许本管线已审核票据或受控保护性退出。'}
+        try {
+          reservation = teamPilot.reserve({pipeline:meta.pipeline,current:pipelineById(pipelines,meta.pipeline),others:pipelines.items,order,quote,ticket:meta.pilotTicket,crew:pipelineCrew(meta.pipeline),mode:effectiveMode(),paperState:paper.state})
+        } catch (error) { return {ok:false,code:error.code || 'TEAM_GATE',message:error.message} }
+      }
+    }
     const market = marketOf(order.symbol)
-    const result = paper.place({
+    const placedAt = reservation?.at ?? sessionNow()
+    let result
+    try {
+      result = paper.place({
       symbol: order.symbol,
       side: order.side,
       quantity: order.quantity,
@@ -1313,17 +1382,20 @@ export function apply(ctx, config) {
       quote,
       // The ledger now prices slippage, fees, sessions, TTL and reservations from
       // the same config the gate used, so a paper fill cannot be freer than reality.
-      session: sessionState(market, sessionNow(), { holidays: settings.marketHolidays }),
+      now: reservation?.at,
+      session: sessionState(market, placedAt, { holidays: settings.marketHolidays }),
       holidays: settings.marketHolidays,
       slippageBps: settings.slippageBps,
       orderTtlMs: settings.orderTtlMs,
       // Same participation cap a swept resting order gets: an immediate fill must
       // not be allowed to take more of the day's volume than a resting one.
       participationRate: settings.participationRate,
-      allowShort: settings.allowShort,
+      allowShort: pilotOwned || protectedSymbol ? false : settings.allowShort,
       pool: poolId,
       // Attribution travels with the fill so lb_performance can split by role/tier later.
       ticketId: meta.ticketId ?? null,
+      teamIntentKey: reservation?.key, // trusted local gate, never from an Agent parameter
+      teamProtection,
       role: meta.role ?? poolId,
       pipeline: meta.pipeline ?? null,
       evidenceIds: meta.evidenceIds ?? [],
@@ -1334,7 +1406,13 @@ export function apply(ctx, config) {
       book: meta.book === 'shadow' ? 'shadow' : 'paper',
       claimedConfidence: meta.claimedConfidence ?? null,
       evidenceSnapshot: meta.evidenceSnapshot ?? [],
-    })
+      })
+    } catch (error) {
+      // A failed paper save can occur after a mutation: never refund/retry.
+      try { teamPilot.finish(reservation,'unknown',null) } catch {}
+      throw error
+    }
+    teamPilot.finish(reservation,result.ok ? 'completed' : 'rejected',result.order?.id)
     const logged = audit(auditFile, {
       event: 'order.paper',
       mode: 'paper',
@@ -1342,6 +1420,7 @@ export function apply(ctx, config) {
       accepted: result.ok,
       code: result.code ?? null,
       orderId: result.order?.id ?? null,
+      ...(teamProtection ? { teamProtection } : {}),
       message: result.message,
     })
     // A fill that leaves no audit trail is a compliance hole; the trade still stands,
@@ -1415,27 +1494,31 @@ export function apply(ctx, config) {
     return null
   }
 
+  async function orderBuyingPowerRefusal(trade, order, venueLabel) {
+    if (order.side !== 'Buy') return null
+    const currency = order.currency || currencyOfSymbol(order.symbol)
+    const power = await liveBuyingPower(trade, currency)
+    const need = Number(order.notional) || (Number(order.price) || 0) * Number(order.quantity) || 0
+    return buyingPowerRefusal({ side: order.side, power, need, currency, venueLabel })
+  }
+
   async function placeLive(creds, order, remark, meta = {}) {
+    if (paperOnly && !(allowBrokerPaperOrders && meta.brokerPaperOperator === true &&
+      meta.venue === 'broker-paper' && meta.expectedMode === 'broker-paper' && effectiveMode() === 'broker-paper' &&
+      tokenAudience(creds).kind === 'paper' && typeof meta.assertAuthorized === 'function')) {
+      throw Object.assign(new Error('[PAPER_ONLY] 实盘已锁定，且本请求不具备面板模拟下单权限。'), { code: 'PAPER_ONLY', definitive: true })
+    }
+    if (teamPilot.has(meta.pipeline) || teamPilot.list().some(row => (row.spec?.symbols || pipelineById(pipelines,row.pipeline)?.symbols || []).includes(order.symbol))) {
+      throw Object.assign(new Error('[TEAM_PAPER_ONLY] 团队试点禁止任何券商提交。'),{definitive:true})
+    }
     const sdk = loadSdk()
     const { trade } = contexts(creds)
     const venue = meta.venue === 'broker-paper' ? 'broker-paper' : 'live'
     const venueLabel = venue === 'broker-paper' ? '长桥模拟盘' : '实盘'
     // Buying power is the one live check the paper gate cannot make: a 90k order is
     // inside maxOrderNotional but still unfundable. Only for buys; a sell needs shares.
-    if (order.side === 'Buy') {
-      // Fail closed: an unreadable balance is not permission to submit an order
-      // the account may not be able to fund.
-      const power = await liveBuyingPower(trade, order.currency || currencyOfSymbol(order.symbol))
-      const need = Number(order.notional) || (Number(order.price) || 0) * Number(order.quantity) || 0
-      const refusal = buyingPowerRefusal({
-        side: order.side,
-        power,
-        need,
-        currency: order.currency || currencyOfSymbol(order.symbol),
-        venueLabel,
-      })
-      if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code, definitive: refusal.definitive })
-    }
+    const powerRefusal = order.side === 'Buy' ? await orderBuyingPowerRefusal(trade, order, venueLabel) : null
+    if (powerRefusal) throw Object.assign(new Error(powerRefusal.message), { code: powerRefusal.code, definitive: powerRefusal.definitive })
     // Buying power can take a broker round-trip, and the panel can switch modes
     // while it waits. Re-check here (no await follows before submitOrder) so a
     // live order cannot be sent after the user switched to paper.
@@ -1446,6 +1529,17 @@ export function apply(ctx, config) {
         ),
         { code: 'MODE_CHANGED', definitive: true },
       )
+    }
+    try {
+      if (meta.brokerPaperOperator) {
+        const current = await paperCredentials()
+        if (!current?.creds || paperAccountKey(current.creds) !== paperAccountKey(creds)) {
+          throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '模拟凭证已变更，未提交订单。')
+        }
+      }
+      meta.assertAuthorized?.()
+    } catch (error) {
+      throw Object.assign(error, { definitive: true })
     }
     // Persist the intent BEFORE the broker call. A timeout can mean the order
     // exists; without this row there is no id to reconcile and nothing to cancel.
@@ -1494,12 +1588,15 @@ export function apply(ctx, config) {
 
     let response
     try {
+      meta.commitPaperSubmit?.(order)
       response = await withTimeout(trade.submitOrder(submit), settings.quoteTimeoutMs, '提交订单')
     } catch (error) {
       // `definitive: false` (timeout, socket reset) means the request may have been
       // received: the caller keeps the ticket burnt and does not re-submit.
       const { unknown } = classifySubmitError(error, { isNetworkError })
       const marked = markLiveIntent(clientRequestId, { state: unknown ? 'unknown' : 'rejected' })
+      // A lost response may hide a new order from the last preflight snapshot.
+      if (unknown) ordersFetcher.invalidate()
       audit(auditFile, {
         event: `order.${venue}.result`,
         mode: venue,
@@ -1515,6 +1612,15 @@ export function apply(ctx, config) {
     }
 
     // Accepted is not filled. Look once, briefly, and record what actually happened.
+    if (meta.brokerPaperOperator && response.orderId && meta.brokerPaperEpoch === modeEpoch) {
+      const account = paperAccountKey(creds)
+      brokerPaperCancelable.set(String(response.orderId), account)
+      agentPaperOwnedOrders.set(String(response.orderId), { account, epoch: modeEpoch, pipeline: meta.pipeline,
+        symbol: order.symbol, side: String(order.side).toLowerCase(),
+        manualLimit: !meta.commitPaperSubmit && order.orderType === 'LO'
+          ? { quantity: Number(order.quantity), price: Number(order.price) } : null })
+      if (agentPaperOwnedOrders.size > 256) agentPaperOwnedOrders.delete(agentPaperOwnedOrders.keys().next().value)
+    }
     const detail = await trackLiveOrder(trade, response.orderId)
     const fill = liveFillSummary(detail, brokerStatusName)
     const journalSaved = markLiveIntent(clientRequestId, {
@@ -1535,6 +1641,8 @@ export function apply(ctx, config) {
       avgPrice: fill.avgPrice,
       journalSaved,
     })
+    ordersFetcher.invalidate()
+    performanceFetcher.invalidate()
     if (meta.counters !== false && !meta.preCounted) {
       bumpDaily(order.notional, order.currency)
       if (meta.pipeline) bumpPipelineDaily(meta.pipeline, order.notional, order.currency)
@@ -1560,7 +1668,15 @@ export function apply(ctx, config) {
   async function liveChannels() {
     const resolved = await credentials()
     const cliOn = cliReady()
-    return { credentials: Boolean(resolved.creds), cli: cliOn, ok: Boolean(resolved.creds) || cliOn }
+    const audienceKind = tokenAudience(resolved.creds).kind
+    const hasLiveCredentials = Boolean(resolved.creds) && audienceKind !== 'paper'
+    return { credentials: hasLiveCredentials, cli: cliOn, ok: hasLiveCredentials || cliOn, audienceKind,
+      trade: () => hasLiveCredentials ? contexts(resolved.creds).trade : null }
+  }
+
+  async function paperTokenKind() {
+    const resolved = await paperCredentials()
+    return resolved?.creds ? tokenAudience(resolved.creds).kind : null
   }
 
   const readLiveAccount = createLiveAccountReader({
@@ -1568,14 +1684,12 @@ export function apply(ctx, config) {
     cliPositions,
     cliAssets,
     brokerPaperAccount,
-    brokerPaperPositions,
+    readTradePositions,
     withTimeout,
     num,
   })
 
   const loadBrokerViews = createBrokerViews({
-    credentials,
-    contexts,
     ordersFor: brokerOrdersFor,
     performanceFor: brokerPerformanceFor,
   })
@@ -1594,11 +1708,18 @@ export function apply(ctx, config) {
 
   const ordersFetcher = createCachedFetcher({
     ttlMs: BROKER_ORDERS_TTL_MS,
-    modeOf: () => mode,
+    modeOf: (_trade, venue) => venue,
+    accountOf: trade => trade,
     load: async (trade, venue) => {
       const listed = await withTimeout(trade.todayOrders({}), settings.quoteTimeoutMs, '拉取今日委托')
-      const rows = (listed || []).map((order) => brokerOrderRow(order, venue))
-      return mergeBrokerOrders({ rows, intents: persisted.liveOrders || [], venue })
+      const owned = new Set((persisted.liveOrders || []).filter(intent => intent.orderId &&
+        (venue === 'broker-paper' ? intent.venue === 'broker-paper' : intent.venue !== 'broker-paper'))
+        .map(intent => String(intent.orderId).trim()))
+      const rows = (listed || []).map(order => brokerOrderRow(order, {
+        venue, statusName: brokerStatusName, ours: owned.has(String(order.orderId || '').trim()),
+      }))
+      return { ...mergeBrokerOrders({ rows, intents: persisted.liveOrders || [], venue }),
+        replaceSource: venue === 'broker-paper' ? listed : null }
     },
     errorMessage: (error) => `今日委托读取失败：${error?.message || error}`,
     staleNote: (ageMs) => `（显示 ${Math.max(0, Math.round(ageMs / 1000))} 秒前的数据）`,
@@ -1607,7 +1728,8 @@ export function apply(ctx, config) {
 
   const performanceFetcher = createCachedFetcher({
     ttlMs: BROKER_PERF_TTL_MS,
-    modeOf: () => mode,
+    modeOf: (_trade, venue) => venue,
+    accountOf: trade => trade,
     load: async (trade) => {
       const now = Date.now()
       // Request an extra reporting window to seed FIFO where history allows it.
@@ -1643,18 +1765,22 @@ export function apply(ctx, config) {
    */
   async function reconcileNow(reason = 'manual') {
     const modeNow = effectiveMode()
+    if (paperOnly && !allowBrokerPaperOrders && modeNow === 'broker-paper') return { skipped: '长桥模拟盘只读，不更新券商交易台账' }
     if (modeNow !== 'live' && modeNow !== 'broker-paper') return { skipped: '纸面模式无需对账' }
-    if (reconcileInFlight) return reconcileInFlight
-    reconcileInFlight = (async () => {
+    const epoch = modeEpoch
+    if (reconcileInFlight?.epoch === epoch) return reconcileInFlight.promise
+    const obsolete = () => epoch !== modeEpoch
+    const skipped = { skipped: '对账期间账户模式已切换' }
+    const promise = (async () => {
       let trade = null
       try {
         if (modeNow === 'broker-paper') {
           trade = (await brokerPaperAccount()).trade
         } else {
-          const resolved = await credentials()
-          if (resolved?.creds) trade = contexts(resolved.creds).trade
+          trade = (await liveChannels()).trade()
         }
       } catch (error) {
+        if (obsolete()) return skipped
         reconcileGate = advanceReconcileGate(reconcileGate, {
           error: `读不到券商账户：${explainError(error)}`,
           source: reason,
@@ -1662,6 +1788,7 @@ export function apply(ctx, config) {
         })
         return { error: reconcileGate.lastError }
       }
+      if (obsolete()) return skipped
       if (!trade) {
         reconcileGate = advanceReconcileGate(reconcileGate, {
           error: '读不到券商交易上下文',
@@ -1674,6 +1801,7 @@ export function apply(ctx, config) {
       try {
         orders = await brokerOrdersFor(trade, modeNow)
       } catch (error) {
+        if (obsolete()) return skipped
         reconcileGate = advanceReconcileGate(reconcileGate, {
           error: `读不到券商委托：${explainError(error)}`,
           source: reason,
@@ -1681,7 +1809,8 @@ export function apply(ctx, config) {
         })
         return { error: reconcileGate.lastError }
       }
-      if (!orders) {
+      if (obsolete()) return skipped
+      if (!orders || orders.note) {
         reconcileGate = advanceReconcileGate(reconcileGate, {
           error: '券商委托列表返回空响应',
           source: reason,
@@ -1692,8 +1821,9 @@ export function apply(ctx, config) {
       const reconciled = reconcileStep({
         brokerLike: true,
         brokerTrade: trade,
+        venue: modeNow,
         intents: persisted.liveOrders,
-        orders: orders.rows || orders.all || [],
+        orders: orders.all || orders.rows || [],
         now: Date.now(),
         statusName: brokerStatusName,
         previousUnknown: reconcileGate.unknown,
@@ -1713,15 +1843,16 @@ export function apply(ctx, config) {
       })
       return { ok: true, gate: reconcileGate }
     })()
+    reconcileInFlight = { epoch, promise }
     try {
-      return await reconcileInFlight
+      return await promise
     } finally {
-      reconcileInFlight = null
+      if (reconcileInFlight?.promise === promise) reconcileInFlight = null
     }
   }
 
-  function brokerPerformanceFor(trade) {
-    return performanceFetcher(trade)
+  function brokerPerformanceFor(trade, venue) {
+    return performanceFetcher(trade, venue)
   }
 
   function guardRowsFor(priceMap) {
@@ -1734,7 +1865,23 @@ export function apply(ctx, config) {
   }
 
   async function uiSnapshot() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const data = await snapshotForMode(effectiveMode(), modeEpoch)
+      if (data) return data
+    }
+    throw uiError(409, 'MODE_CHANGED', '刷新期间账户模式已切换，请重试。')
+  }
+
+  async function snapshotForMode(mode, epoch) {
     const live = await liveChannels()
+    const canReadPaper = !paperOnly || allowBrokerPaperReadOnly || allowBrokerPaperOrders
+    const qualifiedPaper = canReadPaper ? await paperCredentials() : null
+    const brokerPaperOperator = allowBrokerPaperOrders && mode === 'broker-paper' && Boolean(qualifiedPaper)
+    const brokerPaperReadOnly = paperOnly && mode === 'broker-paper' && !brokerPaperOperator
+    const modeOptions = modeOptionsFor({ paperOnly, allowBrokerPaperReadOnly, allowBrokerPaperOrders,
+      paperTokenKind: qualifiedPaper ? tokenAudience(qualifiedPaper.creds).kind : null,
+      liveReady: live.ok, audienceKind: live.audienceKind })
+    if (epoch !== modeEpoch) return null
     const positions = Object.values(paper.state.positions || {}).filter((p) => p.quantity > 0)
     const resting = (paper.state.orders || []).filter((o) => o.status === 'New')
     const focus = [...(pools.directives?.short?.focus || []), ...(pools.directives?.long?.focus || [])]
@@ -1770,6 +1917,11 @@ export function apply(ctx, config) {
     }
     const brokerLike = mode === 'live' || mode === 'broker-paper'
     const brokerView = await loadBrokerViews(mode, brokerTrade)
+    const replaceCreds = brokerPaperOperator ? (await paperCredentials())?.creds : null
+    const replaceAccount = replaceCreds && paperAccountKey(replaceCreds) === paperAccountKey(qualifiedPaper.creds)
+      ? paperAccountKey(replaceCreds) : null
+    // Never let a result from a previous account generation update reconciliation.
+    if (epoch !== modeEpoch) return null
     brokerTrade = brokerView.brokerTrade
     const brokerOrders = brokerView.brokerOrders
     const brokerPerf = brokerView.brokerPerf
@@ -1779,8 +1931,9 @@ export function apply(ctx, config) {
     // and inviting a retry. Applied patches only, so the 15s poll stays cheap.
     let reconcileBlock = null
     const reconciled = reconcileStep({
-      brokerLike,
+      brokerLike: brokerLike && !brokerPaperReadOnly && !brokerOrders?.note,
       brokerTrade,
+      venue: mode,
       intents: persisted.liveOrders,
       orders: brokerOrders?.all || brokerOrders?.rows || [],
       now: Date.now(),
@@ -1814,7 +1967,12 @@ export function apply(ctx, config) {
     const ordersBlock = brokerLike
       ? {
           source: 'broker',
-          rows: brokerOrders?.rows || [],
+          rows: (brokerOrders?.rows || []).map(row => ({
+            ...row,
+            cancelable: !brokerPaperReadOnly && (!brokerPaperOperator || brokerPaperCancelable.get(row.id) === paperAccountKey(qualifiedPaper.creds)) && row.cancelable,
+            replaceable: Boolean(row.cancelable && replaceAccount && !brokerOrders.note && typeof brokerTrade?.replaceOrder === 'function' &&
+              manualPaperReplaceTarget(brokerOrders.replaceSource, row.id, replaceAccount, epoch)),
+          })),
           counts: brokerOrders?.counts || null,
           note: brokerOrders?.note || null,
         }
@@ -1824,7 +1982,7 @@ export function apply(ctx, config) {
           counts: { total: resting.length, open: resting.length },
           note: null,
         }
-    const capabilities = capabilitiesFor(mode)
+    const capabilities = capabilitiesFor(mode, { brokerPaperReadOnly })
     const book = paper.snapshot(priceMap)
     const view = poolView(mode, priceMap)
     // ---- what the broker account already has at risk -----------------------
@@ -1854,7 +2012,7 @@ export function apply(ctx, config) {
     const usableSamples = (learning.samples || []).filter((sample) => sample.win === true || sample.win === false)
     const strongSamples = fitSamples(learning.samples).usable
     const lastHistory = learning.history[learning.history.length - 1] || null
-    const state = currentState()
+    const state = modeState(mode)
     const rebalanceBlock = brokerLike
       ? {
           rows: [],
@@ -1872,8 +2030,20 @@ export function apply(ctx, config) {
       days: settings.perfWindowDays,
     })
 
+    const localPaperOperator = mode === 'paper'
+    const localPaperOperatorPipelines = localPaperOperator ? eligibleLocalPipelines() : []
     return {
       mode,
+      modeOptions,
+      localPaperOperator,
+      localPaperOperatorPipelines,
+      localPaperOperatorTickets: localPaperOperator ? localOperatorTicketRows(localPaperOperatorPipelines) : [],
+      brokerPaperReadOnly,
+      brokerPaperOperator,
+      brokerPaperPipelines: brokerPaperOperator ? eligibleBrokerPipelines() : [],
+      paperReadonlyProbePipelines: paperOnly && ['paper','broker-paper'].includes(mode) ? eligibleBrokerPipelines().map(row => row.id) : [],
+      agentPaperPairingAvailable: brokerPaperOperator && pairingEnabled,
+      brokerPaperOperatorTickets: brokerPaperOperator ? brokerOperatorTicketRows(qualifiedPaper.creds) : [],
       capabilities,
       modeState: state.id,
       limitsEnforced: state.limits,
@@ -1900,6 +2070,20 @@ export function apply(ctx, config) {
         localDay,
       }),
 
+      teamPortfolio: teamPilot.portfolioStatus(),
+      teamPilots: teamPilot.list().map(row => {
+        const deployment = teamPilot.inspect(row.pipeline, teamActual(row.pipeline))
+        const cycleWindow = teamPilot.cycleWindow(row, deployment, paperOnly && mode === 'paper')
+        return { ...row, deployment, cycleWindow,
+          operatorTickets: paperOnly && mode === 'paper' && cycleWindow?.state === 'running'
+            ? teamOperatorTickets(row.pipeline) : [] }
+      }),
+      teamPaperOperator: paperOnly && mode === 'paper',
+      teamPilotDrafts: paperOnly && mode === 'paper' ? listWorkspacePilotDrafts() : [],
+      teamCollaboration: Object.fromEntries(pipelinesOf(pipelines).flatMap(p => {
+        const crew = pipelineCrew(p.id)
+        return crew ? [[p.id, { ...collaboration.view(p.id), reports: collaborationReports.forTeam(p.id, crew.id) }]] : []
+      })),
       pipelines: pipelinesOf(pipelines).map((pipeline) => pipelineView(pipeline)),
       crews: crewsView(crews.items, {
         pipelines,
@@ -1962,39 +2146,36 @@ export function apply(ctx, config) {
       throw uiError(400, nextState.code, nextState.message)
     }
     if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
-    if (next === mode) return { mode, changed: false }
-    if (next === 'broker-paper' || next === 'live') {
-      let paperTokenKind = null
-      if (next === 'broker-paper') {
-        const paper = await paperCredentials()
-        paperTokenKind = paper?.creds ? tokenAudience(paper.creds).kind : null
-      }
-      let liveReady = true
-      let audienceKind = null
-      if (next === 'live') {
-        liveReady = (await liveChannels()).ok
-        const resolved = liveReady ? await credentials() : null
-        audienceKind = resolved?.creds ? tokenAudience(resolved.creds).kind : null
-      }
-      const refusal = modeSwitchRefusal({
-        next,
-        confirm: input?.confirm,
-        paperTokenKind,
-        liveReady,
-        audienceKind,
-      })
-      if (refusal) throw uiError(refusal.status, refusal.code, refusal.message)
-    }
+    if (!nextState.changed) return { mode, changed: false }
     const from = mode
-    // Audit the request before the switch takes effect. Switching into or out of
-    // live is a risk-relevant action; an unwritable audit trail must stop it.
+    const epoch = modeEpoch
+    const decision = { next, paperOnly, allowBrokerPaperReadOnly, allowBrokerPaperOrders, confirm: input?.confirm }
+    const enforce = refusal => { if (refusal) throw uiError(refusal.status, refusal.code, refusal.message) }
+    // Reject structural lock and missing confirmation before looking up either account.
+    enforce(modeSwitchRefusal({ ...decision, paperTokenKind: 'paper' }))
+    const live = next === 'live' ? await liveChannels() : null
+    enforce(modeSwitchRefusal({ ...decision, aborted: signal?.aborted,
+      paperTokenKind: next === 'broker-paper' ? await paperTokenKind() : null,
+      liveReady: live?.ok, audienceKind: live?.audienceKind }))
+    if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
+    if (epoch !== modeEpoch) throw uiError(409, 'MODE_CHANGED', '账户模式已被另一请求切换，请刷新后重试。')
+    // An unwritable audit trail must not switch modes or pause a team.
     auditStrict(auditFile, { event: 'mode.switch.requested', from, to: next })
+    teamPilot.pauseAll()
     // Persist before announcing the switch. The old order flipped memory first and
     // ignored the boolean, so a failed disk write left the panel showing paper
     // while the process kept trading live — and a restart restored live.
     const committed = commitMode({ persisted, next, from, persistState })
     if (!committed.ok) throw uiError(committed.error.status, committed.error.code, committed.error.message)
     mode = next
+    modeEpoch++
+    brokerPaperTickets.clear()
+    brokerPaperCancelable.clear()
+    brokerPaperRequestScopes.clear()
+    reconcileGate = initialReconcileGate(bootId)
+    lastReconcile = { unknown: 0, at: 0 }
+    ordersFetcher.invalidate()
+    performanceFetcher.invalidate()
     audit(auditFile, { event: 'mode.switched', from, to: next })
     return { mode, changed: true, from }
   }
@@ -2153,6 +2334,7 @@ export function apply(ctx, config) {
       const pipelinesSaved = persistPipelines()
       return crewsSaved && pipelinesSaved
     })
+    if (result.created) agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: 'crew.opened', via: 'panel', crewId: result.crew.id, pipelineId: pipeline.id })
     return {
       crew: pipelineView(pipeline).crew,
@@ -2163,11 +2345,13 @@ export function apply(ctx, config) {
 
   async function uiCrewRotate(input) {
     const crew = requireCrew(input)
+    teamPilot.pause(crew.pipeline)
     const before = stateSnapshot(crews)
     const result = rotateCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
     commitPanelState('团队', before, () => persistCrews())
     const pipeline = pipelineById(pipelines, crew.pipeline)
+    agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.rotated', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
     return {
       crew: pipeline ? pipelineView(pipeline).crew : null,
@@ -2177,16 +2361,18 @@ export function apply(ctx, config) {
 
   async function uiCrewClose(input) {
     const crew = requireCrew(input)
+    teamPilot.pause(crew.pipeline)
     const before = stateSnapshot(crews, pipelines)
     const result = closeCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
     const pipeline = pipelineById(pipelines, crew.pipeline)
-    if (pipeline) setCrewRequired(pipeline, false)
+    if (pipeline) setCrewRequired(pipeline, teamPilot.has(pipeline.id))
     commitPanelState('团队', before, () => {
       const crewsSaved = persistCrews()
       const pipelinesSaved = persistPipelines()
       return crewsSaved && pipelinesSaved
     })
+    agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.closed', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
     return { crew: pipeline ? pipelineView(pipeline).crew : null, changed: result.changed }
   }
@@ -2246,6 +2432,7 @@ export function apply(ctx, config) {
 
   async function uiPipelineUpdate(input) {
     const pipeline = requirePipeline(input)
+    teamPilot.pause(pipeline.id)
     // The panel types this for you, but the server keeps the same rule as the tool:
     // changing caps or the whitelist is a human decision, not a drive-by click.
     if (String(input?.confirm || '').trim().toUpperCase() !== 'UPDATE') {
@@ -2257,6 +2444,7 @@ export function apply(ctx, config) {
     const result = updatePipeline(pipelines, pipeline.id, clean)
     if (!result.ok) throw uiError(400, result.code, result.message)
     commitPipelineQuota(snapshot, result.pipeline, snapshot[0].snapshot.items.find((item) => item.id === pipeline.id))
+    agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: 'pipeline.updated', via: 'panel', pipelineId: result.pipeline.id, before, after: result.pipeline })
     const view = pipelineView(result.pipeline)
     return { pipeline: view, warning: pipelineLimitWarning({ view, money }) }
@@ -2264,6 +2452,7 @@ export function apply(ctx, config) {
 
   async function uiPipelineToggle(input) {
     const pipeline = requirePipeline(input)
+    teamPilot.pause(pipeline.id)
     const enabled = input?.enabled === true
     if ((pipeline.enabled !== false) === enabled) {
       return { pipeline: pipelineView(pipeline), changed: false }
@@ -2272,6 +2461,7 @@ export function apply(ctx, config) {
     const result = setPipelineEnabled(pipelines, pipeline.id, enabled)
     if (!result.ok) throw uiError(400, result.code, result.message)
     commitPipelineQuota(snapshot, result.pipeline)
+    agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: enabled ? 'pipeline.enabled' : 'pipeline.disabled', via: 'panel', pipelineId: pipeline.id })
     return { pipeline: pipelineView(result.pipeline), changed: true }
   }
@@ -2279,6 +2469,7 @@ export function apply(ctx, config) {
   /** Deleting a pipeline is human-only and refuses while money is still exposed. */
   async function uiPipelineRemove(input) {
     const pipeline = requirePipeline(input)
+    teamPilot.pause(pipeline.id)
     if (String(input?.confirm || '').trim().toUpperCase() !== 'DELETE') {
       throw uiError(400, 'CONFIRM_REQUIRED', '删除管线要把 confirm 设成 DELETE。')
     }
@@ -2306,12 +2497,14 @@ export function apply(ctx, config) {
       const crewsSaved = crew ? persistCrews() : true
       return pipelinesSaved && crewsSaved
     })
+    agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: 'pipeline.removed', via: 'panel', pipelineId: pipeline.id, crewId: crew ? crew.id : null })
     return { removed: true, pipelineId: pipeline.id, crewId: crew ? crew.id : null }
   }
 
   async function uiCrewRemove(input) {
     const crew = requireCrew(input)
+    teamPilot.pause(crew.pipeline)
     if (String(input?.confirm || '').trim().toUpperCase() !== 'DELETE') {
       throw uiError(400, 'CONFIRM_REQUIRED', '删除团队要把 confirm 设成 DELETE。')
     }
@@ -2319,12 +2512,13 @@ export function apply(ctx, config) {
     const result = deleteCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
     const pipeline = pipelineById(pipelines, crew.pipeline)
-    if (pipeline) setCrewRequired(pipeline, false)
+    if (pipeline) setCrewRequired(pipeline, teamPilot.has(pipeline.id))
     commitPanelState('团队', before, () => {
       const crewsSaved = persistCrews()
       const pipelinesSaved = persistPipelines()
       return crewsSaved && pipelinesSaved
     })
+    agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.removed', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
     return { removed: true, crewId: crew.id, pipelineId: crew.pipeline }
   }
@@ -2364,7 +2558,14 @@ export function apply(ctx, config) {
    * the broker modes only orders this plugin placed can go: the broker's own
    * manual orders belong to a human, exactly like the tool path.
    */
-  async function uiOrderCancel(input) {
+  async function uiOrderCancel(input, signal, admitted) {
+    const expectedMode = effectiveMode()
+    const epoch = modeEpoch
+    const scoped = paperOnly && expectedMode !== 'paper'
+    if (scoped) {
+      assertBrokerOperator(signal, admitted, epoch)
+      if (input.confirm !== 'CANCEL_BROKER_PAPER') throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅撤销这笔长桥模拟委托。')
+    }
     const resolved = cancelTarget({
       mode,
       orderId: input?.orderId,
@@ -2377,11 +2578,19 @@ export function apply(ctx, config) {
 
     if (target.kind === 'broker-paper' || target.kind === 'live') {
       if (target.kind === 'broker-paper') {
-        const { creds } = await brokerPaperAccount()
-        const { trade } = contexts(creds)
+        const { trade, creds } = await brokerPaperAccount()
+        if (scoped) {
+          assertBrokerOperator(signal, admitted, epoch)
+          if (brokerPaperCancelable.get(orderId) !== paperAccountKey(creds)) {
+            throw uiError(409, 'BROKER_PAPER_ORDER_SCOPE', '只能撤销当前模拟账户会话中由本面板提交的委托。')
+          }
+        }
         // Record the intent before touching the broker: an unaccounted cancel is
         // worse than no cancel.
         auditStrict(auditFile, { event: 'cancel.broker-paper', mode, orderId, phase: 'request' })
+        // An unacknowledged cancel may still have reached the broker. Do not
+        // let the same capability dispatch twice; the order can be checked there.
+        if (scoped) brokerPaperCancelable.delete(orderId)
         try {
           await withTimeout(trade.cancelOrder(orderId), settings.quoteTimeoutMs, '模拟盘撤单')
         } catch (error) {
@@ -2487,7 +2696,635 @@ export function apply(ctx, config) {
 
   // One table instead of twenty ifs: the BAD_ACTION hint is generated from the
   // same list, so a new action can never be dispatchable but undiscoverable.
+  function teamActual(id) {
+    const current=pipelineById(pipelines,id)
+    const symbols=teamPilot.list().find(r=>r.pipeline===id)?.spec?.symbols || current?.symbols || []
+    return {current,others:pipelines.items,crew:pipelineCrew(id),mode:effectiveMode(),pendingOrders:(paper.state.orders||[]).some(row=>['New','PartialFilled','PartiallyFilled'].includes(row.status)&&(row.pipeline===id||symbols.includes(row.symbol)))}
+  }
+  function prepareWorkspacePilot(id, form) {
+    if (teamPilot.has(id)) throw uiError(409, 'TEAM_ALREADY_CONFIGURED', '管线已有试点，不能用草稿覆盖。')
+    try {
+      const result = workspacePilotDraft(teamActual(id), sessionNow(), form)
+      teamPilot.assertNewWorkspaceSpec(result.spec)
+      return result
+    } catch (error) {
+      if (error.definitive) throw uiError(409, error.code, error.message)
+      if (String(error.message).startsWith('[TEAM_SPEC] ')) throw uiError(409, 'TEAM_SPEC', error.message.slice(12))
+      throw error
+    }
+  }
+  function listWorkspacePilotDrafts() {
+    return pipelinesOf(pipelines).filter(p => p.enabled !== false && pipelineCrew(p.id)?.enabled && !teamPilot.has(p.id)).map(p => {
+      try { return { pipeline: p.id, status: 'ready', draft: prepareWorkspacePilot(p.id).draft } }
+      catch (error) {
+        if (!isUiError(error)) throw error
+        return { pipeline: p.id, status: 'blocked', code: error.code, message: error.message }
+      }
+    })
+  }
+  function collaborationScope(id) {
+    const pipeline = pipelineById(pipelines, id)
+    const crew = pipelineCrew(id)
+    const mode = effectiveMode()
+    if (!paperOnly || !['paper', 'broker-paper'].includes(mode) || pipeline?.enabled === false || !pipeline || !crew?.enabled) return null
+    const symbols = pipeline.symbols || []
+    const references = symbols.length ? listKnowledgeReferences(pipeline) : []
+    const knowledge = references.map(({ id, version, state, card }) => ({
+      id, version, state,
+      rule: card ? { symbol: card.symbol, effect: card.effect, conditions: card.conditions, expiresAt: card.expiresAt } : null,
+    }))
+    const key = JSON.stringify([modeEpoch, mode, crew.id, crew.updatedAt, pipeline.updatedAt, symbols, pipeline.caps, pipeline.pool, pipeline.currency, knowledge])
+    return { key, owner: crew.id, pipeline, symbols, mode, knowledge, reason: symbols.length ? undefined : '请先为该管线设置标的白名单。' }
+  }
+
+  // The model only receives a fixed schema of scoped data. No provider payloads,
+  // operator-entered titles, evidence text, arbitrary order notes or credentials.
+  async function collaborationData(id, scope, signal) {
+    const symbols = scope.symbols.slice(0, 20)
+    const evidence = evidenceState.items.filter(row => row.pipelineId === id && symbols.includes(row.symbol)).slice(-12)
+      .map(({ id, symbol, publishedAt, verified }) => ({ id, symbol, publishedAt, verified: verified === true }))
+    const journal = scope.mode === 'paper' ? paper.state.orders || [] : persisted.liveOrders || []
+    const rows = journal.filter(row => row.pipeline === id && symbols.includes(row.symbol) &&
+      (scope.mode === 'paper' || row.venue === 'broker-paper'))
+    const orderSummary = rows.slice(-15).map(({ symbol, side, quantity, status, state }) => ({
+      symbol, side, quantity: Number(quantity) || 0, status: scope.mode === 'paper' ? status : state,
+    }))
+    const quotes = (await publicQuoteMap(symbols)) || {}
+    if (signal.aborted) throw signal.reason
+    return {
+      mode: scope.mode, symbols, currency: scope.pipeline.currency, pool: scope.pipeline.pool,
+      caps: { ...scope.pipeline.caps }, evidence, orderSummary,
+      knowledge: scope.knowledge,
+      knowledgeChecks: checkCollaborationKnowledge(id, symbols, scope.knowledge),
+      orderSource: scope.mode === 'paper' ? 'local-paper-ledger' : 'plugin-broker-paper-journal-only',
+      scopedTrackedOrders: rows.length,
+      reconcile: scope.mode === 'broker-paper' ? { scope: 'account', checked: reconcileGate.checked, unknown: reconcileGate.unknown, at: reconcileGate.at } : null,
+      quotes: symbols.flatMap(symbol => {
+        const q = quotes[symbol]
+        const price = Number(q?.price)
+        return Number.isFinite(price) && price > 0
+          ? [{ symbol, price, quotedAt: Number.isFinite(q.quotedAt) ? q.quotedAt : null, source: 'public-may-be-delayed' }] : []
+      }),
+    }
+  }
+
+  const collaboration = createCollaboration({ host: createCollaborationHost(ctx), eligible: collaborationScope, collect: collaborationData })
+  ctx.effect(() => () => collaboration.close(), 'longbridge-trader: readonly collaboration')
+
+  function uiCollaborationStart(input, _signal, isBrowserOperator) {
+    if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+    if (input.confirm !== 'START_READONLY_COLLABORATION') throw uiError(400, 'CONFIRM_REQUIRED', '请确认启动只读协作。')
+    const id = requirePipeline(input).id
+    if (input.mode !== effectiveMode()) throw uiError(409, 'COLLABORATION_SCOPE_CHANGED', '账户模式已变化，请刷新后重新确认。')
+    const available = collaboration.view(id)
+    if (!available.available) throw uiError(409, 'COLLABORATION_UNAVAILABLE', available.reason)
+    if (available.run?.state !== 'running') auditStrict(auditFile, { event: 'team.collaboration.requested', pipeline: id, mode: input.mode })
+    return collaboration.start(id)
+  }
+
+  function requireWorkspaceOperator(isBrowserOperator) {
+    if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+    if (!paperOnly || effectiveMode() !== 'paper') throw uiError(409, 'TEAM_PAPER_ONLY', '工作区试点仅允许在锁定的插件模拟盘中设置。')
+  }
+  function uiWorkspacePilot(input, _signal, isBrowserOperator) {
+    requireWorkspaceOperator(isBrowserOperator)
+    const id = requirePipeline(input).id
+    const { raw, spec } = prepareWorkspacePilot(id, input)
+    if (input.action === 'team-pilot-draft-preview') return { pipeline: id, digest: spec.digest, spec }
+    if (input.confirm !== 'SAVE_LOCAL_PAPER_PILOT') throw uiError(400, 'CONFIRM_REQUIRED', '请确认保存为暂停的本地模拟试点。')
+    if (input.digest !== spec.digest) throw uiError(409, 'TEAM_DRAFT_CHANGED', '管线或草稿已变化，请重新预览。')
+    if (paper.loadProblem || !paper.persistedOrders()) throw uiError(409, 'TEAM_PAPER_INTEGRITY', '本地模拟账本不可用，不能保存试点。')
+    auditStrict(auditFile, { event: 'team.pilot.workspace.save.requested', pipeline: id, digest: spec.digest })
+    const row = teamPilot.saveWorkspaceSpec(raw, input.digest)
+    paper.strict = true
+    return row
+  }
+  function teamOperatorTickets(pipeline) {
+    const current = listTickets().filter(ticket => ticket.pipeline === pipeline && ticket.mode === 'paper' && !ticket.book &&
+      ticket.fields?.orderType === 'MO' && ['proposed', 'approved'].includes(ticket.status) && ticket.expiresAt > Date.now())
+    return ticketsView(current.filter(ticket => {
+      try { teamPilot.assertTicket(pipeline, ticket); return true }
+      catch (error) { if (error?.definitive) return false; throw error }
+    }), { mode: 'paper' })
+  }
+
+  // Private execution context: JSON and model tool arguments cannot create it.
+  const operatorContext = Symbol('paper-operator')
+  const operatorActions = Object.freeze({
+    'team-paper-propose': ['lb_propose', 'PROPOSE_LOCAL_PAPER'],
+    'team-paper-review': ['lb_review', 'REVIEW_LOCAL_PAPER'],
+    'team-paper-execute': ['lb_execute_ticket', 'EXECUTE_LOCAL_PAPER'],
+  })
+
+  const localOperatorActions = Object.freeze({
+    'local-paper-propose': ['lb_propose', 'PROPOSE_LOCAL_PAPER'],
+    'local-paper-review': ['lb_review', 'REVIEW_LOCAL_PAPER'],
+    'local-paper-execute': ['lb_execute_ticket', 'EXECUTE_LOCAL_PAPER'],
+  })
+  const localOperatorRun = randomUUID()
+
+  function eligibleLocalPipelines() {
+    return eligibleBrokerPipelines().filter(row => {
+      const current = pipelineById(pipelines, row.id)
+      return !current.crewRequired && !pipelineCrew(row.id)?.enabled
+    })
+  }
+
+  function localTicketScope(ticket, pipeline, epoch) {
+    return ticket?.localOperatorRun === localOperatorRun && ticket.localOperatorEpoch === epoch &&
+      ticket.pipeline === pipeline && ticket.mode === 'paper' && !ticket.book && ticket.fields?.orderType === 'LO'
+  }
+
+  function localOperatorTicketRows(eligible) {
+    return listTickets().filter(ticket => localTicketScope(ticket, ticket.pipeline, modeEpoch) &&
+      eligible.some(row => row.id === ticket.pipeline && row.symbols.includes(ticket.fields.symbol)))
+      .map(({ id, pipeline, status, fields, expiresAt }) => ({ id, pipeline,
+        status: expiresAt <= Date.now() && ['proposed', 'approved'].includes(status) ? 'expired' : status,
+        symbol: fields.symbol, side: fields.side, quantity: fields.quantity, orderType: fields.orderType,
+        price: fields.price, preflightAvailable: false }))
+  }
+
+  async function uiLocalPaper(input, signal, admitted) {
+    const epoch = modeEpoch
+    const [toolName, confirmation] = localOperatorActions[input.action]
+    const proposing = toolName === 'lb_propose'
+    const ticketId = proposing ? null : input.ticketId
+    const id = input.pipeline
+    const ticket = proposing ? null : getTicket(ticketId)
+    const symbol = proposing ? String(input.symbol || '').trim().toUpperCase() : ticket?.fields?.symbol
+    function authorize() {
+      if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
+      if (!admitted?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的同源 DSH 面板操作。')
+      if (effectiveMode() !== 'paper' || modeEpoch !== epoch) throw uiError(409, 'MODE_CHANGED', '仅在当前插件模拟盘会话中操作。')
+      if (input.confirm !== confirmation) throw uiError(400, 'CONFIRM_REQUIRED', '请确认本次仅操作本地模拟盘。')
+      if (!proposing && (typeof ticketId !== 'string' || !/^T[0-9]{6,}$/.test(ticketId))) {
+        throw uiError(400, 'BAD_TICKET', '需要有效票据编号。')
+      }
+      if (!proposing && (getTicket(ticketId) !== ticket || !localTicketScope(ticket, id, epoch))) {
+        throw uiError(409, 'LOCAL_PAPER_TICKET_SCOPE', '仅可操作本次本地模拟盘会话中由面板创建的限价票据。')
+      }
+      const pipeline = eligibleLocalPipelines().find(row => row.id === id && row.symbols.includes(symbol))
+      if (!pipeline) throw uiError(409, 'LOCAL_PAPER_PIPELINE', '请选择匹配标的、已启用且不由团队或试点管理的管线。')
+      return pipeline
+    }
+    try {
+      const pipeline = authorize()
+      let result = ticket
+      let args = { ticketId }
+      if (proposing) {
+        const side = String(input.side || '').toLowerCase()
+        const { quantity, price, thesis, confidence, evidenceIds, clientRequestId } = input
+        if (!['buy', 'sell'].includes(side) || input.orderType !== 'LO' || !Number.isSafeInteger(quantity) || quantity < 1 ||
+          !Number.isFinite(price) || price <= 0 || typeof thesis !== 'string' || !thesis.trim() || thesis.length > 800 ||
+          !Number.isFinite(confidence) || confidence < 0 || confidence > 1 ||
+          (evidenceIds !== undefined && (!Array.isArray(evidenceIds) || evidenceIds.length > 20 ||
+            !evidenceIds.every(value => typeof value === 'string' && /^E[0-9]{6,}$/.test(value)) || new Set(evidenceIds).size !== evidenceIds.length)) ||
+          typeof clientRequestId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(clientRequestId)) {
+          throw uiError(400, 'LOCAL_PAPER_INPUT', '请核对方向、限价、股数、理由、置信度及证据编号。')
+        }
+        args = { pipeline: id, role: pipeline.pool, symbol, side, quantity, orderType: 'LO', price, thesis, confidence, evidenceIds, clientRequestId }
+      } else if (toolName === 'lb_review' && input.decision !== 'approve') {
+        throw uiError(400, 'LOCAL_PAPER_INPUT', '审核操作需要批准决定。')
+      }
+      const exec = { signal, [operatorContext]: {
+        venue: 'local-paper', authorize,
+        owns: candidate => localTicketScope(candidate, id, epoch),
+        proposed: created => { result = created },
+        mark: created => {
+          created.localOperatorRun = localOperatorRun
+          created.localOperatorEpoch = epoch
+        },
+      } }
+      auditStrict(auditFile, { event: input.action + '.requested', pipeline: id, ticketId: ticketId ?? null })
+      await tools.find(entry => entry.name === toolName).execute(args, exec)
+      return { ticketId: result?.id ?? ticketId, status: result?.status ?? null }
+    } catch (error) {
+      if (isUiError(error)) throw error
+      const message = String(error?.message || '')
+      const code = /^\[([A-Z][A-Z0-9_]*)\]/.exec(message)?.[1]
+      if (code) throw uiError(409, code, message)
+      throw uiError(409, 'LOCAL_PAPER_REFUSED', '本地模拟操作未获确认。请先刷新票据与账本。')
+    }
+  }
+
+  function requireLocalTicketOperator(ticket, exec) {
+    if (ticket?.localOperatorRun && exec?.[operatorContext]?.venue !== 'local-paper') {
+      throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '面板创建的本地模拟票据只能在面板审核与执行。')
+    }
+  }
+
+  const brokerOperatorActions = Object.freeze({
+    'broker-paper-propose': ['lb_propose', 'PROPOSE_BROKER_PAPER'],
+    'broker-paper-review': ['lb_review', 'REVIEW_BROKER_PAPER'],
+    'broker-paper-execute': ['lb_execute_ticket', 'EXECUTE_BROKER_PAPER'],
+  })
+
+  function assertBrokerOperator(signal, admitted, epoch) {
+    if (!allowBrokerPaperOrders) throw uiError(409, 'PAPER_ONLY', '券商订单写入已锁定。')
+    if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
+    if (!admitted?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的同源 DSH 面板操作。')
+    if (effectiveMode() !== 'broker-paper' || epoch !== modeEpoch) throw uiError(409, 'MODE_CHANGED', '请在当前长桥模拟盘会话中操作，或刷新后重新提案。')
+  }
+
+  function manualPaperReplaceTarget(rows, orderId, account, epoch) {
+    const owned = agentPaperOwnedOrders.get(orderId)
+    if (!owned?.manualLimit || brokerPaperCancelable.get(orderId) !== account ||
+        !eligibleBrokerPipelines().some(row => row.id === owned.pipeline && row.symbols.includes(owned.symbol))) return null
+    const matches = Array.isArray(rows) ? rows.filter(row => String(row?.orderId ?? '') === orderId) : []
+    const brokerType = matches[0]?.orderType
+    // Local provenance establishes LO even when the broker omits the type;
+    // a conflicting reported type must not grant a mutation capability.
+    if (brokerType != null && brokerType !== 'LO' && brokerType !== 1) return null
+    const target = agentPaperOrderTarget({ rows: matches, orderId, owned, account, pipeline: owned.pipeline, epoch, statusName: brokerStatusName })
+    if (target?.status !== 'New' || target.executed !== 0 || target.quantity !== owned.manualLimit.quantity ||
+        target.price !== owned.manualLimit.price) return null
+    return target
+  }
+
+  async function uiBrokerPaperReplace(input, signal, admitted) {
+    const epoch = modeEpoch
+    assertBrokerOperator(signal, admitted, epoch)
+    if (input.confirm !== 'REPLACE_BROKER_PAPER') throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅改动这笔长桥模拟委托的限价。')
+    const { orderId, price } = input
+    if (typeof orderId !== 'string' || !/^[\w.-]{1,64}$/.test(orderId) || !Number.isFinite(price) || price <= 0 ||
+        Object.keys(input).some(key => !['action', 'orderId', 'price', 'confirm'].includes(key))) {
+      throw uiError(400, 'BROKER_PAPER_INPUT', '需要有效的委托编号和新限价。')
+    }
+    const resolved = await paperCredentials()
+    assertBrokerOperator(signal, admitted, epoch)
+    if (!resolved?.creds) throw uiError(409, 'PAPER_TOKEN_REQUIRED', '没有可用的长桥模拟盘专用凭证。')
+    const account = paperAccountKey(resolved.creds)
+    const owned = agentPaperOwnedOrders.get(orderId)
+    const denied = () => uiError(409, 'BROKER_PAPER_ORDER_SCOPE', '只能改动当前模拟账户会话中由本面板提交且仍匹配的未成交限价委托。')
+    if (!owned?.manualLimit || owned.account !== account || owned.epoch !== epoch || brokerPaperCancelable.get(orderId) !== account) throw denied()
+    const { trade } = await brokerPaperAccount(resolved)
+    assertBrokerOperator(signal, admitted, epoch)
+    if (typeof trade?.replaceOrder !== 'function') throw uiError(409, 'BROKER_REPLACE_REFUSED', '券商不支持原生改价。')
+    let rows
+    try {
+      rows = await withTimeout(trade.todayOrders({}), settings.quoteTimeoutMs, '核对模拟盘订单')
+    } catch {
+      throw uiError(502, 'BROKER_REPLACE_CHECK_FAILED', '无法核对券商委托，未发送改价。')
+    }
+    const latest = await paperCredentials()
+    assertBrokerOperator(signal, admitted, epoch)
+    if (!latest?.creds || paperAccountKey(latest.creds) !== account) {
+      throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '模拟凭证已变更，未发送改价。')
+    }
+    const target = manualPaperReplaceTarget(rows, orderId, account, epoch)
+    if (!target || agentPaperOwnedOrders.get(orderId) !== owned) throw denied()
+    const terms = agentPaperReplaceTerms(target, price)
+    if (!terms) throw uiError(409, 'BROKER_REPLACE_REFUSED', '新限价须符合报价单位，且只能降低买价或提高卖价。')
+    const { Decimal } = loadSdk()
+    const payload = { orderId, quantity: new Decimal(terms.quantity), price: new Decimal(terms.price) }
+    auditStrict(auditFile, { event: 'broker-paper-order-replace.requested', orderId, oldPrice: target.price, price: terms.price, quantity: terms.quantity })
+    // Consume ownership before the only dispatch. An uncertain response must
+    // not permit a duplicate replace or a concurrent cancel of the same order.
+    brokerPaperCancelable.delete(orderId)
+    agentPaperOwnedOrders.delete(orderId)
+    try {
+      await withTimeout(trade.replaceOrder(payload), settings.quoteTimeoutMs, '模拟盘改价')
+    } catch {
+      audit(auditFile, { event: 'broker-paper-order-replace.unknown', orderId })
+      throw uiError(502, 'BROKER_REPLACE_UNKNOWN', '未确认券商改价回报；请查询委托，不要重试。')
+    } finally {
+      ordersFetcher.invalidate()
+    }
+    if (epoch === modeEpoch && !agentPaperOwnedOrders.has(orderId) && !brokerPaperCancelable.has(orderId)) {
+      brokerPaperCancelable.set(orderId, account)
+      agentPaperOwnedOrders.set(orderId, { ...owned, manualLimit: null })
+    }
+    audit(auditFile, { event: 'broker-paper-order-replace.acknowledged', orderId })
+    return { replaceAcknowledged: true, orderId }
+  }
+
+  function paperAccountKey(creds) {
+    return createHash('sha256').update(JSON.stringify([creds.appKey, creds.appSecret, creds.accessToken])).digest('hex')
+  }
+
+  function eligibleBrokerPipelines() {
+    const reserved = new Set(teamPilot.list().flatMap(row => row.spec?.symbols || pipelineById(pipelines, row.pipeline)?.symbols || []))
+    return pipelinesOf(pipelines).filter(row => row.enabled && !teamPilot.has(row.id)).map(row => ({
+      id: row.id, name: row.name, pool: row.pool, symbols: (row.symbols || []).filter(symbol => !reserved.has(symbol)),
+    })).filter(row => row.symbols.length)
+  }
+
+  function brokerOperatorTicketRows(creds) {
+    const key = paperAccountKey(creds)
+    const eligible = eligibleBrokerPipelines()
+    return listTickets().filter(ticket => ticket.mode === 'broker-paper' && !ticket.book &&
+      brokerPaperTickets.get(ticket.id) === key && eligible.some(row => row.id === ticket.pipeline && row.symbols.includes(ticket.fields?.symbol)))
+      .map(({ id, pipeline, status, fields }) => ({ id, pipeline, status, symbol: fields.symbol, side: fields.side,
+        quantity: fields.quantity, orderType: fields.orderType, price: fields.price,
+        preflightAvailable: paperOnly && status === 'approved' && Boolean(pipelineCrew(pipeline)?.enabled) &&
+          fields.orderType === 'LO' && fields.currency === 'HKD' && /^\d{1,5}\.HK$/.test(fields.symbol) }))
+  }
+
+  async function uiBrokerPaperReadonlyProbe(input, signal, admitted) {
+    if (!admitted?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+    if (input.confirm !== 'CHECK_PAPER_READONLY') throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅检查长桥模拟账户连接。')
+    const resolvePaper = async pipeline => {
+      if (!admitted() || !paperOnly || !['paper','broker-paper'].includes(effectiveMode()) ||
+          !eligibleBrokerPipelines().some(row => row.id === pipeline)) return null
+      const epoch = modeEpoch
+      const resolved = await paperCredentials()
+      if (!admitted() || epoch !== modeEpoch || tokenAudience(resolved?.creds).kind !== 'paper') return null
+      return {pipeline, venue:'broker-paper',paperOnly:true,accountRef:paperAccountKey(resolved.creds),epoch}
+    }
+    const probe = createPaperReadonlyProbe({resolvePaper, readAccount: async ({accountRef,epoch,signal}) => {
+      const resolved = await paperCredentials()
+      if (!admitted() || signal?.aborted || epoch !== modeEpoch || tokenAudience(resolved?.creds).kind !== 'paper' || paperAccountKey(resolved.creds) !== accountRef) return null
+      const account = await brokerPaperAccount(resolved)
+      if (!admitted() || signal?.aborted || epoch !== modeEpoch || !account.trade || paperAccountKey(account.creds) !== accountRef) return null
+      const snapshot = await withTimeout(account.trade.stockPositions(), settings.quoteTimeoutMs, '检查长桥模拟账户只读连接')
+      return {accountRef,venue:'broker-paper',accountReadable:Array.isArray(snapshot?.channels)}
+    }})
+    try { return await probe({pipeline:input.pipeline,signal}) }
+    catch { throw uiError(502, 'BROKER_PAPER_READONLY_UNAVAILABLE', '长桥模拟账户只读检查失败。') }
+  }
+
+  async function uiBrokerPaperPreflight(input, signal, admitted) {
+    const epoch = modeEpoch
+    assertBrokerOperator(signal, admitted, epoch)
+    if (input.confirm !== 'CHECK_BROKER_PAPER') throw uiError(400, 'BROKER_PAPER_PREFLIGHT_INPUT', '请确认仅预检。')
+    return inspectBrokerPaperTicket(input, account => assertBrokerOperator(signal, admitted, epoch))
+  }
+
+  async function inspectBrokerPaperTicket(input, authorizeCaller) {
+    const ticketId = String(input.ticketId || '')
+    const pipelineId = String(input.pipeline || '')
+    if (!paperOnly) throw uiError(409, 'PAPER_ONLY_REQUIRED', '预检仅在实盘锁定时可用。')
+    if (!/^T[0-9]{6,}$/.test(ticketId) || !/^PL[0-9]{6,}$/.test(pipelineId)) {
+      throw uiError(400, 'BROKER_PAPER_PREFLIGHT_INPUT', '请指定管线和已审核票据，并确认仅预检。')
+    }
+    try {
+      const resolved = await paperCredentials()
+      if (tokenAudience(resolved?.creds).kind !== 'paper') throw uiError(409, 'PAPER_TOKEN_REQUIRED', '预检仅使用长桥模拟盘专用凭证。')
+      const account = paperAccountKey(resolved.creds)
+      const ticket = getTicket(ticketId)
+      const crew = pipelineCrew(pipelineId)
+      const crewToken = crew?.token
+      const signed = ticket?.signature
+      const authorize = () => {
+        authorizeCaller(account)
+        if (!ticket || getTicket(ticketId) !== ticket || brokerPaperTickets.get(ticketId) !== account || ticket.pipeline !== pipelineId ||
+            ticket.mode !== 'broker-paper' || ticket.book || ticket.fields?.orderType !== 'LO' || ticket.fields.currency !== 'HKD' ||
+            !/^\d{1,5}\.HK$/.test(ticket.fields.symbol) || !eligibleBrokerPipelines().some(row => row.id === pipelineId && row.symbols.includes(ticket.fields.symbol))) {
+          throw uiError(409, 'BROKER_PAPER_TICKET_SCOPE', '只检查当前管线、当前模拟账户的港股限价票据。')
+        }
+        const currentCrew = pipelineCrew(pipelineId)
+        if (!crewToken || !currentCrew?.enabled || currentCrew.id !== crew.id || currentCrew.token !== crewToken) {
+          throw uiError(409, 'TEAM_NOT_READY', '管线团队不可用或已变更。')
+        }
+        const blocked = ticketBlockMessage({ ticketId, pending: ticket, burnedAt: burnJournal.get(ticketId) })
+        if (blocked) throw new Error(blocked)
+        const checked = checkApprovedTicket(ticketId)
+        if (!checked.ok) throw new Error(`[${checked.code}] ${checked.message}`)
+        if (ticket.signature !== signed) throw uiError(409, 'AUTH_CHANGED', '审核状态在预检期间变更。')
+      }
+      authorize()
+      const paperAccount = await brokerPaperAccount(resolved)
+      if (!paperAccount.trade || paperAccountKey(paperAccount.creds) !== account) throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '无法核对同一长桥模拟账户。')
+      authorize()
+      const venue = { mode: 'broker-paper', liveLike: true, brokerVenue: true, shadowBroker: false,
+        enforceLimits: limitsEnforced(), creds: paperAccount.creds, brokerPaperResolved: paperAccount }
+      const pricing = await prepareExecution({ pending: ticket, ticketId, ...venue, brokerPaperPreflight: true })
+      authorize()
+      const powerRefusal = await orderBuyingPowerRefusal(paperAccount.trade, ticket.fields, '长桥模拟盘')
+      if (powerRefusal) throw uiError(409, powerRefusal.code, powerRefusal.message)
+      if (ticket.fields.side === 'Sell' && !(pricing.liveHeld >= ticket.fields.quantity)) {
+        throw uiError(409, 'BROKER_PAPER_PREFLIGHT_HOLDINGS', '未确认可卖持仓覆盖票据股数；预检不允许裸卖空。')
+      }
+      authorize()
+      const intents = persisted.liveOrders
+      // Bypass cached panel rows. No reconcileNow: that path persists journal and audit updates.
+      const orders = await withTimeout(paperAccount.trade.todayOrders({}), settings.quoteTimeoutMs, '预检模拟盘委托')
+      const current = await paperCredentials()
+      if (tokenAudience(current?.creds).kind !== 'paper' || paperAccountKey(current.creds) !== account) {
+        throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '预检期间模拟凭证已变更。')
+      }
+      authorize()
+      const reconcile = inspectBrokerPaperOrders({ intents, orders, now: Date.now(), statusName: brokerStatusName })
+      if (intents !== persisted.liveOrders || !reconcile.clean) throw uiError(409, 'BROKER_PAPER_PREFLIGHT_RECONCILE', '模拟委托对账未能确认；不会修改台账。')
+      if (entryProtections(ticket.fields.symbol, 'broker').length) {
+        throw uiError(409, 'BROKER_PAPER_PREFLIGHT_PROTECTION', '当前存在保护锁，预检不通过。')
+      }
+      const age = quoteAgeMs(pricing.quote, Date.now(), { market: marketOf(ticket.fields.symbol) })
+      if (!Number.isFinite(age) || age < 0 || age > settings.maxQuoteAgeMs) throw uiError(409, 'STALE_QUOTE', '预检结束时行情已过期或无有效时间戳。')
+      validatePreparedExecution({ pending: ticket, ticketId, venue, pricing, drift: args => {
+        if (priceDriftMessage({ ...args, maxDriftPct: args.maxPriceDriftPct, price, pct })) {
+          throw uiError(409, 'PRICE_DRIFT', '价格漂移超过阈值，预检不通过；本次未修改票据。')
+        }
+      } })
+      preBurn({ pending: ticket, ticketId, quote: pricing.quote, liveLike: true, riskReducing: pricing.riskReducing, mode: venue.mode })
+      return { ticketId, pipeline: pipelineId, venue: 'broker-paper', checksPassed: true, reconcileChecked: true,
+        readOnly: true, authorized: false, submitted: false }
+    } catch (error) {
+      if (isUiError(error)) throw error
+      const code = /^\[([A-Z][A-Z0-9_]*)\]/.exec(String(error?.message || ''))?.[1]
+      throw uiError(409, code || 'BROKER_PAPER_PREFLIGHT_UNAVAILABLE', '券商模拟预检未通过；未修改票据或提交委托。')
+    }
+  }
+
+  async function uiBrokerPaper(input, signal, admitted) {
+    const epoch = modeEpoch
+    assertBrokerOperator(signal, admitted, epoch)
+    const [toolName, confirmation] = brokerOperatorActions[input.action]
+    if (input.confirm !== confirmation) throw uiError(400, 'CONFIRM_REQUIRED', '请确认本次仅操作长桥模拟盘。')
+    return runBrokerPaperAction(input, signal, epoch, toolName, () => assertBrokerOperator(signal, admitted, epoch))
+  }
+
+  const agentPaperTicketOwners = new WeakMap()
+  async function runBrokerPaperAction(input, signal, epoch, toolName, authorizeCaller, commitSubmit, proposedBy) {
+    const proposing = toolName === 'lb_propose'
+    const ticketId = proposing ? null : String(input.ticketId || '')
+    if (ticketId !== null && !/^T[0-9]{6,}$/.test(ticketId)) throw uiError(400, 'BAD_TICKET', '需要有效票据编号。')
+    try {
+      const credentials = await paperCredentials()
+      if (!credentials?.creds) throw uiError(409, 'PAPER_TOKEN_REQUIRED', '没有可用的长桥模拟盘专用凭证。')
+      const account = paperAccountKey(credentials.creds)
+      const ticket = ticketId === null ? null : getTicket(ticketId)
+      if (ticketId !== null && (brokerPaperTickets.get(ticketId) !== account || ticket?.mode !== 'broker-paper' || ticket.book || ticket.fields?.orderType !== 'LO')) {
+        throw uiError(409, 'BROKER_PAPER_TICKET_SCOPE', '仅当前长桥模拟账户会话创建的限价票据可操作。')
+      }
+      const pipelineId = ticket?.pipeline ?? input.pipeline
+      const symbol = ticket?.fields?.symbol ?? String(input.symbol || '').trim().toUpperCase()
+      function authorize() {
+        authorizeCaller(account)
+        const pipeline = eligibleBrokerPipelines().find(row => row.id === pipelineId && row.symbols.includes(symbol))
+        if (!pipeline) throw uiError(409, 'BROKER_PAPER_PIPELINE', '请选择已启用、含此标的且未纳入本地试点的管线。')
+        const current = pipelineById(pipelines, pipelineId)
+        const crew = pipelineCrew(pipelineId)
+        if (current.crewRequired && (!crew?.enabled || !crew.token)) throw uiError(409, 'TEAM_NOT_READY', '管线团队已失效。')
+        return { pipeline, crewToken: current.crewRequired ? crew.token : undefined }
+      }
+      const { pipeline, crewToken } = authorize()
+      let result = ticket
+      let args = { ticketId, crew: crewToken }
+      if (proposing) {
+        const side = String(input.side || '').toLowerCase()
+        const { quantity, price, thesis, confidence, evidenceIds, clientRequestId } = input
+        if (!['buy','sell'].includes(side) || input.orderType !== 'LO' || !Number.isSafeInteger(quantity) || quantity < 1 ||
+          !Number.isFinite(price) || price <= 0 || typeof thesis !== 'string' || !thesis.trim() || thesis.length > 800 ||
+          !Number.isFinite(confidence) || confidence < 0 || confidence > 1 ||
+          (evidenceIds !== undefined && (!Array.isArray(evidenceIds) || evidenceIds.length > 20 ||
+            !evidenceIds.every(id => typeof id === 'string' && /^E[0-9]{6,}$/.test(id)) || new Set(evidenceIds).size !== evidenceIds.length)) ||
+          typeof clientRequestId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(clientRequestId)) {
+          throw uiError(400, 'BROKER_PAPER_INPUT', '请核对方向、限价、股数、理由、置信度及证据编号。')
+        }
+        if (!brokerPaperRequestScopes.has(account)) brokerPaperRequestScopes.set(account, randomUUID())
+        args = { pipeline: pipeline.id, role: pipeline.pool, crew: crewToken, symbol, side, quantity, orderType: 'LO',
+          price, thesis, confidence, evidenceIds, clientRequestId: `broker-panel-${brokerPaperRequestScopes.get(account)}-${clientRequestId}` }
+      }
+      const exec = { signal, [operatorContext]: {
+        venue: 'broker-paper', account, epoch, commitSubmit,
+        authorize: () => {
+          if (authorize().crewToken !== crewToken) throw uiError(409, 'AUTH_CHANGED', '管线团队授权已变更。')
+        },
+        proposed: created => {
+          if (created.mode !== 'broker-paper' || created.book) throw uiError(409, 'BROKER_PAPER_TICKET_SCOPE', '票据不属于长桥模拟盘。')
+          result = created
+          brokerPaperTickets.set(created.id, account)
+          if (proposedBy && !agentPaperTicketOwners.has(created)) agentPaperTicketOwners.set(created, proposedBy)
+          for (const id of brokerPaperTickets.keys()) if (!getTicket(id)) brokerPaperTickets.delete(id)
+        },
+      } }
+      auditStrict(auditFile, { event: input.action + '.requested', pipeline: pipeline.id, ticketId })
+      if (!proposing && toolName === 'lb_execute_ticket') await reconcileNow('broker-paper-panel')
+      await tools.find(entry => entry.name === toolName).execute(args, exec)
+      return { ticketId: result?.id ?? ticketId, status: getTicket(result?.id)?.status ?? result?.status ?? null }
+    } catch (error) {
+      if (isUiError(error)) throw error
+      const message = String(error?.message || '')
+      const code = /^\[([A-Z][A-Z0-9_]*)\]/.exec(message)?.[1]
+      if (code) throw uiError(409, code, message)
+      throw uiError(409, 'BROKER_PAPER_REFUSED', '模拟操作未获确认。请刷新票据与券商委托后核对，不要重复提交。')
+    }
+  }
+
+  async function uiTeamPaper(input, signal, admitted) {
+    if (!admitted?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的同源 DSH 网页面板操作。')
+    const [toolName, confirmation] = operatorActions[input.action]
+    if (input.confirm !== confirmation) throw uiError(400, 'CONFIRM_REQUIRED', '请确认本次仅操作本地模拟盘。')
+    const id = requirePipeline(input).id
+    const ticketId = toolName === 'lb_propose' ? null : String(input.ticketId || '')
+    if (ticketId !== null && !/^T[0-9]{6,}$/.test(ticketId)) throw uiError(400, 'BAD_TICKET', '需要有效票据编号。')
+    function authorize() {
+      if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
+      if (!admitted()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '面板会话已失效。')
+      if (!paperOnly || effectiveMode() !== 'paper') throw uiError(409, 'TEAM_PAPER_ONLY', '仅 paperOnly 启用的本地模拟盘支持此操作。')
+      const actual = teamActual(id)
+      const crew = actual.crew
+      if (!actual.current?.crewRequired || !crew?.enabled || !crew.token) throw uiError(409, 'TEAM_NOT_READY', '管线与启用团队不匹配。')
+      const spec = teamPilot.assertProposal(id, 'paper', crew)
+      if (!spec?.runtime?.requireCycle || spec.digest !== input.digest) throw uiError(409, 'TEAM_GENERATION', '管线未加载轮次试点或配置摘要已变化。')
+      if (teamPilot.inspect(id, actual).state !== 'active') throw uiError(409, 'TEAM_NOT_READY', '团队部署未就绪。')
+      if (!Number.isSafeInteger(input.fence) || teamPilot.proposalCycle(id) !== input.fence) throw uiError(409, 'TEAM_STALE_CYCLE', '轮次已经变化，请刷新。')
+      if (ticketId !== null) {
+        const ticket = getTicket(ticketId)
+        if (ticket?.pipeline !== id || ticket.mode !== 'paper' || ticket.book || ticket.fields?.orderType !== 'MO' || !spec.symbols.includes(ticket.fields.symbol)) {
+          throw uiError(409, 'TEAM_TICKET_SCOPE', '票据不是本轮允许的本地模拟市价单。')
+        }
+        teamPilot.assertTicket(id, ticket)
+      }
+      return { spec, crew }
+    }
+    try {
+      const { spec, crew } = authorize()
+      let proposal = null
+      let args = { ticketId, crew: crew.token }
+      if (toolName === 'lb_propose') {
+        const { symbol, side, quantity, thesis, confidence, evidenceIds, clientRequestId } = input
+        if (!spec.symbols.includes(symbol) || !['buy', 'sell'].includes(side) || !Number.isSafeInteger(quantity) || quantity < 1 ||
+          typeof thesis !== 'string' || thesis.trim().length < spec.minThesisChars || thesis.length > 1200 ||
+          !Number.isFinite(confidence) || confidence <= 0 || confidence > 1 ||
+          !Array.isArray(evidenceIds) || evidenceIds.length < spec.minEvidence || evidenceIds.length > 20 ||
+          !evidenceIds.every(value => typeof value === 'string' && /^E[0-9]{6,}$/.test(value)) || new Set(evidenceIds).size !== evidenceIds.length ||
+          typeof clientRequestId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(clientRequestId)) {
+          throw uiError(400, 'TEAM_PAPER_INPUT', '请检查白名单、股数、理由、置信度及证据编号。')
+        }
+        args = { role: spec.pool, pipeline: id, crew: crew.token, symbol, side, quantity, orderType: 'MO', thesis, confidence, evidenceIds,
+          clientRequestId: `panel-${input.fence}-${clientRequestId}` }
+      }
+      const exec = { signal, [operatorContext]: {
+        authorize: () => {
+          const current = authorize()
+          if (current.crew.id !== crew.id || current.crew.token !== crew.token) throw uiError(409, 'AUTH_CHANGED', '团队凭证已变化。')
+        },
+        proposed: ticket => { proposal = ticket },
+      } }
+      auditStrict(auditFile, { event: input.action + '.requested', pipeline: id, fence: input.fence, ticketId })
+      // Same handlers as the model tools, but no model tool registration, args
+      // logging, Agent impersonation, or crew token round-trip through the UI.
+      await tools.find(entry => entry.name === toolName).execute(args, exec)
+      const ticket = proposal || getTicket(ticketId)
+      return { ticketId: ticket?.id ?? ticketId, status: ticket?.status ?? null }
+    } catch (error) {
+      if (isUiError(error)) throw error
+      const message = String(error?.message || '')
+      const code = /^\[([A-Z][A-Z0-9_]*)\]/.exec(message)?.[1]
+      if (code) throw uiError(409, code, message)
+      throw uiError(409, 'TEAM_PAPER_REFUSED', '本地模拟操作未获确认。请刷新票据、轮次和账本再决定是否重试。')
+    }
+  }
+
+  // Only the admitted human panel can advance these cycles. No guessed DSH API.
   const PANEL_ACTIONS = {
+    'team-collaboration-start': uiCollaborationStart,
+    'team-pilot-draft-preview': uiWorkspacePilot,
+    'team-pilot-draft-save': uiWorkspacePilot,
+    'team-portfolio-approve': input=>{if(input.confirm!=='APPROVE_LOCAL_PAPER_PORTFOLIO')throw uiError(400,'CONFIRM_REQUIRED','Confirm local paper policy');return teamPilot.approvePortfolio(input.digest)},
+    'team-experiment-register': input=>{if(input.confirm!=='REGISTER_OBSERVATION_ONLY')throw uiError(400,'CONFIRM_REQUIRED','Observation only');return teamPilot.registerExperiment(requirePipeline(input).id,input)},
+    'team-experiment-list': input=>teamPilot.listExperiments(requirePipeline(input).id),
+    'team-experiment-evaluate': input=>teamPilot.evaluateExperiment(requirePipeline(input).id,input.id,paper.state),
+    'team-experiment-freeze': input => {
+      if (input.confirm !== 'FREEZE_OBSERVATION_RESULT' || typeof input.digest !== 'string' || !/^[a-f0-9]{64}$/.test(input.digest)) {
+        throw uiError(400, 'CONFIRM_REQUIRED', '请确认冻结本次观察结果和摘要。')
+      }
+      try {
+        return teamPilot.evaluateExperiment(requirePipeline(input).id, input.id, paper.state, { freezeDigest: input.digest })
+      } catch (error) {
+        if (error.definitive) throw uiError(409, error.code, error.message)
+        throw error
+      }
+    },
+    'team-learn-report': input => teamPilot.learnReport(requirePipeline(input).id,paper.state),
+    'team-recovery-plan': input => teamPilot.recoveryPlan(requirePipeline(input).id),
+    'team-recovery-apply': input => {
+      if (input.confirm !== 'RECONCILE_DURABLE_PAPER' || typeof input.digest !== 'string' || !/^[a-f0-9]{64}$/.test(input.digest)) {
+        throw uiError(400, 'CONFIRM_REQUIRED', '请确认本地模拟账本的对账摘要。')
+      }
+      try {
+        return teamPilot.recover(requirePipeline(input).id, input.digest)
+      } catch (error) {
+        if (error.definitive) throw uiError(409, error.code, error.message)
+        throw error
+      }
+    },
+    'team-pilot-inspect': input => teamPilot.inspect(requirePipeline(input).id,teamActual(requirePipeline(input).id)),
+    ...Object.fromEntries(['start','heartbeat','finish','resume'].map(action=>[`team-cycle-${action}`,(input,_signal,isBrowserOperator)=>{
+      const id=requirePipeline(input).id
+      if(action==='resume' || teamPilot.isWorkspaceSpec(id)) requireWorkspaceOperator(isBrowserOperator)
+      if(action==='resume' && input.confirm!=='RESUME_EMPTY_PAPER_CYCLE') throw uiError(400,'CONFIRM_REQUIRED','请确认仅恢复无执行意图及订单的本地模拟轮次。')
+      if(['start','resume'].includes(action) && input.digest!==teamPilot.list().find(r=>r.pipeline===id)?.digest) throw uiError(400,'TEAM_GENERATION','配置摘要已变化。')
+      try { return teamPilot.cycleAction(action,id,{fence:input.fence,actual:teamActual(id),paperState:paper.state}) }
+      catch(error) { if(error.definitive && /^TEAM_/.test(error.code||'')) throw uiError(409,error.code,error.message); throw error }
+    }])),
+    'team-pilot-activate': (input, _signal, isBrowserOperator) => {
+      const pipeline = requirePipeline(input)
+      if (teamPilot.isWorkspaceSpec(pipeline.id)) requireWorkspaceOperator(isBrowserOperator)
+      if (input?.confirm !== 'ACTIVATE_PAPER') throw uiError(400,'CONFIRM_REQUIRED','仅本地模拟试点，须确认 ACTIVATE_PAPER。')
+      const spec = teamPilot.list().find(row => row.pipeline === pipeline.id)?.spec
+      if (!spec) throw uiError(400,'TEAM_UNKNOWN','试点未配置。')
+      const pendingOrders = (paper.state.orders || []).some(row => ['New','PartialFilled','PartiallyFilled'].includes(row.status) && (row.pipeline === pipeline.id || spec.symbols.includes(row.symbol)))
+      auditStrict(auditFile,{event:'team.pilot.activate.requested',pipeline:pipeline.id,digest:input.digest})
+      return teamPilot.activate(pipeline.id,String(input.digest || ''),{current:pipeline,others:pipelines.items,crew:pipelineCrew(pipeline.id),mode:effectiveMode(),pendingOrders})
+    },
+    'team-pilot-pause': (input, _signal, isBrowserOperator) => {
+      const pipeline = requirePipeline(input)
+      if (teamPilot.isWorkspaceSpec(pipeline.id)) requireWorkspaceOperator(isBrowserOperator)
+      return teamPilot.pause(pipeline.id)
+    },
     'reset-paper-limits': () => uiResetPaperLimits(),
     'guard-scan': async () => {
       const priceMap = (await optionalQuotes()) || {}
@@ -2509,16 +3346,560 @@ export function apply(ctx, config) {
     'crew-prompt': (input) => uiCrewPrompt(input),
     'crew-remove': (input) => uiCrewRemove(input),
     'crew-detail': (input) => uiCrewDetail(input),
-    'order-cancel': (input, signal) => uiOrderCancel(input, signal),
+    'order-cancel': uiOrderCancel,
     'position-close': (input) => uiPositionClose(input),
   }
 
-  async function uiAction(input, signal) {
+  const agentPaperBindings = createAgentPaperBindings()
+  const pairingEnabled = settings.allowAgentPaperPairing && allowBrokerPaperOrders
+  const pairingAvailable = () => pairingEnabled && paperOnly && effectiveMode() === 'broker-paper'
+  const managementDrafts = createAgentPaperManagement({ isCurrent: row => pairingAvailable() && row.epoch === modeEpoch &&
+    agentPaperBindings.allows(row.actor, { pipelineId: row.pipelineId, account: row.account, epoch: row.epoch, permission: 'manage', venue: 'broker-paper', paperOnly }) &&
+    eligibleBrokerPipelines().some(item => item.id === row.pipelineId) })
+
+  async function agentPaperRequestManagement(input, context) {
+    const actor = context?.agent
+    const epoch = modeEpoch
+    const credentials = pairingAvailable() && actor && !context?.signal?.aborted ? await paperCredentials() : null
+    const draft = credentials?.creds && !context?.signal?.aborted && managementDrafts.request({
+      actor, epoch, account: paperAccountKey(credentials.creds), pipelineId: input?.pipeline, action: input?.operation,
+    })
+    if (!draft) throw new Error('[AGENT_PAPER_SCOPE] 管理申请无效或未授权。')
+    const account = paperAccountKey(credentials.creds)
+    if (agentPaperBindings.allows(actor, { pipelineId: input.pipeline, account, epoch, permission: 'paper-direct', venue: 'broker-paper', paperOnly })) {
+      const scoped = managementDrafts.take({ id: draft.id, pipelineId: input.pipeline, account, epoch, action: input.operation })
+      if (!scoped) throw new Error('[AGENT_PAPER_SCOPE] 管理授权已失效。')
+      auditStrict(auditFile, { event: 'agent.broker-paper.management.requested', pipeline: scoped.pipelineId, operation: scoped.action })
+      if (scoped.action === 'pause-pipeline') await uiPipelineToggle({ pipeline: scoped.pipelineId, enabled: false })
+      else await uiCrewClose({ crew: pipelineCrew(scoped.pipelineId)?.id })
+      return JSON.stringify({ applied: true, pipeline: scoped.pipelineId, operation: scoped.action })
+    }
+    return JSON.stringify({ ...draft, applied: false })
+  }
+
+  async function agentPaperQuoteHealth(input, context) {
+    const { pipeline, symbol } = input || {}
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const denied = () => new Error('[AGENT_PAPER_SCOPE] 当前模拟盘行情查询未获授权。')
+    const current = account => pairingAvailable() && modeEpoch === epoch && !context?.signal?.aborted &&
+      eligibleBrokerPipelines().some(row => row.id === pipeline && row.symbols.includes(symbol)) &&
+      agentPaperBindings.allows(actor, { pipelineId: pipeline, account, epoch, permission: 'inspect', venue: 'broker-paper', paperOnly })
+    if (!actor || !pairingAvailable() || context?.signal?.aborted || !/^\d{1,5}\.HK$/.test(symbol || '')) throw denied()
+    const { creds } = await paperCredentials() || {}
+    if (tokenAudience(creds).kind !== 'paper') throw denied()
+    const account = paperAccountKey(creds)
+    if (!current(account)) throw denied()
+    let quote
+    try { quote = quoteMap(await fetchQuotes(creds, [symbol]))[symbol] } catch { /* Do not expose SDK errors or metadata. */ }
+    const latest = await paperCredentials()
+    if (!latest?.creds || paperAccountKey(latest.creds) !== account || !current(account)) throw denied()
+    const now = Date.now()
+    const age = quote?.quotedAtSource !== 'fetch' ? quoteAgeMs(quote, now, { market: 'HK' }) : null
+    const price = Number(quote?.lastDone)
+    const maxAgeMs = settings.maxQuoteAgeMs
+    return JSON.stringify({ symbol, source: 'broker-paper-sdk', price: Number.isFinite(price) && price > 0 ? price : null,
+      exchangeTime: Number.isFinite(age) && age >= 0 ? new Date(now - age).toISOString() : null,
+      ageMs: Number.isFinite(age) ? age : null, maxAgeMs,
+      fresh: Number.isFinite(price) && price > 0 && Number.isFinite(age) && age >= 0 && age <= maxAgeMs, readOnly: true })
+  }
+
+  async function agentPaperInspect(input, context) {
+    const id = input?.pipeline
+    if (!/^PL[0-9]{6,}$/.test(id || '') || Object.keys(input).some(key => key !== 'pipeline')) throw new Error('[BAD_ARGS] 只接受管线编号。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const refused = () => new Error('[AGENT_PAPER_SCOPE] 未绑定当前模拟账户和管线，或授权已失效。')
+    if (!pairingAvailable() || !actor || context?.signal?.aborted) throw refused()
+    const credentials = await paperCredentials()
+    if (!pairingAvailable() || modeEpoch !== epoch || !credentials?.creds || context?.signal?.aborted ||
+        !agentPaperBindings.allows(actor, { pipelineId: id, account: paperAccountKey(credentials.creds), epoch, permission: 'inspect', venue: 'broker-paper', paperOnly })) throw refused()
+    const row = eligibleBrokerPipelines().find(item => item.id === id)
+    if (!row) throw refused()
+    const crew = pipelineCrew(id)
+    const evidence = evidenceState.items.filter(item => item.pipelineId === id && row.symbols.includes(item.symbol)).slice(-20)
+      .map(item => ({ id: item.id, symbol: item.symbol, verified: item.verified === true }))
+    return JSON.stringify({ pipeline: id, symbols: row.symbols, team: crew ? { id: crew.id, enabled: crew.enabled === true } : null, evidence, readOnly: true })
+  }
+  const agentPaperOwnedOrders = new Map()
+  const agentPaperConfirmation = createAgentPaperConfirmation({ bindings: agentPaperBindings })
+  const agentRequestNamespaces = new WeakMap()
+  function agentSubmitScope({ actor, account, epoch, pipeline, ticketId }) {
+    const checked = checkApprovedTicket(ticketId)
+    const t = checked.ticket
+    if (!checked.ok || t.pipeline !== pipeline || t.mode !== 'broker-paper' || t.book || t.fields?.orderType !== 'LO' ||
+        t.fields.currency !== 'HKD' || brokerPaperTickets.get(ticketId) !== account ||
+        !eligibleBrokerPipelines().some(row => row.id === pipeline && row.symbols.includes(t.fields.symbol))) return null
+    return { ticket: t, scope: { actor, account, epoch, pipelineId: pipeline, ticketId, digest: t.approvalDigest,
+      operation: 'submit', venue: 'broker-paper', paperOnly } }
+  }
+  let directBudgetDb, reserveDirectBudget
+  ctx.effect(() => () => directBudgetDb?.close(), 'longbridge-trader: direct simulation budget')
+  const directBudget = createAgentPaperDirectBudget({ reserve: row => {
+    directBudgetDb ??= new DatabaseSync(`${teamExpandHome(stateFile)}.agent-paper-budget.sqlite`)
+    reserveDirectBudget ??= prepareAgentPaperBudgetReservation(directBudgetDb)
+    return reserveDirectBudget(row)
+  } })
+  async function agentPaperExecuteSubmit(input, context) {
+    if (!input || !/^PL[0-9]{6,}$/.test(input.pipeline || '') || !/^T[0-9]{6,}$/.test(input.ticketId || '') ||
+        Object.keys(input).some(key => !['pipeline', 'ticketId'].includes(key))) throw new Error('[BAD_ARGS] 需要管线和已审核票据。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const denied = () => Object.assign(uiError(403, 'AGENT_PAPER_APPROVAL_REQUIRED', '[AGENT_PAPER_APPROVAL_REQUIRED] 未获逐笔授权或授权已失效。'), { definitive: true })
+    const available = () => actor && pairingAvailable() && modeEpoch === epoch && !context?.signal?.aborted
+    if (!available()) throw denied()
+    const credentials = await paperCredentials()
+    if (!available() || !credentials?.creds) throw denied()
+    const account = paperAccountKey(credentials.creds)
+    const resolved = agentSubmitScope({ actor, account, epoch, ...input })
+    const direct = resolved && agentPaperTicketOwners.get(resolved.ticket) === actor && agentPaperBindings.check(actor, {
+      ...resolved.scope, permission: 'paper-direct',
+    })
+    let consumed = false
+    const permit = direct ? { current: () => !consumed && direct(), commit: (_scope, order) => {
+      if (consumed || !direct() || order?.symbol !== resolved.ticket.fields.symbol || order?.orderType !== 'LO') return false
+      const { quantity, price } = order
+      // Share the pipeline budget across credential rotations and rebindings.
+      const caps = pipelineById(pipelines, input.pipeline)?.caps
+      const day = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+      if (!directBudget.consume({ scope: input.pipeline, day, quantity, price, caps })) return false
+      consumed = true
+      return true
+    } } : resolved && agentPaperConfirmation.reserve(resolved.scope)
+    if (!permit) throw denied()
+    const assertCurrent = currentAccount => {
+      if (!available() || currentAccount !== account || !permit.current(resolved.scope) ||
+          getTicket(input.ticketId) !== resolved.ticket || resolved.ticket.approvalDigest !== resolved.scope.digest) throw denied()
+    }
+    await inspectBrokerPaperTicket(input, assertCurrent)
+    return JSON.stringify(await runBrokerPaperAction({ ...input, action: 'agent-broker-paper-execute' }, context?.signal, epoch,
+      'lb_execute_ticket', assertCurrent, order => {
+        assertCurrent(account)
+        if (!permit.commit(resolved.scope, order)) throw denied()
+      }))
+  }
+  async function readAgentCancelTarget({ pipeline, orderId }, epoch, signal) {
+    const denied = () => new Error('[AGENT_PAPER_ORDER_SCOPE] 只能操作当前管线和模拟账户的已知挂单。')
+    const current = () => pairingAvailable() && modeEpoch === epoch && !signal?.aborted
+    if (!current()) throw denied()
+    const { trade, creds } = await brokerPaperAccount()
+    if (!trade || !creds || !current()) throw denied()
+    const account = paperAccountKey(creds)
+    const owned = agentPaperOwnedOrders.get(orderId)
+    if (brokerPaperCancelable.get(orderId) !== account || owned?.account !== account || owned.pipeline !== pipeline || owned.epoch !== epoch) throw denied()
+    const rows = await withTimeout(trade.todayOrders({}), settings.quoteTimeoutMs, '核对模拟盘订单')
+    const latest = await paperCredentials()
+    const assertTarget = () => {
+      if (!current() || brokerPaperCancelable.get(orderId) !== account || agentPaperOwnedOrders.get(orderId) !== owned ||
+          !eligibleBrokerPipelines().some(row => row.id === pipeline && row.symbols.includes(owned.symbol))) throw denied()
+    }
+    assertTarget()
+    if (!latest?.creds || paperAccountKey(latest.creds) !== account) throw denied()
+    const target = agentPaperOrderTarget({ rows, orderId, owned, account, pipeline, epoch, statusName: brokerStatusName })
+    if (!target) throw denied()
+    return { target, trade, account, assertTarget }
+  }
+  async function agentPaperCancel(input, context, execute, operation = 'cancel') {
+    if (!input || !/^PL[0-9]{6,}$/.test(input.pipeline || '') || typeof input.orderId !== 'string' || !/^[\w.-]{1,64}$/.test(input.orderId) ||
+        Object.keys(input).some(key => !['pipeline', 'orderId', ...(operation === 'replace' ? ['price'] : [])].includes(key))) throw new Error('[BAD_ARGS] 需要有效管线和委托编号。')
+    const actor = context?.agent
+    const epoch = modeEpoch
+    const denied = () => new Error('[AGENT_PAPER_APPROVAL_REQUIRED] 缺少当前模拟委托的逐笔撤单授权。')
+    if (!actor || !pairingAvailable()) throw denied()
+    const credentials = await paperCredentials()
+    if (!credentials?.creds || modeEpoch !== epoch) throw denied()
+    const initialAccount = paperAccountKey(credentials.creds)
+    const bindingScope = { pipelineId: input.pipeline, account: initialAccount, epoch, venue: 'broker-paper', paperOnly }
+    const direct = execute && agentPaperBindings.check(actor, { ...bindingScope, permission: 'paper-direct' })
+    if (!direct && !agentPaperBindings.allows(actor, { ...bindingScope, permission: 'trade' })) throw denied()
+    const { target, trade, account, assertTarget } = await readAgentCancelTarget(input, epoch, context?.signal)
+    const replacing = operation === 'replace'
+    const terms = replacing ? agentPaperReplaceTerms(target, input.price) : target
+    if (!terms || (replacing && typeof trade.replaceOrder !== 'function')) throw new Error('[BROKER_REPLACE_REFUSED] 只能对未成交模拟限价单作非激进改价。')
+    const scope = { actor, account, epoch, pipelineId: input.pipeline, ticketId: input.orderId, digest: terms.digest, operation, venue: 'broker-paper', paperOnly }
+    if (!execute) {
+      const row = agentPaperConfirmation.request(scope, { ...target, price: terms.price, oldPrice: target.price, quantity: target.quantity - target.executed }, Date.now() + 120_000)
+      if (!row) throw denied()
+      return JSON.stringify({ requestId: row.id, authorized: false, submitted: false })
+    }
+    if (account !== initialAccount) throw denied()
+    const permit = direct ? { commit: () => direct() && !context?.signal?.aborted && modeEpoch === epoch } : agentPaperConfirmation.reserve(scope)
+    if (!permit) throw denied()
+    assertTarget()
+    const Decimal = replacing ? loadSdk().Decimal : null
+    const payload = replacing ? { orderId: input.orderId, quantity: new Decimal(terms.quantity), price: new Decimal(terms.price) } : null
+    auditStrict(auditFile, { event: `agent.broker-paper.${operation}.requested`, pipeline: input.pipeline, orderId: input.orderId,
+      ...(replacing ? { price: terms.price, quantity: terms.quantity } : {}) })
+    if (!permit.commit(scope)) throw denied()
+    brokerPaperCancelable.delete(input.orderId)
+    agentPaperOwnedOrders.delete(input.orderId)
+    try {
+      if (replacing) {
+        await withTimeout(trade.replaceOrder(payload), settings.quoteTimeoutMs, '模拟盘改价')
+        audit(auditFile, { event: 'agent.broker-paper.replace.acknowledged', orderId: input.orderId })
+        return JSON.stringify({ replaceAcknowledged: true, orderId: input.orderId })
+      }
+      await withTimeout(trade.cancelOrder(input.orderId), settings.quoteTimeoutMs, '模拟盘撤单')
+      audit(auditFile, { event: 'agent.broker-paper.cancel.acknowledged', orderId: input.orderId })
+      return JSON.stringify({ cancelAcknowledged: true, orderId: input.orderId })
+    } catch {
+      audit(auditFile, { event: `agent.broker-paper.${operation}.unknown`, orderId: input.orderId })
+      if (replacing) throw new Error('[BROKER_REPLACE_UNKNOWN] 未确认券商改价回报；请查询委托，不要重试。')
+      throw new Error('[BROKER_CANCEL_UNKNOWN] 未确认券商撤单回报；请查询委托，不要重试。')
+    } finally { ordersFetcher.invalidate() }
+  }
+  async function agentPaperRequestSubmit(input, context) {
+    if (!input || !/^PL[0-9]{6,}$/.test(input.pipeline || '') || !/^T[0-9]{6,}$/.test(input.ticketId || '') ||
+        Object.keys(input).some(key => !['pipeline', 'ticketId'].includes(key))) throw new Error('[BAD_ARGS] 需要管线和已审核票据。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const denied = () => new Error('[AGENT_PAPER_SCOPE] 未授予当前模拟账户和管线的代操作申请权限。')
+    if (!actor || !pairingAvailable() || context?.signal?.aborted) throw denied()
+    const credentials = await paperCredentials()
+    if (!pairingAvailable() || epoch !== modeEpoch || !credentials?.creds || context?.signal?.aborted) throw denied()
+    const resolved = agentSubmitScope({ actor, account: paperAccountKey(credentials.creds), epoch, ...input })
+    const row = resolved && agentPaperConfirmation.request(resolved.scope, { ...resolved.ticket.fields, side: String(resolved.ticket.fields.side).toLowerCase() }, resolved.ticket.expiresAt)
+    if (!row) throw denied()
+    return JSON.stringify({ requestId: row.id, authorized: false, submitted: false })
+  }
+  async function agentPaperPropose(input, context) {
+    const fields = ['pipeline', 'symbol', 'side', 'quantity', 'price', 'thesis', 'confidence', 'evidenceIds', 'clientRequestId']
+    if (!input || Object.keys(input).some(key => !fields.includes(key))) throw new Error('[BAD_ARGS] 仅接受模拟限价提案字段。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    let stillBound
+    const refused = () => uiError(403, 'AGENT_PAPER_SCOPE', '[AGENT_PAPER_SCOPE] 未授予当前模拟账户和管线的提案权限。')
+    if (!actor || !pairingAvailable() || context?.signal?.aborted) throw refused()
+    if (typeof actor !== 'object' || typeof input.clientRequestId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(input.clientRequestId)) throw new Error('[BAD_ARGS] 需要有效的请求编号。')
+    if (!agentRequestNamespaces.has(actor)) agentRequestNamespaces.set(actor, randomUUID())
+    const clientRequestId = createHash('sha256').update(JSON.stringify([agentRequestNamespaces.get(actor), input.clientRequestId])).digest('hex')
+    return JSON.stringify(await runBrokerPaperAction({ ...input, clientRequestId, action: 'agent-broker-paper-propose', orderType: 'LO' }, context?.signal, epoch, 'lb_propose', account => {
+      if (!pairingAvailable() || modeEpoch !== epoch || context?.signal?.aborted) throw refused()
+      stillBound ??= agentPaperBindings.check(actor, { pipelineId: input.pipeline, account, epoch, permission: 'propose', venue: 'broker-paper', paperOnly })
+      if (!stillBound?.()) throw refused()
+    }, undefined, actor))
+  }
+  async function agentPaperReview(input, context) {
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const ticket = getTicket(input?.ticketId)
+    let stillBound
+    const refused = () => uiError(403, 'AGENT_PAPER_SCOPE', '[AGENT_PAPER_SCOPE] 只能审核当前模拟管线中由本人创建的票据。')
+    if (!actor || !ticket || ticket.pipeline !== input.pipeline || agentPaperTicketOwners.get(ticket) !== actor) throw refused()
+    return JSON.stringify(await runBrokerPaperAction({ ticketId: input.ticketId, action: 'agent-broker-paper-review' }, context?.signal, epoch, 'lb_review', account => {
+      if (!pairingAvailable() || epoch !== modeEpoch || context?.signal?.aborted || getTicket(input.ticketId) !== ticket) throw refused()
+      stillBound ??= agentPaperBindings.check(actor, { pipelineId: input.pipeline, account, epoch, permission: 'paper-direct', venue: 'broker-paper', paperOnly })
+      if (!stillBound?.()) throw refused()
+    }))
+  }
+  async function agentPaperPreflight(input, context) {
+    if (!input || Object.keys(input).some(key => !['pipeline', 'ticketId'].includes(key))) throw new Error('[BAD_ARGS] 只接受管线和票据编号。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    let stillBound
+    const refused = () => uiError(403, 'AGENT_PAPER_SCOPE', '[AGENT_PAPER_SCOPE] 未绑定当前模拟账户和管线，或授权已失效。')
+    if (!actor || !pairingAvailable() || context?.signal?.aborted) throw refused()
+    return JSON.stringify(await inspectBrokerPaperTicket(input, account => {
+      if (!pairingAvailable() || modeEpoch !== epoch || context?.signal?.aborted) throw refused()
+      stillBound ??= agentPaperBindings.check(actor, { pipelineId: input.pipeline, account, epoch, permission: 'inspect', venue: 'broker-paper', paperOnly })
+      if (!stillBound?.()) throw refused()
+    }))
+  }
+  async function agentPaperEvidence(input, context) {
+    const { pipeline, symbol, url, title, publishedAt } = input || {}
+    if (!/^PL[0-9]{6,}$/.test(pipeline || '') || !/^\d{1,5}\.HK$/.test(symbol || '') ||
+        typeof url !== 'string' || url.length > 1000 || !/^https:\/\//i.test(url) ||
+        typeof title !== 'string' || !title.trim() || title.length > 220 || typeof publishedAt !== 'string' || publishedAt.length > 40 ||
+        Object.keys(input).some(key => !['pipeline', 'symbol', 'url', 'title', 'publishedAt'].includes(key))) throw new Error('[BAD_ARGS] 需要管线、标的、公开 HTTPS 来源、标题及发布时间。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const current = () => pairingAvailable() && modeEpoch === epoch && !context?.signal?.aborted && eligibleBrokerPipelines().some(row => row.id === pipeline && row.symbols.includes(symbol))
+    const denied = () => new Error('[AGENT_PAPER_SCOPE] 证据权限或管线范围已失效。')
+    if (!current() || !actor) throw denied()
+    const credentials = await paperCredentials()
+    if (!current() || !credentials?.creds) throw denied()
+    const account = paperAccountKey(credentials.creds)
+    const binding = agentPaperBindings.check(actor, { pipelineId: pipeline, account, epoch, permission: 'evidence', venue: 'broker-paper', paperOnly })
+    if (!binding) throw denied()
+    const seq = evidenceState.seq
+    const items = evidenceState.items.slice()
+    const staged = { ...evidenceState, items: items.slice() }
+    const result = await addVerifiedEvidence(staged, { pipelineId: pipeline, symbol, url, title, publishedAt, settings })
+    const latest = await paperCredentials()
+    if (!current() || !binding() || !latest?.creds || paperAccountKey(latest.creds) !== account) throw denied()
+    if (!result.ok) throw new Error(`[${result.code}] 未登记证据。`)
+    if (evidenceState.seq !== seq || evidenceState.items.length !== items.length || items.some((item, i) => evidenceState.items[i] !== item)) throw new Error('[EVIDENCE_CHANGED] 证据库已变更，请检查后重试。')
+    if (!saveEvidence(loadedEvidence.file, staged)) throw new Error('[SAVE_FAILED] 未登记证据。')
+    Object.assign(evidenceState, staged)
+    audit(auditFile, { event: 'evidence.agent.added', evidenceId: result.item.id, pipelineId: pipeline, symbol })
+    return JSON.stringify({ id: result.item.id, verified: result.verified === true })
+  }
+  async function uiAgentPaperPairing(input, signal, admitted) {
+    const epoch = modeEpoch
+    assertBrokerOperator(signal, admitted, epoch)
+    if (!pairingAvailable()) throw uiError(409, 'PAPER_PAIRING_UNAVAILABLE', '未启用模拟盘 Agent 配对。')
+    if (input.action === 'agent-paper-pairing-revoke') {
+      if (input.confirm !== 'REVOKE_AGENT_PAPER_PIPELINE' || !pipelineById(pipelines, input.pipeline)) throw uiError(400, 'CONFIRM_REQUIRED', '请确认撤销指定管线的 Agent 授权。')
+      auditStrict(auditFile, { event: 'agent.broker-paper.revoked', pipeline: input.pipeline })
+      agentPaperBindings.revokePipeline(input.pipeline)
+      return { revoked: true, pipeline: input.pipeline }
+    }
+    if (input.action === 'agent-paper-pairing-list') return { pending: agentPaperBindings.list(epoch) }
+    if (input.action === 'agent-paper-management-list') return { pending: managementDrafts.list(input.pipeline) }
+    if (input.action === 'agent-paper-management-apply') {
+      if (input.confirm !== 'APPLY_AGENT_PAPER_MANAGEMENT') throw uiError(400, 'CONFIRM_REQUIRED', '请确认具体的模拟管线管理操作。')
+      const credentials = await paperCredentials()
+      assertBrokerOperator(signal, admitted, epoch)
+      const draft = credentials?.creds && managementDrafts.take({ id: input.requestId, pipelineId: input.pipeline,
+        action: input.operation, account: paperAccountKey(credentials.creds), epoch })
+      if (!draft) throw uiError(409, 'AGENT_PAPER_REQUEST_EXPIRED', '管理申请失效或与确认内容不符。')
+      if (draft.action === 'pause-pipeline') await uiPipelineToggle({ pipeline: draft.pipelineId, enabled: false })
+      else await uiCrewClose({ crew: pipelineCrew(draft.pipelineId)?.id })
+      return { applied: true, operation: draft.action, pipeline: draft.pipelineId }
+    }
+    if (input.action === 'agent-paper-request-list') return { pending: agentPaperConfirmation.list() }
+    if (['agent-paper-cancel-approve', 'agent-paper-replace-approve'].includes(input.action)) {
+      const replacing = input.action === 'agent-paper-replace-approve'
+      if (input.confirm !== (replacing ? 'AUTHORIZE_ONE_PAPER_REPLACE' : 'AUTHORIZE_ONE_PAPER_CANCEL')) throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅授权操作这一笔模拟委托。')
+      const row = agentPaperConfirmation.list().find(item => item.id === input.requestId && item.operation === (replacing ? 'replace' : 'cancel') && item.pipelineId === input.pipeline)
+      if (!row) throw uiError(409, 'AGENT_PAPER_REQUEST_EXPIRED', '撤单申请已失效。')
+      const { target, account, assertTarget } = await readAgentCancelTarget({ pipeline: row.pipelineId, orderId: row.ticketId }, epoch, signal)
+      assertBrokerOperator(signal, admitted, epoch)
+      assertTarget()
+      const terms = replacing ? agentPaperReplaceTerms(target, row.price) : target
+      if (!terms || !agentPaperConfirmation.decide(row.id, scope => ({ ...scope, account, epoch, digest: terms.digest }), true)) throw uiError(409, 'AGENT_PAPER_REQUEST_EXPIRED', '撤单申请已失效或委托状态已变更。')
+      return { approved: true, submitted: false }
+    }
+    if (input.action === 'agent-paper-request-approve') {
+      if (input.confirm !== 'AUTHORIZE_ONE_PAPER_SUBMIT') throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅授权该 Agent 提交这一笔模拟委托。')
+      const credentials = await paperCredentials()
+      assertBrokerOperator(signal, admitted, epoch)
+      if (!credentials?.creds) throw uiError(409, 'PAPER_TOKEN_REQUIRED', '没有可用的券商模拟账户。')
+      const account = paperAccountKey(credentials.creds)
+      const approved = agentPaperConfirmation.decide(input.requestId, request => {
+        if (request.operation !== 'submit' || request.pipelineId !== input.pipeline) return null
+        const resolved = agentSubmitScope({ actor: request.actor, account, epoch, pipeline: request.pipelineId, ticketId: request.ticketId })
+        if (!resolved || resolved.scope.digest !== request.digest || request.account !== account || request.epoch !== epoch) return null
+        auditStrict(auditFile, { event: 'agent.broker-paper.approved', pipeline: request.pipelineId, ticketId: request.ticketId })
+        return resolved.scope
+      }, true)
+      if (!approved) throw uiError(409, 'AGENT_PAPER_REQUEST_EXPIRED', '申请失效、已处理或票据状态已变更。')
+      return { approved: true, submitted: false }
+    }
+    const permissions = input.confirm === 'BIND_AGENT_PAPER_DIRECT' ? ['inspect', 'evidence', 'manage', 'propose', 'paper-direct']
+      : input.confirm === 'BIND_AGENT_PAPER_TRADE_REQUEST' ? ['inspect', 'trade']
+      : input.confirm === 'BIND_AGENT_PAPER_MANAGE' ? ['inspect', 'manage']
+      : input.confirm === 'BIND_AGENT_PAPER_PROPOSE' ? ['inspect', 'propose']
+      : input.confirm === 'BIND_AGENT_PAPER_KNOWLEDGE' ? ['inspect', 'knowledge']
+      : input.confirm === 'BIND_AGENT_PAPER_EVIDENCE' ? ['inspect', 'evidence'] : ['inspect']
+    if (!['BIND_AGENT_BROKER_PAPER', 'BIND_AGENT_PAPER_DIRECT', 'BIND_AGENT_PAPER_MANAGE', 'BIND_AGENT_PAPER_EVIDENCE', 'BIND_AGENT_PAPER_KNOWLEDGE', 'BIND_AGENT_PAPER_PROPOSE', 'BIND_AGENT_PAPER_TRADE_REQUEST'].includes(input.confirm)) throw uiError(400, 'CONFIRM_REQUIRED', '请确认绑定长桥模拟盘权限。')
+    const credentials = await paperCredentials()
+    assertBrokerOperator(signal, admitted, epoch)
+    if (!credentials?.creds || !eligibleBrokerPipelines().some(row => row.id === input.pipeline)) {
+      throw uiError(409, 'BROKER_PAPER_PIPELINE', '模拟账户或管线不可用。')
+    }
+    const policy = pipelineAgentPolicies().get(input.pipeline)
+    if (permissions.some(permission => !policy.permissions.includes(permission))) {
+      throw uiError(403, 'AGENT_POLICY_DENIED', '此管线策略不允许选定的权限。')
+    }
+    const bound = agentPaperBindings.bind(input.requestId, {
+      pipelineId: input.pipeline, account: paperAccountKey(credentials.creds), epoch,
+      permissions,
+    })
+    if (!bound) throw uiError(409, 'AGENT_PAIRING_EXPIRED', '该 Agent 配对申请已失效。')
+    return { bound, pipeline: input.pipeline, permissions }
+  }
+  let policyDb
+  let policies
+  ctx.effect(() => () => policyDb?.close(), 'longbridge-trader: pipeline agent policies')
+  function pipelineAgentPolicies() {
+    policyDb ??= new DatabaseSync(`${teamExpandHome(stateFile)}.agent-policies.sqlite`)
+    return policies ??= createPipelineAgentPolicies(policyDb)
+  }
+  function requireKnowledgeOperator(isBrowserOperator) {
+    if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+    if (!paperOnly || !['paper', 'broker-paper'].includes(effectiveMode())) throw uiError(409, 'TEAM_PAPER_ONLY', '仅允许在锁定实盘的模拟模式下设置。')
+  }
+  function uiPipelineAgentPolicy(input, isBrowserOperator) {
+    requireKnowledgeOperator(isBrowserOperator)
+    const { id } = requirePipeline(input)
+    const store = pipelineAgentPolicies()
+    if (input.action === 'pipeline-agent-policy-save') {
+      if (input.confirm !== 'SAVE_PIPELINE_AGENT_POLICY') throw uiError(400, 'CONFIRM_REQUIRED', '请确认修改管线授权策略。')
+      let changed
+      try { changed = store.save(id, input.policy ?? {}) }
+      catch { throw uiError(400, 'AGENT_POLICY_INVALID', '授权范围或有效期无效。') }
+      if (!changed) throw uiError(409, 'AGENT_POLICY_CHANGED', '策略已变化，请重新读取。')
+      agentPaperBindings.revokePipeline(id)
+    }
+    return { pipeline: id, policy: store.get(id) }
+  }
+  let knowledgeDb
+  let knowledgeStore
+  let knowledgeReferences
+  function listKnowledgeReferences(pipeline) {
+    return getKnowledgeReferences().resolveLatest(pipeline.id).map(row =>
+      row.card?.symbol && !pipeline.symbols?.includes(row.card.symbol) ? { ...row, state: 'not-applicable', card: null } : row)
+  }
+  function getKnowledgeReferences() {
+    getKnowledgeStore()
+    return knowledgeReferences ??= createKnowledgeReferences(knowledgeDb)
+  }
+  const knowledgeInbox = {
+    values: () => getKnowledgeStore().pending(),
+    get: id => getKnowledgeStore().pending().find(row => row.id === id),
+    has(id) { return Boolean(this.get(id)) },
+    get size() { return this.values().length },
+    set(_id, item) {
+      if (!getKnowledgeStore().enqueue(item)) throw new Error('[KNOWLEDGE_INBOX_FULL] 待确认结果已满。')
+    },
+  }
+  const sharedKnowledgeSubmissions = new WeakMap()
+  function submitSharedKnowledge(input, context) {
+    const actor = context?.agent
+    if (!actor || typeof actor.id !== 'string' || context?.signal?.aborted) throw new Error('[KNOWLEDGE_AGENT_REQUIRED] 需要宿主确认的 Agent 身份。')
+    const { candidate, readyForReview } = distillKnowledge(input?.source)
+    if (!readyForReview) throw new Error('[KNOWLEDGE_SOURCE] 候选内容不完整。')
+    const pending = (sharedKnowledgeSubmissions.get(actor) ?? []).filter(id => knowledgeInbox.has(id))
+    const duplicate = pending.find(id => knowledgeInbox.get(id).source === input.source)
+    if (duplicate) return JSON.stringify({ id: duplicate, state: 'awaiting-operator', published: false })
+    if (pending.length >= 2) throw new Error('[KNOWLEDGE_PENDING] 此 Agent 最多保留两条待确认知识。')
+    if (knowledgeInbox.size >= 32) throw new Error('[KNOWLEDGE_INBOX_FULL] 待确认结果已满。')
+    const id = randomUUID()
+    knowledgeInbox.set(id, { id, source: input.source, title: candidate.title, symbol: candidate.symbol })
+    sharedKnowledgeSubmissions.set(actor, [...pending, id])
+    return JSON.stringify({ id, state: 'awaiting-operator', published: false })
+  }
+  ctx.effect(() => () => knowledgeDb?.close(), 'longbridge-trader: knowledge store')
+  function uiKnowledge(input, isBrowserOperator) {
+    if (input.action === 'knowledge-shared-list' || input.action === 'knowledge-shared-withdraw') {
+      if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+      const store = getKnowledgeStore()
+      if (input.action === 'knowledge-shared-list') return { cards: store.list('shared') }
+      if (input.confirm !== 'WITHDRAW_SHARED_KNOWLEDGE' || typeof input.id !== 'string' || !Number.isSafeInteger(input.version)) throw uiError(400, 'KNOWLEDGE_CONFIRM', '请确认要撤回的版本。')
+      if (!store.withdraw('shared', input.id, input.version)) throw uiError(409, 'KNOWLEDGE_VERSION', '该版本已变更，请刷新。')
+      collaboration.refreshScope()
+      return { changed: true }
+    }
+    if (['knowledge-reference-list', 'knowledge-reference-pin', 'knowledge-reference-remove'].includes(input.action)) {
+      requireKnowledgeOperator(isBrowserOperator)
+      const pipeline = requirePipeline(input)
+      const refs = getKnowledgeReferences()
+      if (input.action === 'knowledge-reference-list') return {
+        references: listKnowledgeReferences(pipeline),
+        available: getKnowledgeStore().list('shared').filter(card => card.state === 'published' && (card.symbol === null || pipeline.symbols?.includes(card.symbol))),
+      }
+      if (input.confirm !== 'CHANGE_KNOWLEDGE_REFERENCE' || typeof input.id !== 'string' || !input.id.startsWith('K-') || !Number.isSafeInteger(input.version) || input.version < 1) throw uiError(400, 'KNOWLEDGE_CONFIRM', '请确认要修改的策略版本。')
+      const pin = input.action === 'knowledge-reference-pin'
+      if (pin && !getKnowledgeStore().list('shared').some(card => card.id === input.id && card.version === input.version && card.state === 'published' && (card.symbol === null || pipeline.symbols?.includes(card.symbol)))) throw uiError(409, 'KNOWLEDGE_VERSION', '该版本未发布或不适用。')
+      if (!refs[pin ? 'pin' : 'remove'](pipeline.id, input.id, input.version)) throw uiError(409, 'KNOWLEDGE_VERSION', '该引用已变化，请刷新。')
+      collaboration.refreshScope()
+      return { changed: true }
+    }
+    if (input.action === 'knowledge-shared-dismiss') {
+      if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+      if (input.confirm !== 'DISMISS_SHARED_KNOWLEDGE' || typeof input.pendingId !== 'string') throw uiError(400, 'KNOWLEDGE_CONFIRM', '请确认驳回此候选。')
+      if (!getKnowledgeStore().dismiss(input.pendingId)) throw uiError(409, 'KNOWLEDGE_VERSION', '候选已处理，请刷新。')
+      return { changed: true }
+    }
+    if (input.action === 'knowledge-shared-inbox') {
+      if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+      return { pending: [...knowledgeInbox.values()] }
+    }
+    if (input.action === 'knowledge-shared-preview' || input.action === 'knowledge-shared-add') {
+      if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+      let result
+      try { result = distillKnowledge(input.source) }
+      catch { throw uiError(400, 'KNOWLEDGE_SOURCE', '原文须为 1–20000 字符。') }
+      if (input.action === 'knowledge-shared-preview') {
+        const revisions = result.readyForReview ? getKnowledgeStore().list('shared')
+          .filter(card => card.id === input.revisionId && card.state === 'published' && card.symbol === result.candidate.symbol)
+          .map(({ id, version, title, effect, conditions }) => ({ id, version, title, effect, conditions })) : []
+        return { ...result, revisions }
+      }
+      if (input.confirm !== 'ADD_SHARED_KNOWLEDGE' || !result.readyForReview) {
+        throw uiError(400, 'KNOWLEDGE_CONFIRM', '请先核对结果并确认加入共享库。')
+      }
+      try {
+        result = getKnowledgeStore().addShared(result.candidate, input.id ?? null, input.version ?? null, input.pendingId ?? null)
+      }
+      catch { throw uiError(400, 'KNOWLEDGE_DRAFT', '共享知识规则格式不正确。') }
+      collaboration.refreshScope()
+      return result
+    }
+    requireKnowledgeOperator(isBrowserOperator)
+    return runKnowledge(input, requirePipeline(input))
+  }
+  async function agentPaperKnowledge(input, context) {
+    const { pipeline, operation, payload } = input ?? {}
+    if (!['list', 'references', 'distill', 'draft', 'preview', 'send-for-review'].includes(operation) || typeof pipeline !== 'string' ||
+        (payload !== undefined && (typeof payload !== 'string' || payload.length > 48_000))) throw new Error('[BAD_ARGS] 无效的知识库操作。')
+    const epoch = modeEpoch
+    const actor = context?.agent
+    const denied = () => new Error('[AGENT_PAPER_SCOPE] 知识权限或管线范围已失效。')
+    if (!actor || !pairingAvailable() || context?.signal?.aborted) throw denied()
+    const credentials = await paperCredentials()
+    const target = eligibleBrokerPipelines().find(row => row.id === pipeline)
+    if (!target || !credentials?.creds || !pairingAvailable() || modeEpoch !== epoch || context?.signal?.aborted ||
+        !agentPaperBindings.check(actor, { pipelineId: pipeline, account: paperAccountKey(credentials.creds), epoch, permission: 'knowledge', venue: 'broker-paper', paperOnly })) throw denied()
+    let args
+    try { args = payload === undefined ? {} : JSON.parse(payload) }
+    catch { throw new Error('[BAD_ARGS] payload 必须为 JSON 对象。') }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('[BAD_ARGS] payload 必须为 JSON 对象。')
+    if (operation === 'references') return { references: listKnowledgeReferences(target) }
+    if (operation === 'send-for-review') {
+      const { candidate, readyForReview } = distillKnowledge(args.source)
+      if (!readyForReview || (candidate?.symbol && !target.symbols?.includes(candidate.symbol))) throw new Error('[KNOWLEDGE_SYMBOL] 候选规则须明确限定在绑定管线的白名单标的。')
+      if (knowledgeInbox.size >= 32) throw new Error('[KNOWLEDGE_INBOX_FULL] 待确认结果已满。')
+      const id = randomUUID()
+      knowledgeInbox.set(id, { id, source: args.source, title: candidate.title, symbol: candidate.symbol })
+      return { id, state: 'awaiting-operator', published: false }
+    }
+    return runKnowledge({ ...args, action: `knowledge-${operation}` }, target)
+  }
+  function getKnowledgeStore() {
+    knowledgeDb ??= new DatabaseSync(`${teamExpandHome(stateFile)}.knowledge.sqlite`)
+    return knowledgeStore ??= createKnowledgeStore(knowledgeDb)
+  }
+  function runKnowledge(input, pipeline) {
+    if (input.action === 'knowledge-distill') {
+      try { return distillKnowledge(input.source) }
+      catch { throw uiError(400, 'KNOWLEDGE_SOURCE', '原文须为 1–20000 字符。') }
+    }
+    const knowledgeStore = getKnowledgeStore()
+    const shared = () => knowledgeStore.list('shared').filter(card => card.symbol === null || pipeline.symbols?.includes(card.symbol))
+    if (input.action === 'knowledge-list') return { cards: [...knowledgeStore.list(pipeline.id), ...shared()] }
+    if (input.action === 'knowledge-preview') {
+      if (!pipeline.symbols?.includes(input.symbol)) throw uiError(400, 'KNOWLEDGE_SYMBOL', '标的不在管线白名单。')
+      return { ...evaluateKnowledge({ pipeline: pipeline.id, symbol: input.symbol, cards: [...knowledgeStore.list(pipeline.id), ...shared()], facts: input.facts ?? {} }), simulatedInputs: true }
+    }
+    if (input.action === 'knowledge-draft') {
+      if (input.card?.symbol != null && !pipeline.symbols?.includes(input.card.symbol)) throw uiError(400, 'KNOWLEDGE_SYMBOL', '标的不在管线白名单。')
+      try { return knowledgeStore.draft(pipeline.id, input.card, input.id) }
+      catch { throw uiError(400, 'KNOWLEDGE_DRAFT', '知识卡格式不正确或版本不存在。') }
+    }
+    if (input.confirm !== (input.action === 'knowledge-publish' ? 'PUBLISH_KNOWLEDGE' : 'WITHDRAW_KNOWLEDGE')) throw uiError(400, 'KNOWLEDGE_CONFIRM', '需要明确确认。')
+    if (typeof input.id !== 'string' || !Number.isSafeInteger(input.version) || input.version < 1) throw uiError(400, 'KNOWLEDGE_VERSION', '需要指定知识卡及版本。')
+    const changed = input.action === 'knowledge-publish' ? knowledgeStore.publish(pipeline.id, input.id, input.version) : knowledgeStore.withdraw(pipeline.id, input.id, input.version)
+    if (!changed) throw uiError(409, 'KNOWLEDGE_VERSION', '知识卡版本或状态已变化。')
+    return { changed }
+  }
+  async function uiAction(input, signal, isBrowserOperator) {
     if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
+    if (Object.hasOwn(localOperatorActions, input?.action)) return uiLocalPaper(input, signal, isBrowserOperator)
+    if (Object.hasOwn(operatorActions, input?.action)) return uiTeamPaper(input, signal, isBrowserOperator)
+    if (['agent-paper-management-list', 'agent-paper-management-apply'].includes(input?.action)) return uiAgentPaperPairing(input, signal, isBrowserOperator)
+    if (input?.action === 'agent-paper-pairing-list' || input?.action === 'agent-paper-pairing-revoke' || input?.action === 'agent-paper-pairing-bind' || input?.action === 'agent-paper-request-list' || input?.action === 'agent-paper-request-approve' || input?.action === 'agent-paper-cancel-approve' || input?.action === 'agent-paper-replace-approve') return uiAgentPaperPairing(input, signal, isBrowserOperator)
+    if (input?.action === 'broker-paper-readonly-probe') return uiBrokerPaperReadonlyProbe(input, signal, isBrowserOperator)
+    if (input?.action === 'broker-paper-preflight') return uiBrokerPaperPreflight(input, signal, isBrowserOperator)
+    if (input?.action === 'broker-paper-order-replace') return uiBrokerPaperReplace(input, signal, isBrowserOperator)
+    if (Object.hasOwn(brokerOperatorActions, input?.action)) return uiBrokerPaper(input, signal, isBrowserOperator)
+    if (['pipeline-agent-policy-get', 'pipeline-agent-policy-save'].includes(input?.action)) return uiPipelineAgentPolicy(input, isBrowserOperator)
+    if (['knowledge-reference-list', 'knowledge-reference-pin', 'knowledge-reference-remove', 'knowledge-shared-list', 'knowledge-shared-withdraw', 'knowledge-shared-dismiss', 'knowledge-shared-inbox', 'knowledge-shared-preview', 'knowledge-shared-add', 'knowledge-list', 'knowledge-preview', 'knowledge-distill', 'knowledge-draft', 'knowledge-publish', 'knowledge-withdraw'].includes(input?.action)) return uiKnowledge(input, isBrowserOperator)
     const picked = pickPanelAction(PANEL_ACTIONS, input?.action)
     if (picked.kind === 'error') throw uiError(picked.error.status, picked.error.code, picked.error.message)
     if (picked.kind === 'refresh') return uiSnapshot()
-    return picked.handler(input, signal)
+    return picked.handler(input, signal, isBrowserOperator)
   }
   let webServer
   try {
@@ -2526,6 +3907,25 @@ export function apply(ctx, config) {
   } catch {
     webServer = undefined
   }
+  // Independent deterministic supervisor; no order placement or DSH scheduling.
+  ctx.effect(()=>{
+    if(!paperOnly && !teamPilot.list().length) return ()=>{}
+    const run = () => {
+      try {
+        for (const alert of teamPilot.supervise(teamActual)) audit(auditFile, { event: 'team.supervisor.paused', ...alert })
+      } catch (error) {
+        try { teamPilot.pauseAll() } catch {}
+        audit(auditFile, { event: 'team.supervisor.error', code: error.code || 'TEAM_SUPERVISOR' })
+      }
+      if (effectiveMode() !== 'paper' || paper.loadProblem) return
+      try {
+        teamPilot.runLearning(paper.state)
+      } catch (error) {
+        audit(auditFile, { event: 'team.learning.error', code: error.code || 'TEAM_EXPERIMENT' })
+      }
+    }
+    run();const handle=setInterval(run,15000);handle.unref?.();return ()=>clearInterval(handle)
+  },'longbridge-trader: team supervisor')
   // ---- standing risk watchdog ---------------------------------------------
   // The guard used to run only when someone asked: panel poll or `lb_guard`.
   // A configured stop-loss therefore did nothing while the panel was closed.
@@ -2689,7 +4089,7 @@ export function apply(ctx, config) {
       watchdogState.lastTriggers = planned.closes.length + planned.alerts.length
       let applied = 0
       for (const close of planned.closes) {
-        const result = await placePaper(
+        const result = await placeProtectionPaper(
           { symbol: close.symbol, side: close.side, quantity: close.quantity, orderType: 'MO' },
           quotes[close.symbol] || null,
           close.pool || null,
@@ -2698,6 +4098,7 @@ export function apply(ctx, config) {
             pipeline: close.pipelineId,
             role: close.pool,
           },
+          'watchdog',
         )
         if (result?.ok) applied += 1
       }
@@ -2861,6 +4262,7 @@ export function apply(ctx, config) {
   })
 
   const crewTool = createCrewTool({
+    isManaged: pipeline => teamPilot.has(pipeline),
     pipelines,
     crews,
     humanOnly,
@@ -3023,6 +4425,8 @@ export function apply(ctx, config) {
     visibleTools,
     hiddenToolCount,
     paperOnly,
+    brokerPaperReadiness: allowBrokerPaperReadOnly || allowBrokerPaperOrders ? paperTokenKind : null,
+    allowBrokerPaperOrders,
     protectionSnapshot,
     protectionRules,
     protectionStatus,
@@ -3084,6 +4488,7 @@ export function apply(ctx, config) {
     guardThresholds,
     maxHoldDaysOf,
     crews,
+    isManaged: teamPilot.has,
     crewScope,
     guardScanDetailed,
     paper,
@@ -3095,7 +4500,7 @@ export function apply(ctx, config) {
     sessionFor,
     sessionNow,
     currencyOfSymbol,
-    placePaper,
+    placePaper: placeProtectionPaper,
     qty,
     GUARD_REASONS,
   })
@@ -3136,6 +4541,7 @@ export function apply(ctx, config) {
   })
 
   const learnTool = createLearnTool({
+    mutationGuard: () => { if (teamPilot.list().length) humanOnly() },
     currentModel,
     learning,
     learningReport,
@@ -3200,6 +4606,14 @@ export function apply(ctx, config) {
     now: Date.now,
   })
 
+  function validatePreparedExecution({ pending, ticketId, confirm, venue, pricing, drift = enforceDrift }) {
+    const { brokerVenue, liveLike, shadowBroker, enforceLimits } = venue
+    const { quote, allowance, riskReducing, snapshotPrice, livePrice, hasSnapshot, hasLive } = pricing
+    return recheckExecution({ pending, ticketId, confirm, brokerVenue, liveLike, quote, allowance, riskReducing, shadowBroker,
+      enforceLimits, afterLive: () => drift({ ticketId, hasSnapshot, hasLive, snapshotPrice, livePrice,
+        maxPriceDriftPct: settings.maxPriceDriftPct, symbol: pending.fields.symbol }) })
+  }
+
   const preBurn = createExecPregate({ pipelineById, pipelineLabel, pipelineCheck, effectiveMode, pipelines })
 
   const { burnTicket, executionMeta } = createExecBurn({ consumeTicket, burnJournal, persistState, tierOf })
@@ -3213,9 +4627,6 @@ export function apply(ctx, config) {
     burnJournal,
     audit,
     auditFile,
-    onUnknown: () => {
-      reconcileNow('unknown-submit').catch(() => {})
-    },
     rememberOrder,
     describeOrder,
   })
@@ -3227,6 +4638,7 @@ export function apply(ctx, config) {
     unbumpPipelineDaily,
     placeLive,
     isUnknownSubmitOutcome,
+    onUnknown: () => { reconcileNow('unknown-submit').catch(() => {}) },
     markTicketUnconfirmed,
     releaseTicket,
     persistState,
@@ -3363,7 +4775,8 @@ export function apply(ctx, config) {
         },
       },
       output: TEXT_OUTPUT,
-      async execute(args) {
+      async execute(args, exec) {
+        const operator = exec?.[operatorContext]
         const { role, fields } = normalizeProposalInput(args)
 
         // Pipeline first: it is the object every later cap is measured against.
@@ -3380,7 +4793,12 @@ export function apply(ctx, config) {
           POOL_LABEL,
         })
 
-        const idemKey = String(args.clientRequestId || '').trim()
+        teamPilot.assertProposal(pipeline.id,effectiveMode(),crewCheck.crew)
+        const proposalFence=teamPilot.proposalCycle(pipeline.id)
+        const requestKey = String(args.clientRequestId || '').trim()
+        // A model can choose any string key, but cannot forge this private namespace.
+        const localOperator = operator?.venue === 'local-paper' ? operator : null
+        const idemKey = requestKey ? JSON.stringify(localOperator ? ['local-paper-panel', pipeline.id, requestKey] : [pipeline.id, requestKey]) : ''
         const idemFingerprint = JSON.stringify([
           role,
           pipeline.id,
@@ -3390,24 +4808,33 @@ export function apply(ctx, config) {
           fields.orderType,
           fields.price,
           String(args.thesis || ''),
+          args.confidence ?? null, args.targetPrice ?? null, args.stopPrice ?? null,
+          Array.isArray(args.evidenceIds) ? [...args.evidenceIds].map(String).sort() : null,
         ])
         if (idemKey) {
           const claim = idempotency.claim(idemKey, idemFingerprint)
           if (!claim.ok) throw new Error(`[${claim.code}] ${claim.message}`)
           if (claim.existing) {
             const prior = getTicket(claim.existing)
-            if (prior) {
+            if (prior && prior.pipeline === pipeline.id && (!claim.createdAt || prior.createdAt === claim.createdAt)) {
+              if (localOperator && !localOperator.owns(prior)) {
+                throw new Error('[IDEMPOTENCY_ORIGINAL_UNAVAILABLE] 原提案不属于当前面板会话，不自动开新票。')
+              }
+              teamPilot.assertTicket(pipeline.id,prior)
+              operator?.proposed(prior)
               return [
-                `重复请求：clientRequestId ${idemKey} 已创建提案 ${prior.id}，这次没有新开票。`,
+                `重复请求：clientRequestId ${requestKey} 已创建提案 ${prior.id}，这次没有新开票。`,
                 `原提案：${ticketSummary(prior)}`,
                 `当前状态：${prior.status} ｜ 可行下一步：${ticketStateToken(prior).allowedNextActions.join('、') || '无'}`,
                 '要下第二笔请换一个 clientRequestId。',
               ].join('\n')
             }
+            throw new Error('[IDEMPOTENCY_ORIGINAL_UNAVAILABLE] 原提案已不在当前会话，请查询历史，不自动开新票。')
           }
         }
 
         const snapshot = await snapshotFor(fields.symbol)
+        localOperator?.authorize()
         // One symbol belongs to one pool: say so now, not when the order is placed.
         const clash = paper.poolConflict(fields.symbol, role)
         if (clash) throw new Error(`[POOL_CONFLICT] ${clash}`)
@@ -3569,8 +4996,13 @@ export function apply(ctx, config) {
           sizingCheck,
         })
 
+        operator?.authorize()
         const { ticket } = createProposalTicket({
-          createTicket,
+          createTicket: localOperator ? fields => {
+            const created = createTicket(fields)
+            localOperator.mark(created)
+            return created
+          } : createTicket,
           rememberOrder,
           audit,
           auditFile,
@@ -3594,7 +5026,9 @@ export function apply(ctx, config) {
           plan,
           crewCheck,
         })
-        if (idemKey) idempotency.remember(idemKey, { ticketId: ticket.id, fingerprint: idemFingerprint })
+        teamPilot.bindTicket(pipeline.id,proposalFence,ticket)
+        operator?.proposed(ticket)
+        if (idemKey) idempotency.remember(idemKey, { ticketId: ticket.id, fingerprint: idemFingerprint, createdAt: ticket.createdAt })
         return proposalResponse({
           ticket,
           ticketSummary,
@@ -3636,7 +5070,11 @@ export function apply(ctx, config) {
       description: REVIEW_DESCRIPTION,
       parameters: REVIEW_PARAMETERS,
       output: TEXT_OUTPUT,
-      execute: createReviewTool({
+      execute: ((review) => async (args, exec) => {
+        requireLocalTicketOperator(getTicket(String(args.ticketId || '').trim()), exec)
+        return review(args, exec)
+      })(createReviewTool({
+        assertOperator: exec => exec?.[operatorContext]?.authorize(),
         getTicket,
         pipelineById,
         pipelines,
@@ -3668,7 +5106,7 @@ export function apply(ctx, config) {
         ts,
         ticketStateToken,
         recentOrders,
-      }),
+      })),
     }),
 
     tool({
@@ -3690,6 +5128,7 @@ export function apply(ctx, config) {
         const ticketId = String(args.ticketId || '').trim()
         if (!ticketId) throw new Error('ticketId 不能为空。')
         const pending = getTicket(ticketId)
+        requireLocalTicketOperator(pending, exec)
         const priorOrder = (persisted.liveOrders || []).find((row) => row && row.ticketId === ticketId)
         const blocked = ticketBlockMessage({
           ticketId,
@@ -3709,9 +5148,23 @@ export function apply(ctx, config) {
         })
         if (!crewCheck.ok) throw new Error(`[${crewCheck.code}] ${crewCheck.message}`)
 
+        const pilotSpec = teamPilot.assertProposal(pending.pipeline,effectiveMode(),crewCheck.crew)
+        teamPilot.assertTicket(pending.pipeline,pending)
         // Venue + credentials, decided once. See lib/exec-venue.js for the matrix.
-        const venue = await resolveExecVenue(pending)
-        const { mode, enforceLimits, shadow, shadowBroker, brokerVenue, liveLike, creds, brokerPaperResolved } = venue
+        exec?.[operatorContext]?.authorize()
+        const operator = exec?.[operatorContext]
+        const brokerPaperOperator = operator?.venue === 'broker-paper'
+        const venue = await resolveExecVenue(pending, { brokerPaperOperator })
+        const { mode, shadow, shadowBroker, brokerVenue, liveLike, creds, brokerPaperResolved } = venue
+        if (brokerPaperOperator) {
+          if (mode !== 'broker-paper' || !brokerVenue || !liveLike || shadow || shadowBroker ||
+            tokenAudience(creds).kind !== 'paper' || paperAccountKey(creds) !== operator.account) {
+            throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '票据不属于当前的长桥模拟账户。')
+          }
+          operator.authorize()
+        } else if (operator && (mode !== 'paper' || liveLike || brokerVenue || shadow)) {
+          throw uiError(409, 'TEAM_PAPER_ONLY', '面板操作仅限本地模拟盘。')
+        }
 
         const ctx = await prepareExecution({
           pending,
@@ -3721,31 +5174,11 @@ export function apply(ctx, config) {
           brokerPaperResolved,
           creds,
           ticketId,
+          pilotMaxMarketDataAgeMs: pilotSpec?.maxMarketDataAgeMs,
         })
-        const { quote, allowance, liveHeld, riskReducing, snapshotPrice, livePrice, hasSnapshot, hasLive } = ctx
+        const { quote, riskReducing } = ctx
         if (liveLike && exec?.signal?.aborted) throw new Error('调用已取消，未提交订单。')
-        recheckExecution({
-          pending,
-          ticketId,
-          confirm: args.confirm,
-          brokerVenue,
-          liveLike,
-          quote,
-          allowance,
-          riskReducing,
-          shadowBroker,
-          enforceLimits,
-          afterLive: () =>
-            enforceDrift({
-              ticketId,
-              hasSnapshot,
-              hasLive,
-              snapshotPrice,
-              livePrice,
-              maxPriceDriftPct: settings.maxPriceDriftPct,
-              symbol: pending.fields.symbol,
-            }),
-        })
+        validatePreparedExecution({ pending, ticketId, confirm: args.confirm, venue, pricing: ctx })
 
         // The review snapshot can be minutes old: protections may have opened
         // or reconcile may have lost an order in the meantime. Re-check the two
@@ -3762,10 +5195,33 @@ export function apply(ctx, config) {
         })
         if (dynamic) throw new Error(dynamic.message)
 
+        const originalCrewId = crewCheck.crew?.id || null
+        const originalToken = String(args.crew || '').trim()
+        const assertAuthorized = () => {
+          exec?.[operatorContext]?.authorize()
+          const pipeline = pending.pipeline ? pipelineById(pipelines, pending.pipeline) : null
+          if (pending.pipeline && (!pipeline || pipeline.enabled === false)) {
+            throw Object.assign(new Error('[PIPELINE_DISABLED] 管线已失效。'), { definitive: true })
+          }
+          const current = crewScope(crews, { token: originalToken, pipeline: pending.pipeline,
+            crewRequired: Boolean(pipeline?.crewRequired) })
+          if (!current.ok || (current.crew?.id || null) !== originalCrewId || effectiveMode() !== mode || exec?.signal?.aborted) {
+            throw Object.assign(new Error('[AUTH_CHANGED] 团队授权、交易模式或调用状态已变化；未提交订单。'), { definitive: true })
+          }
+        }
+        assertAuthorized()
+        teamPilot.assertTicket(pending.pipeline,pending)
         preBurn({ pending, ticketId, quote, liveLike, riskReducing, mode })
 
         const order = burnTicket(ticketId)
         const meta = executionMeta({ ticketId, pending, shadow, brokerVenue })
+        meta.assertAuthorized = assertAuthorized
+        if (brokerPaperOperator) {
+          meta.brokerPaperOperator = true
+          meta.brokerPaperEpoch = operator.epoch
+          meta.commitPaperSubmit = operator.commitSubmit
+        }
+        if (teamPilot.has(pending.pipeline)) meta.pilotTicket = pending
 
         if (mode === 'paper' || shadow) {
           return runPaperExecution({ order, quote, pending, meta, ticketId, mode, shadow })
@@ -3920,6 +5376,7 @@ export function apply(ctx, config) {
       output: TEXT_OUTPUT,
       execute: createPaperReset({
         modeOf: effectiveMode,
+        managed: () => teamPilot.enabled,
         crews,
         expireOpenTickets,
         paper,
@@ -3978,6 +5435,60 @@ export function apply(ctx, config) {
     // Exposure filtering happens before registration: a hidden tool must not
     // appear in the model's tool list at all.
     const registered = tools.filter((definition) => visibleTools.has(definition.name))
+    const agentTool = ({ parameters, ...definition }) => tool({ ...definition,
+      parameters: Object.fromEntries(Object.entries(parameters.properties).map(([name, schema]) =>
+        [name, { ...schema, ...(parameters.required?.includes(name) ? { required: true } : {}) }])),
+    })
+    if (settings.allowAgentKnowledgeReview) registered.push(agentTool({ name: 'lb_knowledge_send_for_review', description: 'Send a knowledge candidate for operator review, independent of trading mode. Never publishes, grants permissions, or trades.',
+      parameters: { type: 'object', properties: { source: { type: 'string', description: 'Annotated knowledge with @title, @effect and @if lines; @symbol is optional.' } }, required: ['source'] },
+      output: TEXT_OUTPUT, execute: submitSharedKnowledge }))
+    if (pairingEnabled) {
+      const tool = agentTool
+      registered.push(
+      tool({ ...createAgentPaperPairingTool({ bindings: agentPaperBindings, scopeIsAvailable: pairingAvailable, epoch: () => modeEpoch }), output: TEXT_OUTPUT }),
+      tool({ name: 'lb_agent_paper_request_management', description: 'Ask the operator to disable the bound simulation pipeline or close its team; never applies changes.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, operation: { type: 'string', enum: ['pause-pipeline', 'close-team'] } }, required: ['pipeline', 'operation'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperRequestManagement }),
+      tool({ name: 'lb_agent_paper_quote_health', description: 'Read exchange quote freshness for one bound broker simulation symbol. Never creates a ticket or order.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, symbol: { type: 'string' } }, required: ['pipeline', 'symbol'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperQuoteHealth }),
+      tool({ name: 'lb_agent_paper_knowledge', description: 'Read, distill, save candidate knowledge or run a simulated preview in the bound pipeline. Requires independent knowledge permission. Cannot publish, withdraw or trade.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, operation: { type: 'string', enum: ['list', 'references', 'distill', 'draft', 'preview', 'send-for-review'] }, payload: { type: 'string', description: 'JSON object: source for distill; card and optional id for draft; symbol and facts for preview.' } }, required: ['pipeline', 'operation'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: async (input, context) => JSON.stringify(await agentPaperKnowledge(input, context)) }),
+      tool({ name: 'lb_agent_paper_scope', description: 'Inspect the currently bound simulation pipeline and team status, without credentials.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' } }, required: ['pipeline'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperInspect }),
+      tool({ name: 'lb_agent_paper_evidence_add', description: 'Register one public evidence URL for the bound simulation pipeline, with operator-granted evidence permission.',
+        parameters: { type: 'object', properties: Object.fromEntries(['pipeline', 'symbol', 'url', 'title', 'publishedAt'].map(key => [key, { type: 'string' }])),
+          required: ['pipeline', 'symbol', 'url', 'title', 'publishedAt'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperEvidence }),
+      tool({ name: 'lb_agent_paper_review', description: 'Review one own broker simulation ticket under a scoped direct grant. Never submit.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, ticketId: { type: 'string' } }, required: ['pipeline', 'ticketId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperReview }),
+      tool({ name: 'lb_agent_paper_preflight', description: 'Check an already-approved ticket in the bound simulation pipeline. Never submit or authorize an order.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, ticketId: { type: 'string' } }, required: ['pipeline', 'ticketId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperPreflight }),
+      tool({ name: 'lb_agent_paper_propose', description: 'Create an unapproved broker simulation limit ticket under an operator-granted proposal permission. Never submit.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, symbol: { type: 'string' }, side: { enum: ['buy', 'sell'], type: 'string' }, quantity: { type: 'integer' }, price: { type: 'number' },
+          thesis: { type: 'string' }, confidence: { type: 'number' }, evidenceIds: { type: 'array', items: { type: 'string' } }, clientRequestId: { type: 'string' } },
+          required: ['pipeline', 'symbol', 'side', 'quantity', 'price', 'thesis', 'confidence', 'clientRequestId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperPropose }),
+      tool({ name: 'lb_agent_paper_request_submit', description: 'Request an operator decision about an approved simulation ticket. This tool cannot authorize or submit.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, ticketId: { type: 'string' } }, required: ['pipeline', 'ticketId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperRequestSubmit }),
+      tool({ name: 'lb_agent_paper_execute_submit', description: 'Submit exactly one approved broker simulation ticket using a fresh explicit operator authorization. Never retry an uncertain result.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, ticketId: { type: 'string' } }, required: ['pipeline', 'ticketId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: agentPaperExecuteSubmit }),
+      ...[false, true].map(execute => tool({ name: execute ? 'lb_agent_paper_execute_cancel' : 'lb_agent_paper_request_cancel',
+        description: execute ? 'Cancel one owned simulation order with an explicit operator authorization. Do not retry uncertain cancellations.' : 'Request confirmation to cancel one owned simulation order without canceling it.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, orderId: { type: 'string' } }, required: ['pipeline', 'orderId'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: (input, context) => agentPaperCancel(input, context, execute) })),
+      ...[false, true].map(execute => tool({ name: execute ? 'lb_agent_paper_execute_replace' : 'lb_agent_paper_request_replace',
+        description: execute ? 'Apply one explicitly authorized native price change on an unfilled simulation order; never retry an uncertain result.' : 'Request operator approval for one simulation order price change. Does not modify the order.',
+        parameters: { type: 'object', properties: { pipeline: { type: 'string' }, orderId: { type: 'string' }, price: { type: 'number' } }, required: ['pipeline', 'orderId', 'price'], additionalProperties: false },
+        output: TEXT_OUTPUT, execute: (input, context) => agentPaperCancel(input, context, execute, 'replace') })),
+      )
+    }
     const disposers = registered.map((definition) => ctx.tools.register(definition))
     return () => {
       for (const dispose of disposers.reverse()) {

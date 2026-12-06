@@ -13,7 +13,7 @@ define('views/overview/orders', ['core/format', 'core/constants', 'components/pr
   }
 
   function OrdersCard({ p }) {
-    const { data, cancelling, onCancelOrder } = p
+    const { data, cancelling, cancelDisabled, onCancelOrder, onReplaceOrder } = p
     const block = data.orders || { source: data.capabilities?.orders || 'local', rows: [] }
     const source = block.source || 'local'
     const rows = block.rows || []
@@ -52,14 +52,21 @@ define('views/overview/orders', ['core/format', 'core/constants', 'components/pr
               : (row.statusLabel || row.status || '—')),
           h('td', null, POOL_LABEL[row.pool] || row.pool || '—'),
           h('td', null,
-            row.cancelable
+            row.replaceable === true && data.mode === 'broker-paper' && !data.brokerPaperReadOnly && onReplaceOrder
+              ? h('button', {
+                  type: 'button', className: 'lbt-btn lbt-btn-sm',
+                  disabled: cancelDisabled || cancelling !== null,
+                  onClick: () => onReplaceOrder(row),
+                }, '改价')
+              : null,
+            row.cancelable && !data.brokerPaperReadOnly
               ? h('button', {
                   type: 'button',
                   className: 'lbt-btn lbt-btn-sm',
-                  disabled: cancelling === row.id,
+                  disabled: cancelDisabled || cancelling !== null,
                   onClick: () => onCancelOrder(row.id),
                 }, cancelling === row.id ? '撤单中…' : '撤单')
-              : h('span', { className: 'lbt-muted lbt-sm' }, row.ours ? '不可撤' : '券商人工单')))),
+              : h('span', { className: 'lbt-muted lbt-sm' }, data.brokerPaperReadOnly ? '只读' : row.ours ? '不可撤' : '券商人工单')))),
       empty: source === 'broker'
         ? '券商今天没有未成交委托'
         : '没有未成交的挂单',

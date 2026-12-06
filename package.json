@@ -33,7 +33,14 @@
     "locale/zh.json",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "scripts/teamctl.mjs",
+    "teams/example.paper.json",
+    "docs/team-v2-pilot.md",
+    "teams/example.cycle.paper.json",
+    "docs/team-v2-runtime.md",
+    "teams/example.portfolio.paper.json",
+    "docs/team-v2-portfolio-learning.md"
   ],
   "license": "MIT",
   "dependencies": {
@@ -52,6 +59,7 @@
     "check:schema": "node scripts/check-schema.mjs",
     "coverage:gate": "bash scripts/coverage.sh && node scripts/coverage.mjs --gate --silent",
     "update:matrix": "node scripts/dump-matrix.mjs",
-    "check:arch": "node test/architecture.mjs"
+    "check:arch": "node test/architecture.mjs",
+    "teamctl": "node scripts/teamctl.mjs"
   }
 }

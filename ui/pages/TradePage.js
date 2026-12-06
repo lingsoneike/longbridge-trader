@@ -22,14 +22,26 @@ define('pages/TradePage', [
   'pages/SettingsPage',
   'pages/PipelinesManage',
   'pages/CrewsManage',
-], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage) => {
+  'pages/WorkspacePage',
+  'components/KnowledgeWorkspace',
+], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage, workspacePage, knowledge) => {
   const { t, EN_PANEL } = locale
   const { money, num, percent, pct, parseSymbols, timeText, dailyQuota, driftRatio, pnlTone } = format
-  const { POLL_MS, VIEWS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL } = constants
+  const { POLL_MS, VIEWS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL, TEAM_DRAFT_PREVIEW, TEAM_DRAFT_SAVE, canDraftPilot, canOperateBrokerPaper } = constants
+  const operatorHeaders = { 'content-type': 'application/json', 'x-longbridge-operator': '1' }
+  const operatorPilotActions = new Set([TEAM_DRAFT_PREVIEW, TEAM_DRAFT_SAVE, 'team-pilot-activate', 'team-pilot-pause', 'team-cycle-start', 'team-cycle-resume', 'team-cycle-heartbeat', 'team-cycle-finish'])
+  const brokerPaperConfirm = {
+    'broker-paper-propose': 'PROPOSE_BROKER_PAPER',
+    'broker-paper-review': 'REVIEW_BROKER_PAPER',
+    'broker-paper-preflight': 'CHECK_BROKER_PAPER',
+    'broker-paper-execute': 'EXECUTE_BROKER_PAPER',
+  }
+  const brokerPaperTicketState = { 'broker-paper-review': 'proposed', 'broker-paper-preflight': 'approved', 'broker-paper-execute': 'approved' }
+  const newBrokerPaperRequestId = () => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
   const { api } = apiModule
-  const { Card, Field, Badge, Empty, Stat, Meter } = primitives
+  const { Card, Field, Empty, Stat, Meter } = primitives
   const { Table } = table
-  const { ModeSwitch } = modeSwitch
+  const { ModeSwitch, modeChoices } = modeSwitch
   const { ConfirmLive, DeleteConfirm, ClosePositionConfirm } = dialogs
   const { PipelineCreateModal } = createModal
   const { PipelineDetailModal } = detailModal
@@ -43,6 +55,7 @@ define('pages/TradePage', [
   const { SettingsPage } = settingsPage
   const { PipelinesManage } = pipelinesManage
   const { CrewsManage } = crewsManage
+  const { WorkspacePage } = workspacePage
   function TradePage({ layout }) {
     const [state, setState] = React.useState({ loading: true, data: null, error: null })
     const [modeBusy, setModeBusy] = React.useState(false)
@@ -53,6 +66,8 @@ define('pages/TradePage', [
     const [pipelineError, setPipelineError] = React.useState(null)
     const [pipelineDetail, setPipelineDetail] = React.useState(null)
     const [crewBrief, setCrewBrief] = React.useState(null)
+    const [teamContext, setTeamContext] = React.useState(null)
+    const [teamReport, setTeamReport] = React.useState(null)
     const [autoRefresh, setAutoRefresh] = React.useState(true)
     const [view, setView] = React.useState('trade')
     const [limitsBusy, setLimitsBusy] = React.useState(false)
@@ -71,23 +86,42 @@ define('pages/TradePage', [
     const detailSeq = React.useRef(0)
     const crewSeq = React.useRef(0)
     const [cancelling, setCancelling] = React.useState(null)
+    const [workspacePipeline, setWorkspacePipeline] = React.useState('')
+    const [orderError, setOrderError] = React.useState(null)
+    const [pilotBusy, setPilotBusy] = React.useState(false)
+    const [pilotError, setPilotError] = React.useState(null)
+    const [modeError, setModeError] = React.useState(null)
+    const [teamDraftReport, setTeamDraftReport] = React.useState(null)
+    const [brokerPaperBusy, setBrokerPaperBusy] = React.useState(false)
+    const brokerPaperPending = React.useRef(false)
+    const brokerPaperRequestIds = React.useRef(new Map())
+    const collaborationStarts = React.useRef(new Set())
+    const modeTransition = React.useRef({ pending: false, generation: 0 })
+    const currentSnapshot = React.useRef(state.data)
+    const modeGeneration = modeTransition.current.generation
 
     React.useEffect(() => () => {
       alive.current = false
     }, [])
 
-    const load = React.useCallback(async (quiet) => {
+    const load = React.useCallback(async (quiet, scoped = false) => {
       // Only the newest snapshot may paint. A slow poll from before a mode
       // switch must not overwrite the fresh state with a stale one.
       const seq = ++loadSeq.current
       if (!quiet) setState((prev) => ({ ...prev, loading: true }))
       try {
         const data = await api('/snapshot')
-        if (alive.current && seq === loadSeq.current) setState({ loading: false, data, error: null })
+        if (alive.current && seq === loadSeq.current) {
+          currentSnapshot.current = data
+          setState({ loading: false, data, error: null })
+        }
       } catch (error) {
-        if (alive.current && seq === loadSeq.current) setState((prev) => ({ ...prev, loading: false, error: error.message }))
+        if (alive.current && seq === loadSeq.current) setState((prev) => ({ ...prev, loading: false, error: scoped ? prev.error : error.message }))
+        if (scoped) throw error
       }
     }, [])
+
+    const refreshCollaboration = React.useCallback(() => load(true, true), [load])
 
     const loadDetail = React.useCallback(async (id, quiet = false) => {
       const seq = ++detailSeq.current
@@ -211,24 +245,133 @@ define('pages/TradePage', [
       }
     }
 
-    const cancelOrder = async (orderId) => {
-      if (cancelling) return
-      setCancelling(orderId)
-      setPipelineError(null)
+    const currentAccount = () => !modeTransition.current.pending && modeGeneration === modeTransition.current.generation
+      && state.data?.mode === currentSnapshot.current?.mode ? currentSnapshot.current : null
+
+    const startCollaboration = async (pipeline) => {
+      const current = currentAccount()
+      const entries = current?.teamCollaboration || {}
+      const collaboration = Object.hasOwn(entries, pipeline) ? entries[pipeline] : null
+      if (collaboration?.available !== true || collaboration.run?.state === 'running' || collaborationStarts.current.has(pipeline)) {
+        throw new Error('该管线的协作状态已变化，请刷新后重新确认。')
+      }
+      collaborationStarts.current.add(pipeline)
       try {
         await api('/action', {
           method: 'POST',
-          body: JSON.stringify({ action: 'order-cancel', orderId }),
+          headers: operatorHeaders,
+          body: JSON.stringify({ action: 'team-collaboration-start', pipeline, mode: current.mode, confirm: 'START_READONLY_COLLABORATION' }),
+        })
+        try {
+          await refreshCollaboration()
+          return {}
+        } catch (error) {
+          return { refreshError: error.message }
+        }
+      } finally {
+        collaborationStarts.current.delete(pipeline)
+      }
+    }
+
+    const cancelOrder = async (orderId) => {
+      const current = currentAccount()
+      const mode = current?.mode
+      if (!mode || modeBusy || brokerPaperPending.current || cancelling !== null || (mode === 'live' && !current.channels.credentials)
+        || (mode === 'broker-paper' && current.brokerPaperReadOnly)) return
+      const brokerOperator = canOperateBrokerPaper(current)
+      if (brokerOperator !== canOperateBrokerPaper(state.data)) return
+      if (brokerOperator) {
+        const row = current.orders?.rows?.find(item => item.id === orderId && item.ours && item.cancelable)
+        if (!row || !window.confirm(`撤销长桥模拟委托 ${orderId}（${row.symbol}）？仅影响长桥模拟账户。`)) return
+        brokerPaperPending.current = true
+      }
+      setCancelling(orderId)
+      setOrderError(null)
+      try {
+        await api('/action', {
+          method: 'POST',
+          ...(brokerOperator ? { headers: operatorHeaders } : {}),
+          body: JSON.stringify({ action: 'order-cancel', orderId, ...(brokerOperator ? { confirm: 'CANCEL_BROKER_PAPER' } : {}) }),
         })
         await load(true)
       } catch (error) {
-        setState((prev) => ({ ...prev, error: error.message }))
+        if (alive.current) setOrderError({ mode, message: error.message })
       } finally {
+        if (brokerOperator) brokerPaperPending.current = false
         if (alive.current) setCancelling(null)
       }
     }
 
+    const replaceBrokerPaperOrder = async (order, price) => {
+      const current = currentAccount()
+      const row = current?.orders?.rows?.find(item => item.id === order.id && item.replaceable === true && item.price === order.price && item.symbol === order.symbol && item.side === order.side)
+      if (!canOperateBrokerPaper(current) || !row || brokerPaperPending.current || cancelling !== null) throw new Error('委托状态已变化，请重新查看委托。')
+      if (!Number.isFinite(price) || price <= 0 || (row.side === 'Sell' ? price <= row.price : price >= row.price)) throw new Error('只能将未成交限价单改为更保守的价格。')
+      brokerPaperPending.current = true
+      setBrokerPaperBusy(true)
+      try {
+        return await api('/action', {method:'POST',headers:operatorHeaders,body:JSON.stringify({action:'broker-paper-order-replace',orderId:row.id,price,confirm:'REPLACE_BROKER_PAPER'})})
+      } finally {
+        try { await load(true) }
+        finally {
+          brokerPaperPending.current = false
+          if (alive.current) setBrokerPaperBusy(false)
+        }
+      }
+    }
+
+    const runBrokerPaperAction = async (action, body) => {
+      const current = currentAccount()
+      const local = action.startsWith('local-paper-')
+      const localConfirm = { 'local-paper-propose':'PROPOSE_LOCAL_PAPER', 'local-paper-review':'REVIEW_LOCAL_PAPER', 'local-paper-execute':'EXECUTE_LOCAL_PAPER' }
+      const confirm = local ? localConfirm[action] : brokerPaperConfirm[action]
+      if (!(local ? current?.mode === 'paper' && current.localPaperOperator === true : canOperateBrokerPaper(current)) || brokerPaperPending.current || cancelling !== null || !confirm) return null
+      const propose = action.endsWith('-propose')
+      const list = local ? current.localPaperOperatorPipelines : current.brokerPaperPipelines
+      const tickets = local ? current.localPaperOperatorTickets : current.brokerPaperOperatorTickets
+      const eligible = propose
+        ? list?.some(row => row.id === body.pipeline && row.symbols?.includes(body.symbol))
+        : tickets?.some(row => row.id === body.ticketId && row.status === (local ? action === 'local-paper-review' ? 'proposed' : 'approved' : brokerPaperTicketState[action]) &&
+          (!local || row.pipeline === body.pipeline) && (action !== 'broker-paper-preflight' || (row.preflightAvailable === true && row.pipeline === body.pipeline)))
+      if (!eligible) throw new Error('管线、标的或票据状态已变化，请刷新后重新确认。')
+
+      brokerPaperPending.current = true
+      setBrokerPaperBusy(true)
+      try {
+        // Keep the same id for an unacknowledged proposal, even if the user leaves this tab.
+        let clientRequestId
+        const fingerprint = propose ? JSON.stringify([action, body]) : null
+        if (propose) {
+          const ids = brokerPaperRequestIds.current
+          clientRequestId = ids.get(fingerprint) || newBrokerPaperRequestId()
+          ids.set(fingerprint, clientRequestId)
+        }
+        const result = await api('/action', {
+          method: 'POST',
+          headers: operatorHeaders,
+          body: JSON.stringify({ action, ...body, ...(propose ? { clientRequestId } : {}), confirm }),
+        })
+        if (propose && result?.ticketId) brokerPaperRequestIds.current.delete(fingerprint)
+        if (action !== 'broker-paper-preflight') await load(true)
+        return result
+      } catch (error) {
+        // An interrupted write may already have reached the server. Never auto-retry.
+        if (action !== 'broker-paper-preflight') await load(true)
+        throw error
+      } finally {
+        brokerPaperPending.current = false
+        if (alive.current) setBrokerPaperBusy(false)
+      }
+    }
+
+    const askClosePosition = (row) => {
+      if (state.data?.mode !== 'paper' || modeBusy) return
+      setCloseError(null)
+      setCloseTarget({ symbol: row.symbol, quantity: row.quantity })
+    }
+
     const confirmClosePosition = async (target) => {
+      if (state.data?.mode !== 'paper' || modeBusy || closeBusy) return
       setCloseBusy(true)
       setCloseError(null)
       try {
@@ -276,10 +419,54 @@ define('pages/TradePage', [
           await load(true)
           await loadDetail(id)
         }
+        return result
       } catch (error) {
         setPipelineError(error.message)
+        return null
       } finally {
         if (alive.current) setPipelineBusy(false)
+      }
+    }
+
+    const runPilotAction = async (name, body) => {
+      const paperAction = name.startsWith('team-paper-')
+      const resumeAction = name === 'team-cycle-resume'
+      const draftAction = name === TEAM_DRAFT_PREVIEW || name === TEAM_DRAFT_SAVE
+      const operatorAction = paperAction || operatorPilotActions.has(name)
+      if (state.data?.mode !== 'paper' || modeBusy || pilotBusy || (paperAction && !state.data.teamPaperOperator)
+        || (resumeAction && state.data.teamPaperOperator !== true) || (draftAction && !canDraftPilot(state.data))) return null
+      setPilotBusy(true)
+      if (draftAction) setTeamDraftReport(null)
+      else setPilotError(null)
+      const draftReport = { pipeline: body.pipeline, action: name, request: body }
+      try {
+        const result = await api('/action', {
+          method: 'POST',
+          ...(operatorAction ? { headers: operatorHeaders } : {}),
+          body: JSON.stringify({ action: name, ...body }),
+        })
+        if (name.startsWith('team-cycle-')) setTeamContext(name === 'team-cycle-finish' ? null : result?.context || null)
+        if (name === 'team-pilot-pause') setTeamContext(null)
+        if (name === 'team-learn-report' || name.startsWith('team-experiment-') || name.startsWith('team-recovery-') || paperAction) {
+          setTeamReport({ pipeline: body.pipeline, fence: body.fence, action: name, result })
+        }
+        if (draftAction && alive.current) setTeamDraftReport({ ...draftReport, result })
+        if (name === 'team-pilot-activate' && alive.current) setTeamDraftReport(previous => previous?.pipeline === body.pipeline ? null : previous)
+        if (name !== TEAM_DRAFT_PREVIEW && (name === 'team-portfolio-approve' || name === 'team-recovery-apply' || paperAction || name.startsWith('team-cycle-') || name.startsWith('team-pilot-'))) {
+          await load(true)
+        }
+        return result
+      } catch (error) {
+        if (paperAction || resumeAction) await load(true)
+        if (alive.current) {
+          if (draftAction) {
+            const label = name === TEAM_DRAFT_PREVIEW ? '预览' : '保存'
+            setTeamDraftReport({ ...draftReport, error: `${label}试点配置失败：${error.message}` })
+          } else setPilotError(error.message)
+        }
+        return null
+      } finally {
+        if (alive.current) setPilotBusy(false)
       }
     }
 
@@ -460,33 +647,55 @@ define('pages/TradePage', [
       return () => { body.style.overflow = previous }
     }, [dialogOpen])
 
+    const choices = modeChoices(state.data)
+    const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy
+    const canSwitchMode = (next) => !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
+      && !!currentAccount() && next !== state.data.mode && choices.some(option => option.id === next && option.allowed)
+
     const switchMode = async (next, confirm) => {
+      if (!canSwitchMode(next)) {
+        if (next === 'live' && confirmOpen) setConfirmError(choices.find(option => option.id === next)?.reason || '当前无法切换到实盘。')
+        return
+      }
+      modeTransition.current = { pending: true, generation: modeGeneration + 1 }
       setModeBusy(true)
+      setModeError(null)
       setConfirmError(null)
       try {
         await api('/mode', { method: 'POST', body: JSON.stringify({ mode: next, confirm }) })
         setConfirmOpen(false)
+        setCloseTarget(null)
+        setOrderError(null)
+        setPilotError(null)
+        setTeamContext(null)
+        setTeamReport(null)
+        setTeamDraftReport(null)
+        // A failed reload must not expose controls backed by the previous account.
+        currentSnapshot.current = null
+        setState({ loading: true, data: null, error: null })
         await load(true)
       } catch (error) {
-        if (error.code === 'CONFIRM_REQUIRED' || error.code === 'LIVE_NOT_READY') setConfirmError(error.message)
-        else setState((prev) => ({ ...prev, error: error.message }))
+        if (next === 'live') setConfirmError(error.message)
+        else setModeError(error.message)
       } finally {
-        setModeBusy(false)
-        if (alive.current) setState((prev) => ({ ...prev }))
+        modeTransition.current.pending = false
+        if (alive.current) setModeBusy(false)
       }
     }
 
     const pick = (next) => {
+      if (!canSwitchMode(next)) return
       if (next === 'live') {
+        setModeError(null)
         setConfirmError(null)
         setConfirmOpen(true)
         return
       }
-      switchMode(next)
+      return switchMode(next)
     }
 
     const resetPaperLimits = async () => {
-      if (limitsBusy) return
+      if (limitsBusy || modeBusy || state.data?.mode !== 'paper') return
       const ok = globalThis.confirm?.('重置插件模拟盘今日的单笔/每日/管线计数？只影响本地 paper 账本，不会动长桥模拟盘或实盘。')
       if (ok === false) return
       setLimitsBusy(true)
@@ -513,7 +722,6 @@ define('pages/TradePage', [
     const live = data.mode === 'live'
     const brokerPaper = data.mode === 'broker-paper'
     const brokerLike = live || brokerPaper
-    const sourceTone = data.source.includes('CLI') || data.source.includes('长桥 OpenAPI') ? 'ok' : data.source.includes('腾讯') ? 'warn' : 'neutral'
     const limits = data.limits || {}
     const settings = { ...limits, ...(data.settings || {}) }
     const quota = dailyQuota(limits)
@@ -560,41 +768,68 @@ define('pages/TradePage', [
       if (tab?.focus) tab.focus()
     }
 
+    const openWorkspace = (pipeline = '') => {
+      setWorkspacePipeline(pipeline)
+      setView('workspace')
+      globalThis.document?.getElementById('lbt-tab-workspace')?.focus()
+    }
+
     const overviewProps = {
-      data, live, brokerPaper, brokerLike, sourceTone,
+      data, live, brokerPaper, brokerLike,
       quota, quotaFull, quotaHot, quotaText, settings, drift,
       perf, perfByCurrency, perfMixed, accountByCurrency,
       cashText, marketText, marketTotals, positionsCount, totalUnrealized,
-      pendingTickets, restingCount, guardCount, cancelling,
-      onCancelOrder: cancelOrder,
+      pendingTickets, restingCount, guardCount,
       onOpenPipeline: openPipeline,
       onCreatePipeline: openCreatePipeline,
-      setCloseTarget, setCloseError,
+    }
+    const workspaceProps = {
+      data, live, brokerPaper, brokerLike, pendingTickets, cancelling,
+      cancelDisabled: modeBusy || brokerPaperBusy || (live && !data.channels.credentials),
+      onCancelOrder: cancelOrder,
+      onReplaceOrder: canOperateBrokerPaper(state.data) ? async row => {
+        const raw = window.prompt(`${row.symbol} · 委托 ${row.id}\n当前限价 ${row.price}。仅支持更保守的价格（买单降价，卖单提价）。`, '')
+        if (raw == null || !raw.trim()) return
+        const price = Number(raw)
+        if (!Number.isFinite(price) || price <= 0 || (row.side === 'Sell' ? price <= row.price : price >= row.price)) {
+          window.alert('请输入有效且更保守的限价。')
+          return
+        }
+        if (!window.confirm(`确认将长桥模拟委托 ${row.id}（${row.symbol}）的限价从 ${row.price} 改为 ${price}？`)) return
+        try { await replaceBrokerPaperOrder(row, price) }
+        catch (err) { window.alert(`${err.message || '改价未确认'}。请先核对委托状态，不要直接重试。`) }
+      } : null,
+      brokerPaperBusy: modeBusy || brokerPaperBusy || cancelling !== null,
+      onBrokerPaperAction: runBrokerPaperAction,
+      onOpenOperationsView: destination => {
+        setView(destination)
+        globalThis.document?.getElementById(`lbt-tab-${destination}`)?.focus()
+      },
+      onPaperReadonlyProbe: pipeline => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ action: 'broker-paper-readonly-probe', pipeline, confirm: 'CHECK_PAPER_READONLY' }) }),
+      onKnowledgeAction: (action, body) => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) }),
+      onAgentPaperPairing: (action, body = {}) => {
+        if (!currentAccount()?.agentPaperPairingAvailable) throw new Error('模拟盘配对已关闭。')
+        return api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) })
+      },
+      closeDisabled: modeBusy || closeBusy,
+      onClosePosition: askClosePosition,
     }
 
-    const topBadges = [
-      h(Badge, { key: 'mode', tone: live ? 'danger' : 'neutral' }, live ? '实盘' : brokerPaper ? '长桥模拟' : '插件模拟'),
-      h(Badge, { key: 'source', tone: sourceTone, title: '行情来源' }, data.source),
-      h(Badge, { key: 'cli', tone: data.channels.cli ? 'ok' : 'neutral' }, data.channels.cli ? 'CLI 已登录' : 'CLI 未就绪'),
-      h(Badge, { key: 'cred', tone: data.channels.credentials ? 'ok' : 'neutral' }, data.channels.credentials ? 'OpenAPI 凭证' : '无 OpenAPI 凭证'),
-    ]
-
     const topActions = [
-      h(ModeSwitch, { key: 'mode', mode: data.mode, busy: modeBusy, onPick: pick }),
       data.mode === 'paper'
         ? h('button', {
             key: 'limits',
             type: 'button',
-            className: 'lbt-btn lbt-btn-sm',
+            className: 'lbt-btn',
             onClick: resetPaperLimits,
-            disabled: limitsBusy,
+            disabled: limitsBusy || modeBusy,
             title: '把插件模拟盘的当日/管线计数清零，便于继续测试；不影响长桥模拟盘和实盘。',
           }, limitsBusy ? '刷新中…' : t('panel.limits.reset', '刷新额度'))
         : null,
       h('button', {
         key: 'auto',
         type: 'button',
-        className: 'lbt-btn lbt-btn-sm',
+        className: 'lbt-btn',
         onClick: () => setAutoRefresh((value) => !value),
         title: autoRefresh ? `每 ${POLL_MS / 1000} 秒自动刷新，点一下暂停` : '暂停中，点一下恢复自动刷新',
         'aria-pressed': autoRefresh,
@@ -602,7 +837,7 @@ define('pages/TradePage', [
       h('button', {
         key: 'refresh',
         type: 'button',
-        className: 'lbt-btn',
+        className: 'lbt-btn lbt-topbar-refresh',
         onClick: () => load(),
         disabled: state.loading,
       }, state.loading ? t('panel.action.loading', '刷新中…') : t('panel.action.refresh', '刷新')),
@@ -611,14 +846,17 @@ define('pages/TradePage', [
     return h('div', { className: 'lbt-root' },
       h(Style, null),
       h('div', { className: 'lbt-page' },
-        h(TopBar, { badges: topBadges, actions: topActions }),
-        h(EnvLine, { mode: data.mode, live, brokerPaper, credentials: data.channels.credentials }),
+        h(TopBar, {
+          source: data.source,
+          actions: topActions,
+          modeSwitch: h(ModeSwitch, { mode: data.mode, choices, busy: modeBusy || accountBusy, onPick: pick }),
+          environment: h(EnvLine, { live, brokerPaper, brokerPaperReadOnly: data.brokerPaperReadOnly,
+            brokerPaperOperator: canOperateBrokerPaper(data), credentials: data.channels.credentials }),
+        }),
         h(StatusBanners, {
-          mode: data.mode,
           live,
-          brokerPaper,
           credentials: data.channels.credentials,
-          error: state.error,
+          error: modeError || state.error,
           quotaFull,
           quotaHot,
           quotaText,
@@ -627,8 +865,10 @@ define('pages/TradePage', [
 
         view === 'trade'
           ? h(ViewPanel, { view: 'trade' },
-              h(OverviewView, { p: overviewProps, onManagePipelines: () => setView('pipelines') }),
+              h(OverviewView, { p: overviewProps, onManagePipelines: () => setView('pipelines'), onWorkspace: () => openWorkspace() }),
               h(Footer, { generatedAt: data.generatedAt, autoRefresh }))
+          : view === 'knowledge'
+            ? h(ViewPanel, { view: 'knowledge' }, h(knowledge.KnowledgeWorkspace, { onAction: workspaceProps.onKnowledgeAction }))
           : view === 'settings'
             ? h(ViewPanel, { view: 'settings' },
                 h(SettingsPage, {
@@ -650,8 +890,8 @@ define('pages/TradePage', [
                     onToggle: togglePipeline,
                     onRemove: askRemovePipeline,
                   }))
-              : h(ViewPanel, { view: 'crews' },
-                  h(CrewsManage, {
+              : view === 'crews'
+                ? h(ViewPanel, { view: 'crews' }, h(CrewsManage, {
                     data,
                     busy: pipelineBusy,
                     error: pipelineError,
@@ -662,6 +902,37 @@ define('pages/TradePage', [
                     onClose: askCloseCrew,
                     onRemove: askRemoveCrew,
                     onDetail: openCrewDetail,
+                    onWorkspace: openWorkspace,
+                  }))
+                : h(ViewPanel, { view: 'workspace' }, h(WorkspacePage, {
+                    p: workspaceProps,
+                    orderError: orderError?.mode === data.mode ? orderError.message : null,
+                    collaboration: { autoRefresh, disabled: modeBusy, onStart: startCollaboration, onRefresh: refreshCollaboration },
+                    pilot: {
+                      busy: pilotBusy || modeBusy, error: pilotError,
+                      selectedPipeline: workspacePipeline, onSelectPipeline: setWorkspacePipeline,
+                      teamContext, teamReport, teamDraftReport,
+                      onPilotActivate: row => {
+                        if (window.confirm(`激活 ${row.pipeline} 本地模拟盘试点？不包含券商或实盘权限。配置摘要：${row.digest}`)) {
+                          runPilotAction('team-pilot-activate', { pipeline: row.pipeline, digest: row.digest, confirm: 'ACTIVATE_PAPER' })
+                        }
+                      },
+                      onPortfolioApprove: row => {
+                        if (window.confirm(`批准受管本地模拟盘共享额度？\n${JSON.stringify(row.policy, null, 2)}`)) {
+                          runPilotAction('team-portfolio-approve', { digest: row.policy.digest, confirm: 'APPROVE_LOCAL_PAPER_PORTFOLIO' })
+                        }
+                      },
+                      onTeamReport: (action, row, extra = {}) => runPilotAction(action, { pipeline: row.pipeline, ...extra }),
+                      onCycle: (name, row) => {
+                        const body = { pipeline: row.pipeline, digest: row.digest, fence: row.cycle?.fence }
+                        if (name === 'resume') {
+                          if (!window.confirm(`恢复 ${row.pipeline} 的本时隙？旧票据将失效，额度不变。仅限本地模拟盘。`)) return
+                          body.confirm = 'RESUME_EMPTY_PAPER_CYCLE'
+                        }
+                        return runPilotAction(`team-cycle-${name}`, body)
+                      },
+                      onPilotPause: row => runPilotAction('team-pilot-pause', { pipeline: row.pipeline }),
+                    },
                   })),
 
         crewDetail
@@ -716,6 +987,7 @@ define('pages/TradePage', [
           : null,
         pipelineDialog?.kind === 'detail'
           ? h(PipelineDetailModal, {
+              onPolicyAction: (action, body) => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) }),
               detail: pipelineDetail,
               busy: pipelineBusy,
               error: pipelineError || pipelineDetail?.error,

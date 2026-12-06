@@ -8,6 +8,8 @@
     "sidebar.label": "Trading",
     "views": "Panel views",
     "view.trade": "Trading",
+    "view.workspace": "Workspace",
+    "workspace.open": "Open workspace",
     "view.pipelines": "Pipelines",
     "view.crews": "Teams",
     "view.settings": "Settings",

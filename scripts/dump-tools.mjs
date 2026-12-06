@@ -18,7 +18,7 @@ export async function collectTools() {
   process.env.DSH_INSTALL_DIR = join(root, 'stub', 'install')
 
   const entry = new URL('../index.js', import.meta.url)
-  const mod = await import(pathToFileURL(entry.pathname.replace(/^\//, '')).href)
+  const mod = await import(entry.href)
 
   const registered = []
   const disposers = []

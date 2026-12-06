@@ -13,7 +13,7 @@ function reader(overrides = {}) {
     cliPositions: () => [],
     cliAssets: () => ({}),
     brokerPaperAccount: async () => ({ trade: {} }),
-    brokerPaperPositions: async () => [],
+    readTradePositions: async () => [],
     withTimeout,
     num,
     ...overrides,
@@ -32,7 +32,7 @@ s.test('broker-paper maps balances and positions sequentially', async () => {
   }
   const read = reader({
     brokerPaperAccount: async () => ({ trade }),
-    brokerPaperPositions: async () => [{ symbol: '700.HK', quantity: 100 }],
+    readTradePositions: async () => [{ symbol: '700.HK', quantity: 100 }],
   })
   const { liveAccount, brokerTrade } = await read('broker-paper')
   assert.equal(liveAccount.managed, true)
@@ -46,7 +46,7 @@ s.test('broker-paper failures append notes instead of blanking the book', async 
   const trade = { accountBalance: async () => { throw new Error('balance down') } }
   const read = reader({
     brokerPaperAccount: async () => ({ trade }),
-    brokerPaperPositions: async () => { throw new Error('positions down') },
+    readTradePositions: async () => { throw new Error('positions down') },
   })
   const { liveAccount } = await read('broker-paper')
   assert.equal(liveAccount.note, '长桥模拟余额读取失败：balance down；长桥模拟持仓读取失败：positions down')
@@ -78,6 +78,23 @@ s.test('live without CLI explains the missing path and keeps the first note', as
   const failing = await read('live', { cli: true })
   assert.equal(failing.liveAccount.note, '读 CLI 持仓失败：boom')
   assert.equal(failing.liveAccount.managed, true)
+})
+
+s.test('live OpenAPI balances and positions use the same trade without mixing in a CLI account', async () => {
+  const trade = { accountBalance: async () => [] }
+  const read = reader({
+    cliPositions: () => assert.fail('must not use CLI'),
+    cliAssets: () => assert.fail('must not use CLI'),
+    readTradePositions: async (context, label) => {
+      assert.equal(context, trade)
+      assert.equal(label, '实盘')
+      return [{ symbol: '700.HK', quantity: 1 }]
+    },
+  })
+  const result = await read('live', { credentials: true, cli: true, trade: () => trade })
+  assert.equal(result.brokerTrade, trade)
+  assert.equal(result.liveAccount.note, null)
+  assert.deepEqual(result.liveAccount.positions, [{ symbol: '700.HK', quantity: 1 }])
 })
 
 await s.run()

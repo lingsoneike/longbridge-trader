@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { suite } from './_harness.mjs'
 import { createExecContext } from '../../lib/exec-context.js'
+import { quoteAgeMs } from '../../lib/feed.js'
 
+const fixedNow = 1_700_000_000_000
 const quote700 = { lastDone: 412.4, at: 1 }
 const ok = (over = {}) => ({
   cliQuoteMap: () => ({ '700.HK': quote700 }),
@@ -18,7 +20,7 @@ const ok = (over = {}) => ({
   reducesRisk: (fields, { mode, liveHeld }) => ({ fields, mode, liveHeld }),
   settings: { maxQuoteAgeMs: 60000 },
   num: (value) => Number(value),
-  now: () => 1_700_000_000_000,
+  now: () => fixedNow,
   ...over,
 })
 
@@ -75,6 +77,101 @@ s.test('without a CLI quote the broker quote is used, then the public feed', asy
   )
   const out2 = await paper({ pending, mode: 'paper', liveLike: false, brokerVenue: false, brokerPaperResolved: null, creds: null, ticketId: 'T1' })
   assert.equal(out2.livePrice, 414)
+})
+
+const pilotArgs = {
+  pending, mode: 'paper', liveLike: false, brokerVenue: false, brokerPaperResolved: null,
+  creds: { kind: 'live' }, ticketId: 'T1', pilotMaxMarketDataAgeMs: 1000,
+}
+const atAge = (age, lastDone = 413) => ({ lastDone, timestamp: fixedNow - age })
+const for700 = (quote) => ({ '700.HK': quote })
+const teamQuoteError = (error) => error.code === 'TEAM_QUOTE' && error.definitive === true && error.message.startsWith('[TEAM_QUOTE]')
+
+s.test('pilot rejects fetch-only CLI, keeps SDK at the team age boundary and budgets using that quote', async () => {
+  const sdkQuote = { lastDone: 413, timestamp: new Date(fixedNow - 1000) }
+  const calls = []
+  const prepare = createExecContext(ok({
+    quoteAgeMs,
+    cliQuoteMap: () => for700({ ...atAge(0, 412.4), quotedAtSource: 'fetch' }),
+    fetchQuotes: async (creds, symbols) => { calls.push([creds, symbols]); return for700(sdkQuote) },
+    publicQuoteMap: async () => { calls.push('public'); return for700(atAge(0, 414)) },
+    poolAllowance: (role, symbol, mode, priceMap, ticketId) => {
+      assert.deepEqual({ role, symbol, mode, priceMap, ticketId }, { role: 'long', symbol: '700.HK', mode: 'paper', priceMap: for700(sdkQuote), ticketId: 'T1' })
+      return { available: 1000, currency: 'HKD' }
+    },
+  }))
+  const out = await prepare(pilotArgs)
+  assert.equal(out.quote, sdkQuote)
+  assert.equal(out.livePrice, 413)
+  assert.deepEqual(calls, [[pilotArgs.creds, ['700.HK']]])
+})
+
+s.test('pilot can use a genuinely fresh public quote if SDK is stale, unavailable, or not configured', async () => {
+  const publicQuote = { lastDone: 414, quotedAt: new Date(fixedNow - 500).toISOString(), quotedAtSource: 'exchange', source: 'public' }
+  for (const sdkResult of ['stale', 'error', 'no credentials']) {
+    const calls = []
+    const prepare = createExecContext(ok({
+      quoteAgeMs,
+      cliQuoteMap: () => for700({ lastDone: 412.4 }),
+      fetchQuotes: async () => {
+        calls.push('sdk')
+        if (sdkResult === 'error') throw new Error('offline fixture')
+        return for700(atAge(1001))
+      },
+      publicQuoteMap: async () => { calls.push('public'); return for700(publicQuote) },
+    }))
+    const noCredentials = sdkResult === 'no credentials'
+    const out = await prepare({ ...pilotArgs, creds: noCredentials ? null : pilotArgs.creds })
+    assert.equal(out.quote, publicQuote)
+    assert.deepEqual(calls, noCredentials ? ['public'] : ['sdk', 'public'])
+  }
+})
+
+s.test('pilot refuses unavailable or ineligible feeds before allowance, never using snapshot', async () => {
+  for (const publicQuote of [null, { lastDone: 414 }, atAge(15 * 60_000, 414), atAge(-121_000), atAge(0, 0), atAge(0, Infinity)]) {
+    let publicCalls = 0
+    let allowanceCalls = 0
+    const prepare = createExecContext(ok({
+      quoteAgeMs,
+      cliQuoteMap: () => for700({ ...atAge(0), quotedAtSource: 'fetch' }),
+      fetchQuotes: async () => for700({ lastDone: 413 }),
+      publicQuoteMap: async () => { publicCalls += 1; return for700(publicQuote) },
+      poolAllowance: () => { allowanceCalls += 1; return {} },
+    }))
+    await assert.rejects(() => prepare(pilotArgs), teamQuoteError)
+    assert.equal(publicCalls, 1)
+    assert.equal(allowanceCalls, 0)
+  }
+})
+
+s.test('pilot option leaves broker and live paths using their original quote policy', async () => {
+  const cliQuote = { ...atAge(0), quotedAtSource: 'fetch' }
+  const calls = []
+  const prepare = createExecContext(ok({
+    cliQuoteMap: () => for700(cliQuote),
+    fetchQuotes: async () => { calls.push('sdk'); return {} },
+    publicQuoteMap: async () => { calls.push('public'); return {} },
+  }))
+  for (const mode of ['broker-paper', 'live']) {
+    const out = await prepare({ ...pilotArgs, mode, liveLike: true, brokerVenue: mode === 'broker-paper' })
+    assert.equal(out.quote, cliQuote)
+  }
+  assert.deepEqual(calls, [])
+})
+
+s.test('broker paper preflight skips fetch-only CLI quotes and never falls back to public data', async () => {
+  const creds = { kind: 'paper' }
+  const args = { ...pilotArgs, mode: 'broker-paper', liveLike: true, brokerVenue: true, brokerPaperPreflight: true, creds }
+  let sdkQuote = atAge(60_001)
+  const prepare = createExecContext(ok({
+    quoteAgeMs,
+    cliQuoteMap: () => for700({ ...atAge(0), quotedAtSource: 'fetch' }),
+    fetchQuotes: async (resolved) => { assert.equal(resolved, creds); return for700(sdkQuote) },
+    publicQuoteMap: async () => assert.fail('broker preflight must not fall back to public data'),
+  }))
+  await assert.rejects(() => prepare(args), /^Error: \[STALE_QUOTE\]/)
+  sdkQuote = atAge(60_000)
+  assert.equal((await prepare(args)).quote, sdkQuote)
 })
 
 s.test('a stale live quote is refused even though the drift math would run', async () => {

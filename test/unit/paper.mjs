@@ -977,8 +977,9 @@ s.test('pipeline guard: adding across pipelines is refused, both immediate and r
 s.test('short: opening credits proceeds, freezes 50% margin and books fees', () => {
   const ledger = makeLedger(s.dir())
   const res = openShort(ledger, { pipeline: 'PL000001' })
-  const price = fillPrice('HK', 100, 'Sell', 99)
-  assert.equal(price, 100)
+  const price = 99.95 // 100 less 5 bps; 99.95 is itself a valid tick.
+  const openFee = fee('HK', 'Sell', 100, price).total
+  const margin = price * 100 * SHORT_MARGIN_RATIO
   assert.equal(res.order.avgFillPrice, price)
   assert.equal(res.order.effect, 'OpenShort')
   assert.equal(res.order.realizedPnl, 0)
@@ -988,15 +989,15 @@ s.test('short: opening credits proceeds, freezes 50% margin and books fees', () 
   const short = ledger.state.shorts['700.HK']
   assert.equal(short.quantity, 100)
   near(short.avgPrice, price)
-  near(short.margin, price * 100 * SHORT_MARGIN_RATIO)
-  near(short.feesPaid, 15.85)
+  near(short.margin, margin)
+  near(short.feesPaid, openFee)
   assert.equal(short.pool, 'short')
   assert.equal(short.book, 'paper')
-  near(ledger.state.cash.HKD, 1000000 + price * 100 - 15.85)
-  assert.equal(ledger.shortMarginOf('HKD'), 5000)
+  near(ledger.state.cash.HKD, 1000000 + price * 100 - openFee)
+  near(ledger.shortMarginOf('HKD'), margin)
   assert.equal(ledger.shortMarginOf('USD'), 0)
-  near(ledger.availableCash('HKD'), ledger.state.cash.HKD - 5000)
-  near(ledger.reservedCash('HKD'), 5000)
+  near(ledger.availableCash('HKD'), ledger.state.cash.HKD - margin)
+  near(ledger.reservedCash('HKD'), margin)
   assert.equal(ledger.shortPositions().length, 1)
   assert.equal(ledger.positions().length, 0)
   near(ledger.cashTotalIn('HKD').HKD, ledger.state.cash.HKD)
@@ -1046,7 +1047,7 @@ s.test('short: a cover releases margin and books realized net of the open fee sh
   assert.equal(cover.ok, true, cover.message)
   const coverFee = fee('HK', 'Buy', 40, coverPrice)
   const openFeeShare = (openFee * 40) / 100
-  const realized = (100 - coverPrice) * 40 - coverFee.total - openFeeShare
+  const realized = (opened.order.avgFillPrice - coverPrice) * 40 - coverFee.total - openFeeShare
   assert.equal(cover.order.avgFillPrice, coverPrice)
   assert.equal(cover.order.effect, 'CloseShort')
   near(cover.order.realizedPnl, realized)
@@ -1054,13 +1055,14 @@ s.test('short: a cover releases margin and books realized net of the open fee sh
   assert.equal(cover.order.pipeline, 'PL000001')
   const short = ledger.state.shorts['700.HK']
   assert.equal(short.quantity, 60)
-  near(short.margin, 3000)
+  const remainingMargin = opened.order.avgFillPrice * 60 * SHORT_MARGIN_RATIO
+  near(short.margin, remainingMargin)
   near(short.feesPaid, openFee - openFeeShare)
   // Snapshot the remaining open-fee share: the ledger mutates this live object.
   const remainingFeeShare = short.feesPaid
   near(ledger.state.cash.HKD, cashAfterOpen - coverPrice * 40 - coverFee.total)
   near(ledger.state.realized.short, realized)
-  near(ledger.availableCash('HKD'), ledger.state.cash.HKD - 3000)
+  near(ledger.availableCash('HKD'), ledger.state.cash.HKD - remainingMargin)
 
   // Cover the rest: the short disappears and its margin is fully released.
   const cashBeforeSecond = ledger.state.cash.HKD
@@ -1078,7 +1080,7 @@ s.test('short: a cover releases margin and books realized net of the open fee sh
   })
   assert.equal(second.ok, true, second.message)
   const secondFee = fee('HK', 'Buy', 60, restPrice)
-  const secondRealized = (100 - restPrice) * 60 - secondFee.total - remainingFeeShare
+  const secondRealized = (opened.order.avgFillPrice - restPrice) * 60 - secondFee.total - remainingFeeShare
   near(second.order.realizedPnl, secondRealized)
   assert.deepEqual(ledger.state.shorts, {})
   assert.equal(ledger.shortPositions().length, 0)
@@ -1158,9 +1160,9 @@ s.test('short: adding to a short averages the entry price and accumulates fees',
   const addFee = fee('HK', 'Sell', 100, price)
   const short = ledger.state.shorts['700.HK']
   assert.equal(short.quantity, 200)
-  near(short.avgPrice, (100 * 100 + price * 100) / 200)
-  near(short.margin, 5000 + (price * 100) / 2)
-  near(short.feesPaid, 15.85 + addFee.total)
+  near(short.avgPrice, (opened.order.avgFillPrice * 100 + price * 100) / 200)
+  near(short.margin, (opened.order.avgFillPrice + price) * 100 * SHORT_MARGIN_RATIO)
+  near(short.feesPaid, opened.order.fees.total + addFee.total)
   near(ledger.state.cash.HKD, cashAfterOpen + price * 100 - addFee.total)
   assert.equal(add.order.effect, 'OpenShort')
 })
@@ -1450,8 +1452,8 @@ s.test('sweep: a resting buy against an open short closes it instead of opening 
   assert.equal(touched.length, 1)
   const coverPrice = fillPrice('HK', 95, 'Buy', 95)
   const coverFee = fee('HK', 'Buy', 40, coverPrice)
-  const openFeeShare = (15.85 * 40) / 100
-  const realized = (100 - coverPrice) * 40 - coverFee.total - openFeeShare
+  const openFeeShare = (opened.order.fees.total * 40) / 100
+  const realized = (opened.order.avgFillPrice - coverPrice) * 40 - coverFee.total - openFeeShare
   assert.equal(order.effect, 'CloseShort')
   assert.equal(order.status, 'Filled')
   assert.equal(order.filledQuantity, 40)
@@ -1461,8 +1463,8 @@ s.test('sweep: a resting buy against an open short closes it instead of opening 
   near(order.realizedByPipeline.PL000001, realized)
   const short = ledger.state.shorts['700.HK']
   assert.equal(short.quantity, 60)
-  near(short.margin, 3000)
-  near(short.feesPaid, 15.85 - openFeeShare)
+  near(short.margin, opened.order.avgFillPrice * 60 * SHORT_MARGIN_RATIO)
+  near(short.feesPaid, opened.order.fees.total - openFeeShare)
   near(ledger.state.cash.HKD, cashAfterOpen - coverPrice * 40 - coverFee.total)
   near(ledger.state.realized.short, realized)
   assert.equal(ledger.state.positions['700.HK'], undefined)
@@ -1859,9 +1861,9 @@ s.test('applySplit: scales shorts and resting orders, keeping filled money uncha
   assert.equal(res.adjustment.ordersRescaled, 1)
   const short = ledger.state.shorts['700.HK']
   assert.equal(short.quantity, 200)
-  near(short.avgPrice, 50)
+  near(short.avgPrice, opened.order.avgFillPrice / 2)
   assert.equal(short.lastPrice, 50)
-  near(short.margin, 5000)
+  near(short.margin, opened.order.avgFillPrice * 100 * SHORT_MARGIN_RATIO)
   assert.equal(short.adjustedAt, NOW.toISOString())
   assert.equal(order.quantity, 200)
   assert.equal(order.limitPrice, 200)
@@ -1876,7 +1878,7 @@ s.test('applySplit: scales shorts and resting orders, keeping filled money uncha
   assert.equal(reverse.ok, true, reverse.message)
   const consolidated = ledger.state.shorts['700.HK']
   assert.equal(consolidated.quantity, 100)
-  near(consolidated.avgPrice, 100)
+  near(consolidated.avgPrice, opened.order.avgFillPrice)
   assert.equal(consolidated.lastPrice, 100)
   assert.equal(order.quantity, 100)
   assert.equal(order.limitPrice, 400)

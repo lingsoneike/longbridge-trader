@@ -31,6 +31,10 @@ is a separate failure domain; none is a substitute for the others.
 `lb_cancel_order` in any non-paper mode with `[PAPER_ONLY]`. The environment variable can
 only turn it on, never off. `toolExposure` and `toolsets` reduce the registered surface
 (`full`, `read-only`, `custom`); a hidden tool is not registered at all.
+With explicit `paperOnly: true`, `allowBrokerPaperReadOnly: true` can additionally expose the
+broker paper account in the authenticated panel. This requires a separate `lb_papertrading`
+credential (never a live/CLI credential), does not enable any broker submission or cancellation,
+and leaves `live` locked. The plugin still starts in local `paper`.
 
 ## Tickets and confirmations
 

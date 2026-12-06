@@ -20,10 +20,11 @@ writeFileSync(join(stubDir, 'index.js'), 'export function defineTool(options) { 
 process.env.DSH_INSTALL_DIR = join(root, 'stub', 'install')
 
 const entry = new URL('../../index.js', import.meta.url)
-const mod = await import(pathToFileURL(entry.pathname.replace(/^\//, '')).href)
+const mod = await import(entry.href)
 
 /** Mutable admission switch: flipping it simulates the Host losing its auth service. */
-export const gate = { admitted: true, crossOrigin: null }
+export const gate = { admitted: true, crossOrigin: null, browser: true }
+const browserPeer = {}, apiPeer = {}
 
 export function home() {
   return root
@@ -61,7 +62,7 @@ export async function boot(config = {}) {
     get(name) {
       if (name === 'connection') {
         if (!gate.admitted) return undefined
-        return { requestRejection: () => undefined }
+        return { requestRejection: () => undefined, browserPeer, admit: () => ({ peer: gate.browser ? browserPeer : apiPeer }) }
       }
       if (name === 'webServer') {
         return {
@@ -106,6 +107,7 @@ export async function boot(config = {}) {
   /** One request through the real socket, with the browser-ish headers the panel sends. */
   async function call(path, { method = 'GET', body, headers = {}, raw = false } = {}) {
     const init = { method, headers: { origin: base, host: new URL(base).host, ...headers } }
+    for (const key of Object.keys(init.headers)) if (init.headers[key] === undefined) delete init.headers[key]
     if (body !== undefined) {
       init.body = raw ? body : typeof body === 'string' ? body : JSON.stringify(body)
       if (!('content-type' in init.headers)) init.headers['content-type'] = 'application/json'

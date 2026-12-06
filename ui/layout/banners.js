@@ -1,11 +1,9 @@
 // banners — 状态提示区。
-// 以前四种模式说明各占一条横幅，首次进来正文被推到很下面；现在常驻的
-// 「这是什么账户」收成一行环境条，只有真需要行动（额度用满、实盘缺凭证、
-// 请求失败）才升级成横幅。
+// 账户说明在页头；只有需要注意的状态（额度告警、实盘缺凭证、请求失败）才单独显示横幅。
 define('layout/banners', ['core/locale'], (locale) => {
   const { t } = locale
 
-  function StatusBanners({ mode, live, brokerPaper, credentials, error, quotaFull, quotaHot, quotaText }) {
+  function StatusBanners({ live, credentials, error, quotaFull, quotaHot, quotaText }) {
     const banners = []
 
     if (error) {
@@ -26,20 +24,22 @@ define('layout/banners', ['core/locale'], (locale) => {
     return h('div', { className: 'lbt-banners' }, banners)
   }
 
-  /** 常驻的一行环境说明，不占横幅位置。 */
-  function EnvLine({ mode, live, brokerPaper, credentials }) {
+  function EnvLine({ live, brokerPaper, brokerPaperReadOnly, brokerPaperOperator, credentials }) {
     if (live) {
-      return h('p', { className: `lbt-envline lbt-envline-live${credentials ? '' : ' lbt-envline-warn'}` },
-        credentials ? '实盘模式：显示真实券商账户，下单仍要过票据审核与确认。' : '实盘模式（无凭证）：只读展示，下单会被拦下。')
+      return h('p', { className: 'lbt-envline' },
+        credentials ? '订单发送至真实券商账户，仍需票据审核与确认。' : '当前只读，不会发送券商订单。')
     }
+    if (brokerPaper && brokerPaperReadOnly) return h('p', { className: 'lbt-envline' },
+      '长桥模拟盘只读：仅查看资产、持仓和委托，不支持下单、撤单或自动交易。')
+    if (brokerPaper && brokerPaperOperator) return h('p', { className: 'lbt-envline' },
+      '由长桥模拟账户撮合，不动用真实资金。人工限价委托请进入工作区；实盘已锁定。')
     if (brokerPaper) {
       return h('p', { className: 'lbt-envline' },
-        '长桥模拟盘：订单提交到长桥 paper 账户，不碰真实资金；插件不限额，券商侧仍按模拟账户规则撮合。面板只撤本插件提交的单，完整委托用 ',
+        '由长桥模拟账户撮合，不动用真实资金。面板仅可撤销本插件提交的订单，完整委托见 ',
         h('code', null, 'lb_orders'),
         '。')
     }
-    return h('p', { className: 'lbt-envline' },
-      '插件模拟盘：单笔 / 每日 / 池 / 管线 / 持仓数限额生效；测试时可点「刷新额度」清零当日计数。')
+    return h('p', { className: 'lbt-envline' }, '交易只记入插件本地账本，无需券商凭证；本地风控额度仍然生效。')
   }
 
   return { StatusBanners, EnvLine }

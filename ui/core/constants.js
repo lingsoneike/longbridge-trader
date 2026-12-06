@@ -11,6 +11,8 @@ define('core/constants', [], () => {
   const CREW_ROLE_LABEL = { research: '方向研究员', trader: '交易员', reviewer: '风控审核', runner: '执行与巡检' }
   const VIEWS = [
     ['trade', 'panel.view.trade', '交易总览'],
+    ['workspace', 'panel.view.workspace', '工作区'],
+    ['knowledge', 'panel.view.knowledge', '知识库'],
     ['pipelines', 'panel.view.pipelines', '管线管理'],
     ['crews', 'panel.view.crews', '团队管理'],
     ['settings', 'panel.view.settings', '设置'],
@@ -31,5 +33,10 @@ define('core/constants', [], () => {
   ]
 
 
-  return { PANEL_ID, BASE, POLL_MS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL, VIEWS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS, CAP_FIELDS }
+  const TEAM_DRAFT_PREVIEW = 'team-pilot-draft-preview'
+  const TEAM_DRAFT_SAVE = 'team-pilot-draft-save'
+  const canDraftPilot = data => data?.mode === 'paper' && data.teamPaperOperator === true
+  const canOperateBrokerPaper = data => data?.mode === 'broker-paper' && data.brokerPaperOperator === true && data.brokerPaperReadOnly !== true
+
+  return { PANEL_ID, BASE, POLL_MS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL, VIEWS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS, CAP_FIELDS, TEAM_DRAFT_PREVIEW, TEAM_DRAFT_SAVE, canDraftPilot, canOperateBrokerPaper }
 })

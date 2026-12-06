@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { suite } from './_harness.mjs'
-import { modeSwitchRefusal } from '../../lib/mode-switch.js'
+import { modeOptionsFor, modeSwitchRefusal } from '../../lib/mode-switch.js'
 
 const s = suite('mode-switch')
 
@@ -45,6 +45,24 @@ s.test('an aborted request wins over token checks', () => {
   const refusal = modeSwitchRefusal({ next: 'live', aborted: true })
   assert.equal(refusal.status, 499)
   assert.equal(refusal.code, 'CANCELLED')
+})
+
+s.test('paperOnly prevents either broker mode even with otherwise valid credentials', () => {
+  const paperOnly = { paperOnly: true, liveReady: true, paperTokenKind: 'paper', audienceKind: 'live' }
+  assert.deepEqual(modeOptionsFor(paperOnly).map(r => [r.mode, r.allowed, r.code]), [
+    ['paper', true, undefined], ['broker-paper', false, 'PAPER_ONLY'], ['live', false, 'PAPER_ONLY'],
+  ])
+  assert.equal(modeSwitchRefusal({ ...paperOnly, next: 'broker-paper' }).code, 'PAPER_ONLY')
+  assert.equal(modeSwitchRefusal({ ...paperOnly, next: 'live', confirm: 'LIVE' }).code, 'PAPER_ONLY')
+})
+
+s.test('availability reports the same prerequisite as a confirmed transition', () => {
+  const options = modeOptionsFor({ liveReady: false })
+  for (const option of options.filter(r => !r.allowed)) {
+    const refusal = modeSwitchRefusal({ liveReady: false, next: option.mode, confirm: 'LIVE' })
+    assert.equal(option.code, refusal.code)
+    assert.equal(option.reason, refusal.message)
+  }
 })
 
 await s.run()

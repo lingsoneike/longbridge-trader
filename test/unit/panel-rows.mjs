@@ -25,22 +25,30 @@ s.test('ticketRow keeps the panel fields and drops internals', () => {
     status: 'approved',
     expiresAt: '2026-11-29T12:00:00.000Z',
     book: null,
+    proposalMode: 'paper',
+    executionMode: 'paper',
     shadow: false,
     confidence: 0.82,
     confirmCode: null,
   })
 })
 
-s.test('ticketRow only mints a confirm code for live, approved, non-paper tickets', () => {
-  assert.equal(ticketRow(ticket, { mode: 'live', confirmCodeFor: () => 'SECRET' }).confirmCode, 'SECRET')
-  assert.equal(ticketRow(ticket, { mode: 'live' }).confirmCode, null)
-  assert.equal(ticketRow({ ...ticket, status: 'proposed' }, { mode: 'live', confirmCodeFor: () => 'SECRET' }).confirmCode, null)
-  assert.equal(ticketRow({ ...ticket, book: 'paper' }, { mode: 'live', confirmCodeFor: () => 'SECRET' }).confirmCode, null)
-  assert.equal(ticketRow({ ...ticket, book: 'broker-paper' }, { mode: 'live', confirmCodeFor: () => 'SECRET' }).confirmCode, null)
+s.test('confirmation is issued only for approved tickets signed in live and routed to live', () => {
+  const live = { ...ticket, mode: 'live' }
+  const options = { mode: 'live', confirmCodeFor: () => 'SECRET' }
+  assert.equal(ticketRow(live, options).confirmCode, 'SECRET')
+  assert.equal(ticketRow(live, { mode: 'live' }).confirmCode, null)
+  const denied = { ...options, confirmCodeFor: () => assert.fail('must not call confirmCodeFor') }
+  for (const row of [ticket, { ...live, mode: 'broker-paper' }, { ...live, status: 'proposed' },
+    { ...live, book: 'paper' }, { ...live, book: 'broker-paper' }]) {
+    assert.equal(ticketRow(row, denied).confirmCode, null)
+  }
+  assert.equal(ticketRow({ ...live, book: 'broker-paper' }, denied).executionMode, 'broker-paper')
+  assert.deepEqual(ticketsView([ticket, { ...ticket, mode: 'broker-paper' }, live], options).map(row => row.proposalMode), ['live'])
 })
 
 s.test('paper book markers and missing confidence survive', () => {
-  assert.equal(ticketRow({ ...ticket, book: 'paper', evidence: null }, { mode: 'paper' }).shadow, true)
+  assert.equal(ticketRow({ ...ticket, mode: 'live', book: 'paper', evidence: null }, { mode: 'live' }).shadow, true)
   assert.equal(ticketRow({ ...ticket, book: 'paper', evidence: null }, { mode: 'paper' }).confidence, null)
   assert.deepEqual(ticketsView(null, { mode: 'paper' }), [])
 })

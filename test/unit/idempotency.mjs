@@ -63,7 +63,7 @@ s.test('entries expire after the ttl and a new claim starts fresh', () => {
   clock = 1600
   const out = idem.claim('req-1', 'b')
   if (!out.ok) throw new Error('expired key should be claimable')
-  if (idem.size() !== 0) throw new Error('expired entry should be pruned')
+  if (idem.size() !== 1) throw new Error('expired entry should be replaced by the new claim')
 })
 
 s.test('empty keys and empty remember inputs are ignored', () => {

@@ -13,7 +13,7 @@ define('views/overview/positions', ['core/locale', 'core/format', 'core/constant
   }
 
   function PositionsCard({ p }) {
-    const { data, live, brokerPaper, brokerLike, setCloseTarget, setCloseError } = p
+    const { data, live, brokerPaper, brokerLike, closeDisabled, onClosePosition } = p
     const rows = data.account.positions || []
 
     const brokerTable = h(Table, {
@@ -51,10 +51,8 @@ define('views/overview/positions', ['core/locale', 'core/format', 'core/constant
             h('button', {
               type: 'button',
               className: 'lbt-btn lbt-btn-sm',
-              onClick: () => {
-                setCloseError(null)
-                setCloseTarget({ symbol: row.symbol, quantity: row.quantity })
-              },
+              disabled: closeDisabled,
+              onClick: () => onClosePosition(row),
             }, t('panel.position.close', '平仓'))))),
       empty: data.account.note || '模拟盘没有持仓',
     })

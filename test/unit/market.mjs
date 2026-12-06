@@ -300,6 +300,9 @@ s.test('tickSize 美股/ A 股/非法输入', () => {
 s.test('roundToTick 按跳价四舍五入并保留正确小数位', () => {
   assert.equal(roundToTick('HK', 10.03), 10.02)
   assert.equal(roundToTick('HK', 10.019), 10.02)
+  assert.equal(roundToTick('HK', 0.257), 0.255)
+  assert.equal(roundToTick('HK', 88.9555), 88.95)
+  assert.equal(roundToTick('HK', 88.15), 88.15)
   assert.equal(roundToTick('US', 1.234), 1.23)
   assert.equal(roundToTick('US', 0.12345), 0.1235)
   assert.equal(roundToTick('CN', 10.006), 10.01)

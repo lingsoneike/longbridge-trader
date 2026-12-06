@@ -1,4 +1,4 @@
-// tabs — 四个视图的切换条。键盘左右/Home/End 在 tablist 内移动。
+// tabs — 交易面板的视图切换条。键盘左右/Home/End 在 tablist 内移动。
 define('layout/tabs', ['core/locale', 'core/constants'], (locale, constants) => {
   const { t } = locale
   const { VIEWS } = constants

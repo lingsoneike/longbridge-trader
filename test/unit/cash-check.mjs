@@ -56,4 +56,23 @@ s.test('a missing stored currency is a real gap, not a crash', () => {
   assert.equal(out.byCurrency[0].actual, 0)
 })
 
+s.test('nested historical fees reconcile both sides of the HKD round trip', () => {
+  const out = cashCheck({ initialCash: { HKD: 1_000_000 }, state: {
+    cash: { HKD: 999987.63 },
+    orders: [
+      { side: 'Buy', filledQuantity: 1, avgFillPrice: 87.05, commission: 3, fees: { total: 6.01 } },
+      { side: 'Sell', filledQuantity: 1, avgFillPrice: 86.70, commission: 3, fees: { total: 6.01 } },
+    ],
+  } })
+  assert.deepEqual(out, { ok: true, fills: 2, byCurrency: [{ currency: 'HKD', expected: 999987.63, actual: 999987.63, diff: 0 }] })
+})
+
+s.test('cumulative partial-fill fees take precedence, with commission-only fallback', () => {
+  const out = cashCheck({ initialCash, state: { cash: { HKD: 99890 }, orders: [
+    { side: 'Buy', filledQuantity: 2, filledNotional: 80, feesTotal: 7, fees: { total: 4 }, commission: 3 },
+    { side: 'Buy', filledQuantity: 1, filledNotional: 20, commission: 3 },
+  ] } })
+  assert.equal(out.ok, true)
+})
+
 await s.run()
