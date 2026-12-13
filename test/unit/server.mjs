@@ -179,6 +179,43 @@ s.test('registerApiRoutes: a registration failure disposes what was registered, 
 
 // --- auth gate ------------------------------------------------------------
 
+s.test('required routes never infer 0.3 ownership from headers or legacy checks', async () => {
+  const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const other = { ...owner }
+  const connection = { admit: () => ({ peer: owner }) }
+  const { handler, registered } = setup({ connection })
+  assert.ok(registered.every(route => route.auth === 'required'))
+  for (const peer of [undefined, null, {}, other, { ...owner, principal: { kind: 'guest' } }]) {
+    const res = new FakeRes()
+    await handler('snapshot')(makeReq({ headers: { 'x-longbridge-operator': '1' } }), res, peer)
+    assertError(res, 403, 'SESSION_REQUIRED')
+  }
+  connection.requestRejection = () => undefined
+  for (const result of [undefined, null, {}, { rejection: 401 }, { rejection: 403, peer: owner }]) {
+    connection.admit = () => result
+    const res = new FakeRes()
+    await handler('snapshot')(makeReq(), res, owner)
+    assertError(res, 403, 'SESSION_REQUIRED')
+  }
+})
+
+s.test('revocation during a snapshot suppresses account data; read admission is not operator proof', async () => {
+  const life = new AbortController()
+  const peer = { principal: { kind: 'owner' }, signal: life.signal }
+  const connection = { admit: () => ({ peer }), browserPeer: {} }
+  const { handler } = setup({ connection, api: {
+    snapshot: () => { life.abort(); return { cash: 'private' } },
+    action: (_, __, isOperator) => ({ operator: isOperator() }),
+  } })
+  const action = new FakeRes()
+  await handler('action')(post('action', { body: {}, headers: { 'x-longbridge-operator': '1' } }), action, peer)
+  assert.equal(parseBody(action).data.operator, false)
+  const res = new FakeRes()
+  await handler('snapshot')(makeReq(), res, peer)
+  assertError(res, 403, 'SESSION_REQUIRED')
+  assert.doesNotMatch(res.body, /private/)
+})
+
 s.test('guarded: a missing connection service fails closed with AUTH_UNAVAILABLE', async () => {
   const { handler, calls } = setup({ connection: false })
   const res = new FakeRes()

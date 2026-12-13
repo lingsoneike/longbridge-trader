@@ -71,4 +71,33 @@ s.test('an unknown view is refused in both formats', async () => {
   await assert.rejects(() => tool({ view: 'nope', format: 'json' }), /view 只能是/)
 })
 
+s.test('poll a burst in order, surface a truncated ring and never expose raw fields', async () => {
+  const rows = Array.from({ length: 9 }, (_, i) => ({ seq: i+4, at: new Date(NOW).toISOString(), tool: 'call_'+i, ok: true, secret:'private' }))
+  const tool = createObserveTool({ ...base(), audit:()=>({recent:rows.slice(-5)}), recentEvents: n=>rows.slice(-n) })
+  async function page(since) { return JSON.parse(await tool({view:'events',format:'json',since,limit:3})).data }
+  const first = await page(1)
+  assert.deepEqual(first.events.map(x=>x.seq), [4,5,6])
+  assert.equal(first.gap,true)
+  assert.equal(first.more,true)
+  assert.doesNotMatch(JSON.stringify(first),/private/)
+  const second = await page(first.nextCursor)
+  assert.deepEqual(second.events.map(x=>x.seq),[7,8,9])
+  assert.equal(second.gap,false)
+  assert.equal((await page(second.nextCursor)).more,false)
+  assert.equal((await page()).nextCursor,12)
+  assert.equal((await page(NOW)).nextCursor,6)
+  assert.deepEqual((await page(NOW+1)).events,[])
+  assert.match(await tool({view:'events',since:1,limit:3}),/缓存范围[\s\S]*since=6[\s\S]*call_0/)
+})
+
+s.test('teams require the locked simulator and a matching source',async()=>{
+  for(const [mode,locked] of [['live',true],['paper',false],['broker-paper',false]]) {
+    let calls=0
+    const tool=createObserveTool({...base(),effectiveMode:()=>mode,settings:{paperOnly:locked},teams:()=>{calls++}})
+    await assert.rejects(()=>tool({view:'teams'}),/锁定实盘/)
+    assert.equal(calls,0)
+  }
+  const mixed=createObserveTool({...base(),settings:{paperOnly:true},teams:()=>({mode:'broker-paper'})})
+  await assert.rejects(()=>mixed({view:'teams',format:'json'}),/尚未核实/)
+})
 await s.run()

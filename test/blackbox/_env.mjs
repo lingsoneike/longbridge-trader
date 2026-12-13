@@ -42,7 +42,7 @@ export function cleanup() {
  * Apply the plugin once and return the surface a Host would hold: registered
  * tools plus an HTTP endpoint that dispatches to the plugin's own handlers.
  */
-export async function boot(config = {}) {
+export async function boot(config = {}, { services = new Map(), events, desktopPeer } = {}) {
   const tools = new Map()
   const routes = new Map()
   const disposers = []
@@ -62,6 +62,8 @@ export async function boot(config = {}) {
     get(name) {
       if (name === 'connection') {
         if (!gate.admitted) return undefined
+        // DSH 0.3: a Desktop session has its own peer, not browserPeer.
+        if (desktopPeer) return { browserPeer, admit: () => ({ peer: desktopPeer }) }
         return { requestRejection: () => undefined, browserPeer, admit: () => ({ peer: gate.browser ? browserPeer : apiPeer }) }
       }
       if (name === 'webServer') {
@@ -74,7 +76,18 @@ export async function boot(config = {}) {
       }
       return null
     },
-    on() {},
+    inject(keys, apply) {
+      if (keys.every(key => services.has(key))) apply({
+        get: key => services.get(key),
+        effect: ctx.effect,
+      })
+    },
+    on(name, listener) {
+      if (events) {
+        events.on(name, listener)
+        disposers.push(() => events.off(name, listener))
+      }
+    },
   }
 
   const applied = mod.apply(ctx, {
@@ -95,7 +108,7 @@ export async function boot(config = {}) {
       return
     }
     try {
-      await route.handler(req, res)
+      await route.handler(req, res, gate.admitted ? desktopPeer : undefined)
     } catch (error) {
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' })
       if (!res.writableEnded) res.end(JSON.stringify({ ok: false, error: { code: 'HARNESS', message: String(error) } }))

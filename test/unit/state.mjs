@@ -215,7 +215,7 @@ s.test('loadState never restores a persisted signing key', () => {
 s.test('loadState counts dropped tickets and reports the shortfall', () => {
   const file = s.json('state.json', rawState({ tickets: [{ id: 'T000001' }] }))
   const { state, notes } = loadState(file, { now: NOW })
-  assert.deepEqual(notes, ['恢复了 0/1 张票据，其余已过期。'])
+  assert.deepEqual(notes, ['恢复了 0/1 张票据，其余已过期或签名失效。'])
   assert.deepEqual(state.tickets, [])
 })
 

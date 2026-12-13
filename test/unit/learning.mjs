@@ -254,7 +254,7 @@ s.test('evaluateLearning: a consistent losing sample sets the model on the holdo
   assert.equal(r.verdict, 'apply')
   assert.equal(r.samples, 30)
   assert.equal(r.at, NOW)
-  assert.deepEqual(r.train, { n: 21, brier: 0.808201 })
+  assert.deepEqual(r.train, { n: 21, before: 0.860256, brier: 0.808201 })
   assert.equal(r.holdout.n, 9)
   assert.deepEqual(r.holdout.before, { n: 9, wins: 0, hitRate: 0, brier: 0.860256 })
   assert.deepEqual(r.holdout.after, { n: 9, wins: 0, hitRate: 0, brier: 0.808201 })
@@ -306,7 +306,8 @@ s.test('applyModel: refuses an evaluation that did not pass the walk-forward gat
 
 s.test('applyModel: bumps the generation and records the full audit entry', () => {
   const state = defaultLearningState()
-  const evaluation = evaluateLearning(losingSamples(30), { now: NOW })
+  state.samples = losingSamples(30)
+  const evaluation = evaluateLearning(state.samples, { now: NOW })
   const r = applyModel(state, evaluation, { now: NOW, note: '  keep it  ' })
   assert.equal(r.ok, true)
   assert.equal(state.holdoutSeen.length, 9, 'the rows that judged this generation are consumed')
@@ -332,11 +333,16 @@ s.test('applyModel: bumps the generation and records the full audit entry', () =
 s.test('applyModel: notes are truncated to 200 chars and history is capped at 40', () => {
   const state = defaultLearningState()
   state.history = Array.from({ length: 39 }, (_, i) => ({ action: 'old', n: i }))
-  const evaluation = evaluateLearning(losingSamples(30))
+  state.samples = losingSamples(30)
+  const evaluation = evaluateLearning(state.samples)
   const r = applyModel(state, evaluation, { note: 'x'.repeat(250) })
   assert.equal(r.entry.note.length, 200)
   assert.equal(state.history.length, 40)
-  applyModel(state, evaluation)
+  assert.equal(applyModel(state, evaluation).code, 'STALE_EVALUATION')
+  assert.equal(state.generation, 1)
+  state.samples = losingSamples(60)
+  const second = evaluateLearning(state.samples, { current:state.model, consumedHoldout:state.holdoutSeen })
+  assert.equal(applyModel(state, second).ok, true)
   assert.equal(state.history.length, 40)
   assert.equal(state.history.at(-1).action, 'apply')
   assert.equal(state.generation, 2)
@@ -352,7 +358,8 @@ s.test('revertModel: nothing to revert on a fresh state', () => {
 
 s.test('revertModel: one apply can be reverted exactly once and restores the prior model', () => {
   const state = defaultLearningState()
-  applyModel(state, evaluateLearning(losingSamples(30)), { now: NOW })
+  state.samples = losingSamples(30)
+  applyModel(state, evaluateLearning(state.samples), { now: NOW })
   const r = revertModel(state, { now: NOW + 1000 })
   assert.equal(r.ok, true)
   assert.equal(state.generation, 2)
@@ -370,15 +377,19 @@ s.test('revertModel: one apply can be reverted exactly once and restores the pri
 
 s.test('revertModel: with two applies it reverts the latest one only', () => {
   const state = defaultLearningState()
-  const first = evaluateLearning(losingSamples(30))
-  const second = evaluateLearning(losingSamples(30), { current: cloneModel({ capSpan: 0.42 }) })
-  applyModel(state, first, { now: NOW })
-  applyModel(state, second, { now: NOW + 1 })
+  state.samples = losingSamples(30)
+  assert.equal(applyModel(state, evaluateLearning(state.samples), { now: NOW }).ok,true)
+  state.samples = losingSamples(60)
+  const second = evaluateLearning(state.samples, { current:state.model, consumedHoldout:state.holdoutSeen })
+  assert.equal(applyModel(state, second, { now: NOW + 1 }).ok,true)
   const r = revertModel(state, { now: NOW + 2 })
   assert.equal(r.ok, true)
   assert.equal(state.model.capSpan, 0.42, 'restores the model the second apply replaced')
   assert.equal(state.history.filter((e) => e.action === 'apply').length, 2)
   assert.equal(state.history.at(-1).action, 'revert')
+  assert.equal(revertModel(state).ok,true)
+  assert.equal(state.model.capSpan,0.45)
+  assert.equal(revertModel(state).code,'NOTHING_TO_REVERT')
 })
 
 // ------------------------------------------------------------- normalizeSample
@@ -548,14 +559,15 @@ s.test('loadLearning: missing file returns the default state without notes', () 
 s.test('saveLearning/loadLearning: a fitted state survives a round trip', () => {
   const file = join(s.dir('learn'), 'nested', 'learning.json')
   const state = defaultLearningState()
-  applyModel(state, evaluateLearning(losingSamples(30), { now: NOW }), { now: NOW, note: 'note' })
+  state.samples = losingSamples(30)
+  applyModel(state, evaluateLearning(state.samples, { now: NOW }), { now: NOW, note: 'note' })
   assert.equal(saveLearning(file, state), true)
   const r = loadLearning(file)
   assert.equal(r.recovered, null)
   assert.equal(r.state.generation, 1)
   assert.equal(r.state.model.capSpan, 0.42)
   assert.equal(r.state.model.generation, 1)
-  assert.equal(r.state.samples.length, 0)
+  assert.equal(r.state.samples.length, 30)
   assert.equal(r.state.history.length, 1)
   assert.equal(r.state.history[0].action, 'apply')
   assert.deepEqual(r.notes, ['置信度模型已恢复到第 1 代（1 条调整历史）'])
@@ -616,6 +628,51 @@ s.test('loadLearning: stored samples and history are capped at their limits', ()
 s.test('saveLearning: returns false when the target cannot be replaced', () => {
   const targetDir = s.dir('learn')
   assert.equal(saveLearning(targetDir, defaultLearningState()), false, 'renaming a file over a directory fails')
+})
+
+s.test('stale, forged or already consumed assessments cannot alter the model', () => {
+  for (const change of [
+    (st, ev) => { ev.candidate.capSpan = 0.41 },
+    (st, ev) => { ev.holdout.after.brier = 0 },
+    (st, ev) => { st.holdoutSeen.push(ev.holdoutKeys[0]) },
+    st => { st.samples[0].symbol = 'OTHER' },
+  ]) {
+    const state = defaultLearningState()
+    state.samples = losingSamples(30)
+    const preview = evaluateLearning(state.samples)
+    change(state, preview)
+    const before = structuredClone(state)
+    assert.equal(applyModel(state,preview).code,'STALE_EVALUATION')
+    assert.deepEqual(state,before)
+  }
+})
+
+s.test('duplicate outcomes and retimestamped holdouts cannot train and validate twice', () => {
+  const rows = losingSamples(30).map((row,i)=>({...row,source:'trade',ref:'P'+i}))
+  const first = evaluateLearning(rows)
+  assert.equal(first.ok,true)
+  assert.equal(evaluateLearning([...rows,{...rows[0],at:NOW+99}]).code,'SAMPLE_IDENTITY')
+  const changed = rows.map(row=>({...row,at:row.at+1000}))
+  assert.equal(evaluateLearning(changed,{consumedHoldout:first.holdoutKeys}).code,'HOLDOUT_EXHAUSTED')
+})
+
+s.test('revert checks historical parameters after restart and never resets consumed rows', () => {
+  const state = defaultLearningState()
+  state.samples = losingSamples(30)
+  assert.ok(applyModel(state,evaluateLearning(state.samples)).ok)
+  const file = join(s.dir('rollback'), 'learning.json')
+  assert.ok(saveLearning(file,state))
+  const valid = loadLearning(file).state
+  for (const change of [st=>{ st.history[0].from.capFloor = 0.95 },st=>{ st.history[0].from.capSpan = 0.4 },
+    st=>{ st.history[0].to.weights[2] = 0.55 }, st=>{ st.model.capSpan = 0.44 }, st=>{ delete st.history[0].from }]) {
+    const broken = structuredClone(valid)
+    change(broken)
+    const before = structuredClone(broken)
+    assert.equal(revertModel(broken).code,'HISTORY_MISMATCH')
+    assert.deepEqual(broken,before)
+  }
+  assert.ok(revertModel(valid).ok)
+  assert.equal(evaluateLearning(valid.samples,{current:valid.model,consumedHoldout:valid.holdoutSeen}).code,'HOLDOUT_EXHAUSTED')
 })
 
 s.test('replaying the same samples yields the same candidate', () => {

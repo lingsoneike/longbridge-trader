@@ -1,0 +1,142 @@
+// Operator review of bounded research data, separate from the trading lifecycle.
+define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
+  // Render only a scoped, manually fetched snapshot. Never echo worker errors.
+  function scheduleMessage({ state, code }) {
+    if (state === 'denied') {
+      switch (code) {
+        case 'RESEARCH_CREDENTIAL_UNAVAILABLE':
+          return t('panel.research.credential', '研究模型凭证不可用。请检查该管线的专用密钥，不要填写券商凭证。')
+        case 'RESEARCH_DEADLINE': case 'RESEARCH_EXPIRY_INVALID':
+          return t('panel.research.timeout', '研究已超时。请核对草稿记录。')
+        case 'RESEARCH_STOPPED':
+          return t('panel.research.stopped', '任务已停止。请核对账户模式、研究服务和凭证是否变更。')
+        case 'RESEARCH_GRANT_UNAVAILABLE': case 'RESEARCH_SCOPE_CHANGED': case 'RESEARCH_SCOPE_UNAVAILABLE':
+        case 'RESEARCH_SOURCE_UNAVAILABLE': case 'RESEARCH_SYMBOL_UNAVAILABLE':
+          return t('panel.research.scope', '研究范围或授权不可用。请核对团队、标的和共享知识。')
+        case 'RESEARCH_RUN_EXISTS':
+          return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
+        default: return t('panel.research.denied', '研究未通过校验。请核对任务配置和草稿记录。')
+      }
+    }
+    switch (state) {
+      case 'armed': return t('panel.research.armed', '等待定时触发。')
+      case 'claiming': case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
+      case 'draft-recorded': return t('panel.research.recorded', '草稿已写入，不代表已批准交易。')
+      case 'stale': return t('panel.research.stale', '触发时间已过，不会补跑。请核对已有草稿。')
+      case 'duplicate': return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
+      case 'worker-unavailable': case 'setup-failed': case 'runtime-invalid':
+        return t('panel.research.unavailable', '研究服务未就绪。请检查运行配置和服务状态。')
+      case 'credential-changed': case 'credential-unavailable':
+        return t('panel.research.credential', '研究模型凭证不可用。请检查该管线的专用密钥，不要填写券商凭证。')
+      case 'cancelled': case 'mode-mismatch':
+        return t('panel.research.stopped', '任务已停止。请核对账户模式、研究服务和凭证是否变更。')
+      default: return t('panel.research.unknown', '任务结果未确认。请重新读取核对，不要重复触发。')
+    }
+  }
+
+  function ScheduleStatus({ schedule }) {
+    const ms = schedule?.slotMs
+    const valid = Number.isSafeInteger(ms) && ms >= 0 && ms <= 8640000000000000
+    const date = valid ? new Date(ms) : null
+    return h('p', { className: 'lbt-muted', role: 'status' },
+      h('strong', null, t('panel.research.schedule', '一次性研究 · 上次读取')), ' · ',
+      date ? h('time', { dateTime: date.toISOString() }, t('panel.research.slot', '计划触发时间：'), date.toLocaleString()) : null, ' ',
+      schedule === undefined ? t('panel.research.absent', '当前模式和管线没有可显示的计划。') : scheduleMessage(valid ? schedule : {}))
+  }
+
+  function ResearchFeedback({ data }) {
+    if (data === undefined || data === null) return h('p', { className: 'lbt-muted', role: 'status' },
+      data === null ? t('panel.research.historyEmpty', '当前模拟模式、计划和规则版本下暂无获授权的研究记录。') : t('panel.research.historyMissing', '本次未返回研究复盘，请检查插件版本。'))
+    const votes = [
+      ['noTrade', t('panel.research.noTrade', '建议不交易')],
+      ['insufficientData', t('panel.research.insufficientData', '资料不足')],
+      ['unclassified', t('panel.research.unclassified', '草稿未记录判断')],
+    ]
+    const runs = [
+      ['failed', t('panel.research.failed', '研究失败')],
+      ['timeout', t('panel.research.timeoutCount', '已超时')],
+      ['stopped', t('panel.research.stoppedCount', '已停止')],
+      ['unknown', t('panel.research.unresolved', '结果未确认')],
+      ['awaiting', t('panel.research.awaiting', '等待结果')],
+    ]
+    const rows = [...votes, ...runs]
+    const valid = rows.every(([key]) => Number.isSafeInteger(data?.[key]) && data[key] >= 0) &&
+      data.total > 0 && data.total <= 100 && rows.reduce((n, [key]) => n + data[key], 0) === data.total &&
+      typeof data.more === 'boolean' && (!data.more || data.total === 100)
+    if (!valid) return h('p', { className: 'lbt-muted' }, t('panel.research.historyInvalid', '研究复盘数据不完整，请重新读取。'))
+    const counts = group => group.filter(([key]) => data[key] > 0).map(([key, title]) => title + ' ' + data[key]).join(' · ')
+    const decisions = counts(votes), statuses = counts(runs)
+    return h('div', { 'aria-live': 'polite' },
+      h('p', null, h('strong', null, t('panel.research.history', '研究复盘')), ' · ', data.total, t('panel.research.historyUnit', ' 轮')),
+      decisions ? h('p', null, t('panel.research.historyVotes', 'Agent 判断'), ' · ', decisions) : null,
+      statuses ? h('p', null, t('panel.research.historyRuns', '任务状态'), ' · ', statuses) : null,
+      data.failed ? h('p', { className: 'lbt-muted' }, t('panel.research.historyNote', '任务失败不代表建议不交易。')) : null,
+      data.unknown ? h('p', { className: 'lbt-banner', role: 'status' }, t('panel.research.checkHistory', '请重新读取核对未确认结果，不要重复触发任务。')) : null,
+      h('p', { className: 'lbt-muted' }, data.more ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
+  }
+
+  function ResearchDrafts({ pipeline, mode, disabled, onAction, receipt }) {
+    const [listing, setListing] = React.useState(null)
+    const [busy, setBusy] = React.useState(null)
+    const [readError, setReadError] = React.useState(null)
+    const notice = readError || receipt
+    const pending = React.useRef(false)
+    const mounted = React.useRef(true)
+    React.useEffect(() => {
+      mounted.current = true
+      return () => { mounted.current = false }
+    }, [])
+    const account = mode === 'paper' ? '插件模拟盘' : '长桥模拟盘'
+
+    async function act(row, review) {
+      if (disabled || pending.current) return
+      const verb = review === 'acknowledge' ? '标为已阅' : '忽略'
+      if (row && (!listing?.drafts.some(item => item.runId === row.runId) || !window.confirm(
+        `将${account} ${pipeline} 的 ${row.symbol} 研究草稿（轮次 ${row.runId}）${verb}？仅更新草稿状态，不授权、不创建交易提案、不下单。`,
+      ))) return
+      pending.current = true
+      setBusy(row ? '正在更新…' : '正在读取…')
+      setReadError(null)
+      try {
+        const body = await onAction(row ? 'research-draft-review' : 'research-draft-list', mode, pipeline, row, review)
+        if (!mounted.current) return
+        if (row) {
+          setListing({ ...listing, drafts: listing.drafts.filter(item => item.runId !== row.runId) })
+        } else {
+          if (body?.mode !== mode || body.pipeline !== pipeline || !Array.isArray(body.drafts)) throw new Error('返回范围不匹配。')
+          setListing(body)
+        }
+      } catch (error) {
+        if (!mounted.current) return
+        setListing(null)
+        if (!row) setReadError({ error: true, text: error?.code === 'BROWSER_OPERATOR_REQUIRED'
+          ? t('panel.research.restricted', '当前会话不能查看私人草稿。请在 Agent 页查看团队运行状态，无需更改交易权限。')
+          : t('panel.research.readFailed', '无法读取待审草稿和计划。请刷新后核对账户模式和管线权限。') })
+      } finally {
+        pending.current = false
+        if (mounted.current) setBusy(null)
+      }
+    }
+
+    return h('section', { className: 'lbt-collab', 'aria-label': '研究草稿', 'aria-busy': Boolean(busy) },
+      h('header', { className: 'lbt-pilot-head' },
+        h('div', null, h('h4', null, '研究草稿'),
+          h('p', null, `${account} · ${pipeline}。仅更新草稿状态，不授权、不创建交易提案、不下单。`)),
+        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.readHistory', '查看草稿与复盘')))),
+      listing ? h(ScheduleStatus, { schedule: listing.schedule })
+        : !notice && !busy ? h('p', { className: 'lbt-muted' }, t('panel.research.hintHistory', '查看一次性计划、研究结果和待审草稿。只读取记录，不会启动任务。')) : null,
+      listing ? h(ResearchFeedback, { data: listing.feedback }) : null,
+      notice ? h('p', { className: notice.error ? 'lbt-banner lbt-error' : 'lbt-operator-receipt', role: notice.error ? 'alert' : 'status' }, notice.text) : null,
+      listing && !listing.drafts.length && !listing.more ? h('p', { className: 'lbt-muted', role: 'status' }, '当前没有待审研究草稿。') : null,
+      listing?.more ? h('p', { className: 'lbt-muted', role: 'status' }, '本次最多显示 50 条。处理后可重新读取剩余草稿。') : null,
+      listing?.drafts.length ? h('ul', { className: 'lbt-collab-roles lbt-research-drafts' }, ...listing.drafts.map(row =>
+        h('li', { className: 'lbt-collab-role', key: row.runId },
+          h('strong', null, row.symbol), ' · 草稿置信度 ', `${Math.round(row.confidence * 100)}%`,
+          h('p', { className: 'lbt-collab-output' }, row.thesis),
+          h('p', { className: 'lbt-muted' }, '轮次 ', h('code', null, row.runId)),
+          h('div', { className: 'lbt-pilot-actions' }, ...[['acknowledge', '标为已阅'], ['dismiss', '忽略']].map(([value, label]) =>
+            h('button', { key: value, type: 'button', className: 'lbt-btn', disabled: disabled || busy,
+              'aria-label': `${label} ${row.symbol} 研究草稿 ${row.runId}`, onClick: () => act(row, value) }, label)))))) : null)
+  }
+  return { ResearchDrafts }
+})

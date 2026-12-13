@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { createHostReceiptGate } from '../../../isolated-schedule-receipt.mjs'
+import { createHostReceiptGate } from '../fixtures/isolated-schedule-receipt.mjs'
 import { setContextsProvider } from '../../lib/sdk.js'
 import { suite } from '../unit/_harness.mjs'
 import { boot, cleanup, gate, home } from './_env.mjs'
@@ -111,6 +111,12 @@ s.test('paper mode is safe at boot; live cannot be switched on and only typed pa
   await reject('action', { ...bind, confirm: '' }, 'CONFIRM_REQUIRED', marker)
   assert.deepEqual(await ok('action', bind, marker), { bound: true, pipeline, permissions: ['inspect'] })
   await reject('action', bind, 'AGENT_PAIRING_EXPIRED', marker)
+  await reject('action', { ...pairingList, pipeline }, 'BROWSER_OPERATOR_REQUIRED', { origin: undefined })
+  await reject('action', { ...pairingList, pipeline: 'PL999999' }, 'BROKER_PAPER_PIPELINE', marker)
+  assert.deepEqual(await ok('action', { ...pairingList, pipeline }, marker), {
+    pipeline, pending: [], grants: [{ agentId: fixtureActor.id, permissions: ['inspect'], expiresAt: null }],
+  })
+  assert.equal((await ok('action', pairingList, marker)).grants, undefined)
   const inspect = app.tools.get('lb_agent_paper_scope')
   await assert.rejects(inspect.execute({ pipeline }, { agent: { id: fixtureActor.id } }), /AGENT_PAPER_SCOPE/)
   await assert.rejects(inspect.execute({ pipeline: 'PL000002' }, { agent: fixtureActor }), /AGENT_PAPER_SCOPE/)
@@ -177,6 +183,7 @@ s.test('preflight checks the exact signed paper ticket and account without leavi
   const opened = await ok('action', { action: 'crew-open', pipeline })
   const snapshot = await ok('snapshot')
   assert.equal(snapshot.brokerPaperOperatorTickets.find(row => row.id === ticketId)?.status, 'approved')
+  assert.equal(snapshot.brokerPaperOperatorTickets.find(row => row.id === ticketId)?.currency, 'HKD')
   const before = readFileSync(stateFile)
   const readsBefore = orderReads
   await reject('action', { ...body, confirm: '' }, 'BROKER_PAPER_PREFLIGHT_INPUT', marker)
@@ -364,6 +371,7 @@ s.test('isolated schedule receipt wakes one fixture Actor proposal; one authoriz
   const revoke = { action: 'agent-paper-pairing-revoke', pipeline, confirm: 'REVOKE_AGENT_PAPER_PIPELINE' }
   await reject('action', revoke, 'BROWSER_OPERATOR_REQUIRED', { origin: undefined })
   assert.deepEqual(await ok('action', revoke, marker), { revoked: true, pipeline })
+  assert.deepEqual((await ok('action', { ...pairingList, pipeline }, marker)).grants, [])
   await assert.rejects(app.tools.get('lb_agent_paper_scope').execute({ pipeline }, { agent: fixtureActor }), /AGENT_PAPER_SCOPE/)
   await assert.rejects(app.tools.get('lb_agent_paper_scope').execute({ pipeline }, { agent: directFixtureActor }), /AGENT_PAPER_SCOPE/)
   const state = readFileSync(stateFile, 'utf8')

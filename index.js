@@ -5,9 +5,13 @@ import { agentPaperOrderTarget, agentPaperReplaceTerms } from './lib/team/agent-
 import { createAgentPaperConfirmation } from './lib/team/agent-paper-confirmation.js'
 import { createAgentPaperPairingTool } from './lib/team/agent-paper-pairing-tool.js'
 import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { createKnowledgeStore } from './lib/team/knowledge-store.js'
 import { checkCollaborationKnowledge, evaluateKnowledge } from './lib/team/knowledge-decision.js'
 import { createKnowledgeReferences } from './lib/team/knowledge-references.js'
+import { createResearchDrafts, researchDraftBinding } from './lib/team/research-drafts.js'
+import { bindTimedResearchHost } from './lib/team/timed-research-host.js'
 import { distillKnowledge } from './lib/team/knowledge-distill.js'
 import { createPipelineAgentPolicies } from './lib/team/pipeline-agent-policy.js'
 import { createAgentPaperDirectBudget, prepareAgentPaperBudgetReservation } from './lib/team/agent-paper-direct-budget.js'
@@ -171,6 +175,11 @@ import { POSITIONS_DESCRIPTION, POSITIONS_PARAMETERS, createPositionsTool } from
 import { ORDERS_DESCRIPTION, ORDERS_PARAMETERS, createOrdersTool } from './lib/tools/orders.js'
 import { STATUS_DESCRIPTION, STATUS_PARAMETERS, createStatusTool } from './lib/tools/status.js'
 import { GUARD_DESCRIPTION, GUARD_PARAMETERS, createGuardTool } from './lib/tools/guard.js'
+import { createSimulationWatch } from './lib/simulation-watch.js'
+import { paperPeriodReport } from './lib/paper-period-report.js'
+import { teamActivity } from './lib/team/activity.js'
+import { createPaperTrial } from './lib/paper-trial.js'
+import { paperEvaluation } from './lib/paper-evaluation.js'
 import { OBSERVE_DESCRIPTION, OBSERVE_PARAMETERS, createObserveTool } from './lib/tools/observe.js'
 import { REBALANCE_DESCRIPTION, REBALANCE_PARAMETERS, createRebalanceTool } from './lib/tools/rebalance.js'
 import { OUTLOOK_DESCRIPTION, OUTLOOK_PARAMETERS, createOutlookTool } from './lib/tools/outlook.js'
@@ -324,8 +333,9 @@ import {
   BACKTEST_DESCRIPTION,
   BACKTEST_PARAMETERS,
 } from './lib/tools/backtest.js'
-import { exportTickets } from './lib/tickets.js'
+import { exportTickets, reserveTicketId, restoreTicketSequence } from './lib/tickets.js'
 import { registerApiRoutes } from './lib/server.js'
+import { createAgentPanelHandoff } from './lib/agent-panel-handoff.js'
 import {
   BRIER_MARGIN,
   DEFAULT_MODEL,
@@ -448,8 +458,8 @@ export function apply(ctx, config) {
   const loadedForecasts = loadForecasts(settings.forecastsFile || defaultForecastsFile())
   let forecastsState = loadedForecasts.state
 
-  // Tickets, the signing key and today's counters survive a restart. Without
-  // this a crash silently re-arms the daily order cap and voids approved tickets.
+  // Counters and correlation IDs survive; old signatures never authorize execution.
+  restoreTicketSequence({ orders: paper.state.orders })
   const loadedState = loadState(stateFile)
   const persisted = loadedState.state
   const stateNotes = [...loadedState.notes]
@@ -486,6 +496,14 @@ export function apply(ctx, config) {
         ? persisted.mode
         : settings.mode
   let modeEpoch = 0
+  const simulationWatch = paperOnly ? createSimulationWatch({
+    scope: () => ({ mode: effectiveMode(), epoch:modeEpoch }), now:sessionNow,
+    markets:settings.allowedMarkets, holidays:settings.marketHolidays,
+    localLedger:() => paper, brokerJournal:() => persisted.liveOrders,
+  }) : null
+  const panelHandoff = createAgentPanelHandoff({
+    scope: () => ({ mode: effectiveMode(), epoch: modeEpoch }), output: TEXT_OUTPUT,
+  })
   // One place decides the capability set: PAPER and BROKER_PAPER have no money
   // or count caps, LIVE enforces every cap. Call sites ask `limitsEnforced`,
   // not `mode`, so a new venue cannot silently inherit the wrong limits.
@@ -533,6 +551,7 @@ export function apply(ctx, config) {
   // armed on disk; a restart could then execute it a second time. The journal is a
   // separate append so it survives even when the JSON state cannot be written.
   const burnJournal = createBurnJournal(`${stateFile}.burned`)
+  for (const id of burnJournal.ids()) reserveTicketId(id)
   // ---- Watchdog protections ------------------------------------------------
   // Entry locks are derived from the paper book's realised closes and a coarse
   // equity curve the watchdog appends to state.json. Evaluating is pure; this
@@ -664,26 +683,57 @@ export function apply(ctx, config) {
     return pipeline.id
   }
 
-  /** Marking a pipeline as crew-owned is what makes the token mandatory. */
+  /** Set in memory only. The control-plane writer owns both the fence and rollback. */
   function setCrewRequired(pipeline, required) {
-    if (!pipeline) return false
-    if (Boolean(pipeline.crewRequired) === Boolean(required)) return true
-    const before = Boolean(pipeline.crewRequired)
+    if (!pipeline || Boolean(pipeline.crewRequired) === Boolean(required)) return false
     pipeline.crewRequired = Boolean(required)
     pipeline.updatedAt = new Date().toISOString()
-    // If the write fails the flag must not survive in memory: the next restart would
-    // silently reverse the control (memory says true, disk says false).
-    if (!persistPipelines()) {
-      pipeline.crewRequired = before
-      return false
-    }
     return true
+  }
+
+  function saveResearchSource(pipelineId, save) {
+    if (!paperOnly) return save()
+    try {
+      if (!getKnowledgeReferences().withSourceChange(pipelineId, save)) {
+        throw uiError(500, 'PERSIST_FAILED', '团队或管线配置未完整写入，研究范围已隔离；请勿直接重试。')
+      }
+      return true
+    } catch (error) {
+      if (error?.code === 'RESEARCH_SOURCE_PENDING') throw uiError(409, error.code, error.message)
+      throw error
+    } finally {
+      collaboration.refreshScope()
+    }
+  }
+
+  function commitResearchSource(what, pipelineId, before, save) {
+    commitPanelState(what, before, () => saveResearchSource(pipelineId, save))
+  }
+
+  function openScopedCrew(pipeline, name, allowReopen) {
+    const before = stateSnapshot(crews, pipelines)
+    const result = openCrew(crews, { pipeline: pipeline.id, name }, { allowReopen })
+    if (!result.ok) return result
+    const flagChanged = setCrewRequired(pipeline, true)
+    if (result.created || result.reopened || flagChanged) {
+      commitResearchSource('团队', pipeline.id, before, () => {
+        const pipelineSaved = !flagChanged || persistPipelines()
+        return pipelineSaved && (!(result.created || result.reopened) || persistCrews())
+      })
+      agentPaperBindings.revokePipeline(pipeline.id)
+    }
+    return result
   }
 
   // Calibration state: the evidence model that turns a frozen evidence profile
   // into a confidence cap, plus every settled outcome used to refit it. It is a
   // separate file so a broken model can never take tickets down with it.
   const learningFile = settings.learningFile || defaultLearningFile()
+  const paperTrial = createPaperTrial({
+    file: teamExpandHome(learningFile) + '.paper-trial.sqlite', paper,
+    scope: () => ({ mode: effectiveMode(), locked: paperOnly, epoch: modeEpoch }),
+  })
+  ctx.effect(() => () => paperTrial.invalidate(), 'longbridge-trader: expire pending paper calibration')
   const loadedLearning = loadLearning(learningFile)
   const learning = loadedLearning.state
   stateNotes.push(...(loadedLearning.notes || []))
@@ -856,7 +906,8 @@ export function apply(ctx, config) {
    * OrderDetail does not expose clientRequestId, so the remark marker is the only
    * durable join key available to both sides. The join itself is pure and lives in
    * lib/live-sync.js; this wrapper only fetches and persists. */
-  async function syncLiveIntents(trade, orders = null) {
+  async function syncLiveIntents(trade, orders = null, venue = effectiveMode()) {
+    if (!['broker-paper', 'live'].includes(venue) || venue !== effectiveMode()) return 0
     const liveOrders = persisted.liveOrders || []
     if (!liveOrders.some(isUnresolvedIntent)) return 0
     let rows = orders
@@ -867,7 +918,8 @@ export function apply(ctx, config) {
         return 0
       }
     }
-    const result = matchUnresolvedIntents(liveOrders, rows, { upsertLiveIntent })
+    if (venue !== effectiveMode() || liveOrders !== persisted.liveOrders) return 0
+    const result = matchUnresolvedIntents(liveOrders, rows, { upsertLiveIntent, venue })
     persisted.liveOrders = result.liveOrders
     if (result.changed) persistState()
     return result.changed
@@ -2035,6 +2087,8 @@ export function apply(ctx, config) {
     return {
       mode,
       modeOptions,
+      agentPanelRequest: panelHandoff.snapshot(),
+      ...(simulationWatch && mode !== 'live' ? { simulationWatch: simulationWatch.snapshot() } : {}),
       localPaperOperator,
       localPaperOperatorPipelines,
       localPaperOperatorTickets: localPaperOperator ? localOperatorTicketRows(localPaperOperatorPipelines) : [],
@@ -2070,6 +2124,9 @@ export function apply(ctx, config) {
         localDay,
       }),
 
+      paperTrialAvailable: mode === 'paper' && paperOnly === true,
+      teamActivity: currentTeamActivity(mode),
+      ...(mode === 'paper' ? { paperReport: paperPeriodReport(paper, { now: sessionNow() }) } : {}),
       teamPortfolio: teamPilot.portfolioStatus(),
       teamPilots: teamPilot.list().map(row => {
         const deployment = teamPilot.inspect(row.pipeline, teamActual(row.pipeline))
@@ -2079,6 +2136,9 @@ export function apply(ctx, config) {
             ? teamOperatorTickets(row.pipeline) : [] }
       }),
       teamPaperOperator: paperOnly && mode === 'paper',
+      researchDraftPipelines: paperOnly && ['paper', 'broker-paper'].includes(mode)
+        ? pipelinesOf(pipelines).filter(p => p.enabled === true && p.crewRequired === true && p.symbols?.length && pipelineCrew(p.id)?.enabled === true).map(p => p.id)
+        : [],
       teamPilotDrafts: paperOnly && mode === 'paper' ? listWorkspacePilotDrafts() : [],
       teamCollaboration: Object.fromEntries(pipelinesOf(pipelines).flatMap(p => {
         const crew = pipelineCrew(p.id)
@@ -2161,14 +2221,28 @@ export function apply(ctx, config) {
     if (epoch !== modeEpoch) throw uiError(409, 'MODE_CHANGED', '账户模式已被另一请求切换，请刷新后重试。')
     // An unwritable audit trail must not switch modes or pause a team.
     auditStrict(auditFile, { event: 'mode.switch.requested', from, to: next })
-    teamPilot.pauseAll()
-    // Persist before announcing the switch. The old order flipped memory first and
-    // ignored the boolean, so a failed disk write left the panel showing paper
-    // while the process kept trading live — and a restart restored live.
-    const committed = commitMode({ persisted, next, from, persistState })
+    let committed
+    const save = () => {
+      teamPilot.pauseAll()
+      // Persist before announcing the switch, including when research is quarantined.
+      committed = commitMode({ persisted, next, from, persistState })
+      if (!committed.ok) return false
+      mode = next
+      modeEpoch++
+      paperTrial.invalidate()
+      panelHandoff.clear()
+      return true
+    }
+    if (paperOnly) {
+      try { getKnowledgeReferences().withModeChange(save) }
+      catch (error) {
+        if (!committed?.ok) throw error
+        // A committed mode is still authoritative. A partial finalization can
+        // only leave research quarantined; never report the mode as rolled back.
+        audit(auditFile, { event: 'mode.research-source.finalize-failed', from, to: next })
+      }
+    } else save()
     if (!committed.ok) throw uiError(committed.error.status, committed.error.code, committed.error.message)
-    mode = next
-    modeEpoch++
     brokerPaperTickets.clear()
     brokerPaperCancelable.clear()
     brokerPaperRequestScopes.clear()
@@ -2177,6 +2251,8 @@ export function apply(ctx, config) {
     ordersFetcher.invalidate()
     performanceFetcher.invalidate()
     audit(auditFile, { event: 'mode.switched', from, to: next })
+    simulationWatch?.tick()
+    researchTimer?.modeChanged()
     return { mode, changed: true, from }
   }
 
@@ -2285,7 +2361,9 @@ export function apply(ctx, config) {
         const reason = poolQuotaHint(candidate.pool, candidate.currency, candidate.caps.maxNotional, candidate.id)
         if (reason) throw uiError(409, 'POOL_QUOTA', reason)
       }
-      return persistPipelines()
+      // A new id cannot have a prior research grant. Existing configurations
+      // must invalidate their scope before the first file write.
+      return previous ? saveResearchSource(candidate.id, persistPipelines) : persistPipelines()
     })
   }
 
@@ -2322,19 +2400,8 @@ export function apply(ctx, config) {
 
   async function uiCrewOpen(input) {
     const pipeline = requirePipeline(input)
-    const before = stateSnapshot(crews, pipelines)
-    const result = openCrew(crews, { pipeline: pipeline.id, name: input?.name }, { allowReopen: true })
+    const result = openScopedCrew(pipeline, input?.name, true)
     if (!result.ok) throw uiError(400, result.code, result.message)
-    if (!setCrewRequired(pipeline, true)) {
-      restoreSnapshot(before)
-      throw uiError(500, 'PERSIST_FAILED', '团队已建好，但管线的“必须带凭证”标记没能写盘；重启后这条管线会重新对所有人开放，请检查磁盘后重试。')
-    }
-    commitPanelState('团队', before, () => {
-      const crewsSaved = persistCrews()
-      const pipelinesSaved = persistPipelines()
-      return crewsSaved && pipelinesSaved
-    })
-    if (result.created) agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: 'crew.opened', via: 'panel', crewId: result.crew.id, pipelineId: pipeline.id })
     return {
       crew: pipelineView(pipeline).crew,
@@ -2349,7 +2416,7 @@ export function apply(ctx, config) {
     const before = stateSnapshot(crews)
     const result = rotateCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
-    commitPanelState('团队', before, () => persistCrews())
+    commitResearchSource('团队', crew.pipeline, before, persistCrews)
     const pipeline = pipelineById(pipelines, crew.pipeline)
     agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.rotated', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
@@ -2366,12 +2433,11 @@ export function apply(ctx, config) {
     const result = closeCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
     const pipeline = pipelineById(pipelines, crew.pipeline)
-    if (pipeline) setCrewRequired(pipeline, teamPilot.has(pipeline.id))
-    commitPanelState('团队', before, () => {
-      const crewsSaved = persistCrews()
-      const pipelinesSaved = persistPipelines()
-      return crewsSaved && pipelinesSaved
-    })
+    const flagChanged = pipeline && setCrewRequired(pipeline, teamPilot.has(pipeline.id))
+    if (flagChanged || result.changed) {
+      commitResearchSource('团队', crew.pipeline, before, () =>
+        (!result.changed || persistCrews()) && (!flagChanged || persistPipelines()))
+    }
     agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.closed', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
     return { crew: pipeline ? pipelineView(pipeline).crew : null, changed: result.changed }
@@ -2492,11 +2558,7 @@ export function apply(ctx, config) {
         throw uiError(400, dropped.code, dropped.message)
       }
     }
-    commitPanelState('管线', before, () => {
-      const pipelinesSaved = persistPipelines()
-      const crewsSaved = crew ? persistCrews() : true
-      return pipelinesSaved && crewsSaved
-    })
+    commitResearchSource('管线', pipeline.id, before, () => persistPipelines() && (!crew || persistCrews()))
     agentPaperBindings.revokePipeline(pipeline.id)
     audit(auditFile, { event: 'pipeline.removed', via: 'panel', pipelineId: pipeline.id, crewId: crew ? crew.id : null })
     return { removed: true, pipelineId: pipeline.id, crewId: crew ? crew.id : null }
@@ -2512,12 +2574,8 @@ export function apply(ctx, config) {
     const result = deleteCrew(crews, crew.id)
     if (!result.ok) throw uiError(400, result.code, result.message)
     const pipeline = pipelineById(pipelines, crew.pipeline)
-    if (pipeline) setCrewRequired(pipeline, teamPilot.has(pipeline.id))
-    commitPanelState('团队', before, () => {
-      const crewsSaved = persistCrews()
-      const pipelinesSaved = persistPipelines()
-      return crewsSaved && pipelinesSaved
-    })
+    const flagChanged = pipeline && setCrewRequired(pipeline, teamPilot.has(pipeline.id))
+    commitResearchSource('团队', crew.pipeline, before, () => persistCrews() && (!flagChanged || persistPipelines()))
     agentPaperBindings.revokePipeline(crew.pipeline)
     audit(auditFile, { event: 'crew.removed', via: 'panel', crewId: crew.id, pipelineId: crew.pipeline })
     return { removed: true, crewId: crew.id, pipelineId: crew.pipeline }
@@ -2728,12 +2786,14 @@ export function apply(ctx, config) {
     const mode = effectiveMode()
     if (!paperOnly || !['paper', 'broker-paper'].includes(mode) || pipeline?.enabled === false || !pipeline || !crew?.enabled) return null
     const symbols = pipeline.symbols || []
-    const references = symbols.length ? listKnowledgeReferences(pipeline) : []
+    const { revision: knowledgeRevision, sourceRevision, sourcePending, modeRevision, modePending, references } = knowledgeReferenceSnapshot(pipeline)
+    if (modePending) return { reason: '账户模式写入状态未确认，研究协作已隔离。' }
+    if (sourcePending) return { reason: '团队或管线配置写入未完成，研究协作已隔离。' }
     const knowledge = references.map(({ id, version, state, card }) => ({
       id, version, state,
       rule: card ? { symbol: card.symbol, effect: card.effect, conditions: card.conditions, expiresAt: card.expiresAt } : null,
     }))
-    const key = JSON.stringify([modeEpoch, mode, crew.id, crew.updatedAt, pipeline.updatedAt, symbols, pipeline.caps, pipeline.pool, pipeline.currency, knowledge])
+    const key = JSON.stringify([modeEpoch, mode, crew.id, crew.updatedAt, pipeline.updatedAt, symbols, pipeline.caps, pipeline.pool, pipeline.currency, knowledgeRevision, sourceRevision, modeRevision, knowledge])
     return { key, owner: crew.id, pipeline, symbols, mode, knowledge, reason: symbols.length ? undefined : '请先为该管线设置标的白名单。' }
   }
 
@@ -2768,7 +2828,8 @@ export function apply(ctx, config) {
     }
   }
 
-  const collaboration = createCollaboration({ host: createCollaborationHost(ctx), eligible: collaborationScope, collect: collaborationData })
+  const manualHost = createCollaborationHost(ctx)
+  const collaboration = createCollaboration({ host: manualHost, eligible: collaborationScope, collect: collaborationData })
   ctx.effect(() => () => collaboration.close(), 'longbridge-trader: readonly collaboration')
 
   function uiCollaborationStart(input, _signal, isBrowserOperator) {
@@ -2841,7 +2902,7 @@ export function apply(ctx, config) {
       .map(({ id, pipeline, status, fields, expiresAt }) => ({ id, pipeline,
         status: expiresAt <= Date.now() && ['proposed', 'approved'].includes(status) ? 'expired' : status,
         symbol: fields.symbol, side: fields.side, quantity: fields.quantity, orderType: fields.orderType,
-        price: fields.price, preflightAvailable: false }))
+        price: fields.price, currency: fields.currency, preflightAvailable: false }))
   }
 
   async function uiLocalPaper(input, signal, admitted) {
@@ -3015,7 +3076,7 @@ export function apply(ctx, config) {
     return listTickets().filter(ticket => ticket.mode === 'broker-paper' && !ticket.book &&
       brokerPaperTickets.get(ticket.id) === key && eligible.some(row => row.id === ticket.pipeline && row.symbols.includes(ticket.fields?.symbol)))
       .map(({ id, pipeline, status, fields }) => ({ id, pipeline, status, symbol: fields.symbol, side: fields.side,
-        quantity: fields.quantity, orderType: fields.orderType, price: fields.price,
+        quantity: fields.quantity, orderType: fields.orderType, price: fields.price, currency: fields.currency,
         preflightAvailable: paperOnly && status === 'approved' && Boolean(pipelineCrew(pipeline)?.enabled) &&
           fields.orderType === 'LO' && fields.currency === 'HKD' && /^\d{1,5}\.HK$/.test(fields.symbol) }))
   }
@@ -3644,7 +3705,16 @@ export function apply(ctx, config) {
       agentPaperBindings.revokePipeline(input.pipeline)
       return { revoked: true, pipeline: input.pipeline }
     }
-    if (input.action === 'agent-paper-pairing-list') return { pending: agentPaperBindings.list(epoch) }
+    if (input.action === 'agent-paper-pairing-list') {
+      if (input.pipeline === undefined) return { pending: agentPaperBindings.list(epoch) }
+      const credentials = await paperCredentials()
+      assertBrokerOperator(signal, admitted, epoch)
+      if (!pairingAvailable() || !credentials?.creds || !eligibleBrokerPipelines().some(row => row.id === input.pipeline)) {
+        throw uiError(409, 'BROKER_PAPER_PIPELINE', '模拟账户或计划不可用。')
+      }
+      const grants = agentPaperBindings.grants({ pipelineId: input.pipeline, account: paperAccountKey(credentials.creds), epoch })
+      return { pipeline: input.pipeline, pending: agentPaperBindings.list(epoch), grants }
+    }
     if (input.action === 'agent-paper-management-list') return { pending: managementDrafts.list(input.pipeline) }
     if (input.action === 'agent-paper-management-apply') {
       if (input.confirm !== 'APPLY_AGENT_PAPER_MANAGEMENT') throw uiError(400, 'CONFIRM_REQUIRED', '请确认具体的模拟管线管理操作。')
@@ -3737,13 +3807,58 @@ export function apply(ctx, config) {
   let knowledgeDb
   let knowledgeStore
   let knowledgeReferences
+  let researchDrafts
+  function getResearchDrafts() {
+    getKnowledgeStore()
+    return researchDrafts ??= createResearchDrafts(knowledgeDb, {
+      resolve(id, mode, at) {
+        if (!paperOnly || effectiveMode() !== mode) return null
+        const pipeline = pipelineById(pipelines, id)
+        if (!pipeline?.enabled || !pipeline.crewRequired) return null
+        return researchDraftBinding(pipeline, pipelineCrew(id), knowledgeReferenceSnapshot(pipeline).references, at)
+      },
+    })
+  }
+  function uiResearchDrafts(input, isBrowserOperator) {
+    if (!isBrowserOperator?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的 DSH 面板操作。')
+    const mode = effectiveMode()
+    if (!paperOnly || !['paper', 'broker-paper'].includes(mode) || input.mode !== mode) {
+      throw uiError(409, 'RESEARCH_MODE_CHANGED', '只能在锁定的当前模拟模式处理研究草稿，请刷新。')
+    }
+    const id = requirePipeline(input).id
+    const list = input.action === 'research-draft-list'
+    if (!list && !['acknowledge', 'dismiss'].includes(input.review)) {
+      throw uiError(400, 'RESEARCH_REVIEW_INVALID', '只能标为已阅或忽略，不能授权交易。')
+    }
+    if (!list && input.confirm !== 'REVIEW_RESEARCH_DRAFT') {
+      throw uiError(400, 'CONFIRM_REQUIRED', '请明确确认研究草稿操作。')
+    }
+    try {
+      const drafts = getResearchDrafts()
+      if (list) {
+        const schedule = researchTimer?.status(id, mode)
+        return { pipeline: id, mode, ...drafts.list(id, mode), ...(schedule ? { schedule } : {}) }
+      }
+      return drafts.review(drafts.capture(id, mode), input.runId, input.review)
+    } catch (error) {
+      if (error.code === 'RESEARCH_RUN_INVALID') throw uiError(400, error.code, '草稿标识无效。')
+      if (['RESEARCH_SCOPE_UNAVAILABLE', 'RESEARCH_SCOPE_CHANGED', 'RESEARCH_SOURCE_UNAVAILABLE', 'RESEARCH_DRAFT_UNAVAILABLE'].includes(error.code)) {
+        throw uiError(409, error.code, '草稿或研究范围已变化，请刷新。')
+      }
+      throw error
+    }
+  }
+  function knowledgeReferenceSnapshot(pipeline) {
+    const { references, ...scope } = getKnowledgeReferences().scopeSnapshot(pipeline.id)
+    return { ...scope, references: references.map(row =>
+      row.card?.symbol && !pipeline.symbols?.includes(row.card.symbol) ? { ...row, state: 'not-applicable', card: null } : row) }
+  }
   function listKnowledgeReferences(pipeline) {
-    return getKnowledgeReferences().resolveLatest(pipeline.id).map(row =>
-      row.card?.symbol && !pipeline.symbols?.includes(row.card.symbol) ? { ...row, state: 'not-applicable', card: null } : row)
+    return knowledgeReferenceSnapshot(pipeline).references
   }
   function getKnowledgeReferences() {
     getKnowledgeStore()
-    return knowledgeReferences ??= createKnowledgeReferences(knowledgeDb)
+    return knowledgeReferences
   }
   const knowledgeInbox = {
     values: () => getKnowledgeStore().pending(),
@@ -3858,8 +3973,18 @@ export function apply(ctx, config) {
     return runKnowledge({ ...args, action: `knowledge-${operation}` }, target)
   }
   function getKnowledgeStore() {
-    knowledgeDb ??= new DatabaseSync(`${teamExpandHome(stateFile)}.knowledge.sqlite`)
-    return knowledgeStore ??= createKnowledgeStore(knowledgeDb)
+    if (!knowledgeStore) {
+      if (!knowledgeDb) {
+        const file = `${teamExpandHome(stateFile)}.knowledge.sqlite`
+        mkdirSync(dirname(file), { recursive: true })
+        knowledgeDb = new DatabaseSync(file)
+      }
+      const store = createKnowledgeStore(knowledgeDb)
+      // Install the revision triggers before returning any mutation surface.
+      knowledgeReferences = createKnowledgeReferences(knowledgeDb)
+      knowledgeStore = store
+    }
+    return knowledgeStore
   }
   function runKnowledge(input, pipeline) {
     if (input.action === 'knowledge-distill') {
@@ -3884,7 +4009,27 @@ export function apply(ctx, config) {
     if (!changed) throw uiError(409, 'KNOWLEDGE_VERSION', '知识卡版本或状态已变化。')
     return { changed }
   }
+  function uiPaperTrial(input, signal, isBrowserOperator) {
+    const read = input.action === 'paper-trial-read'
+    if (!read) requireWorkspaceOperator(isBrowserOperator)
+    if (signal?.aborted || input.mode !== 'paper' || !paperOnly || effectiveMode() !== 'paper') {
+      throw uiError(409, 'TRIAL_SCOPE', '只能在锁定实盘的本地模拟中操作。')
+    }
+    const preview = input.action === 'paper-trial-preview'
+    const allowed = preview || read ? ['action','mode'] : ['action','mode','token','change','confirm']
+    if (Object.keys(input).some(k => !allowed.includes(k))) throw uiError(400, 'TRIAL_INPUT', '不能自行指定参数或成绩。')
+    try {
+      if (read) return { ...paperTrial.inspect(false), readOnly: !isBrowserOperator?.() }
+      if (preview) return paperTrial.inspect(true)
+      return paperTrial.commit(input)
+    } catch (error) {
+      if (error.code === 'TRIAL_CONFIRM') throw uiError(400, error.code, '请重新查看并明确确认。')
+      if (error.code === 'TRIAL_CHANGED') throw uiError(409, error.code, '试用预览已失效，请重新查看。')
+      throw uiError(503, 'TRIAL_UNAVAILABLE', '请检查模拟数据或试用记录，重新读取确认状态。')
+    }
+  }
   async function uiAction(input, signal, isBrowserOperator) {
+    if (['paper-trial-read','paper-trial-preview','paper-trial-confirm'].includes(input?.action)) return uiPaperTrial(input,signal,isBrowserOperator)
     if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
     if (Object.hasOwn(localOperatorActions, input?.action)) return uiLocalPaper(input, signal, isBrowserOperator)
     if (Object.hasOwn(operatorActions, input?.action)) return uiTeamPaper(input, signal, isBrowserOperator)
@@ -3896,6 +4041,7 @@ export function apply(ctx, config) {
     if (Object.hasOwn(brokerOperatorActions, input?.action)) return uiBrokerPaper(input, signal, isBrowserOperator)
     if (['pipeline-agent-policy-get', 'pipeline-agent-policy-save'].includes(input?.action)) return uiPipelineAgentPolicy(input, isBrowserOperator)
     if (['knowledge-reference-list', 'knowledge-reference-pin', 'knowledge-reference-remove', 'knowledge-shared-list', 'knowledge-shared-withdraw', 'knowledge-shared-dismiss', 'knowledge-shared-inbox', 'knowledge-shared-preview', 'knowledge-shared-add', 'knowledge-list', 'knowledge-preview', 'knowledge-distill', 'knowledge-draft', 'knowledge-publish', 'knowledge-withdraw'].includes(input?.action)) return uiKnowledge(input, isBrowserOperator)
+    if (input?.action === 'research-draft-list' || input?.action === 'research-draft-review') return uiResearchDrafts(input, isBrowserOperator)
     const picked = pickPanelAction(PANEL_ACTIONS, input?.action)
     if (picked.kind === 'error') throw uiError(picked.error.status, picked.error.code, picked.error.message)
     if (picked.kind === 'refresh') return uiSnapshot()
@@ -3917,6 +4063,7 @@ export function apply(ctx, config) {
         try { teamPilot.pauseAll() } catch {}
         audit(auditFile, { event: 'team.supervisor.error', code: error.code || 'TEAM_SUPERVISOR' })
       }
+      simulationWatch?.tick()
       if (effectiveMode() !== 'paper' || paper.loadProblem) return
       try {
         teamPilot.runLearning(paper.state)
@@ -4177,8 +4324,14 @@ export function apply(ctx, config) {
 
   if (typeof webServer?.register === 'function') {
     const api = { snapshot: uiSnapshot, setMode: uiSetMode, action: uiAction }
-
-  ctx.effect(() => registerApiRoutes(ctx, webServer, api), 'longbridge-trader ui routes')
+    const mount = scope => {
+      scope.effect(() => registerApiRoutes(scope, webServer, api), 'longbridge-trader ui routes')
+    }
+    // DSH 0.3 runs connection.admit() in the caller's Cordis scope. Its nested
+    // authentication service must be injected there, not just in the verifier.
+    // Keep the older requestRejection carrier independent of this dependency.
+    if (ctx.get('connection.authentication')) ctx.inject(['connection.authentication'], mount)
+    else mount(ctx)
   }
 
   const backtestTool = createBacktest({
@@ -4269,10 +4422,7 @@ export function apply(ctx, config) {
     crewByExactToken,
     pipelineById,
     pipelineCrew,
-    openCrew,
-    setCrewRequired,
-    saveOrThrow,
-    persistCrews,
+    openScopedCrew,
     crewBrief,
     poolLabel: POOL_LABEL,
     audit,
@@ -4391,6 +4541,7 @@ export function apply(ctx, config) {
   })
 
   const ordersHandler = createOrdersTool({
+    epochOf: () => modeEpoch,
     modeOf: () => mode,
     brokerPaperAccount,
     paper,
@@ -4416,6 +4567,7 @@ export function apply(ctx, config) {
   })
 
   const statusHandler = createStatusTool({
+    epoch: () => modeEpoch,
     credentials,
     tokenAudience,
     cliReady,
@@ -4463,7 +4615,27 @@ export function apply(ctx, config) {
     cashCheck,
   })
 
+  const enabledRoster = () => pipelinesOf(pipelines).filter(p => p.enabled === true && p.crewRequired === true && pipelineCrew(p.id)?.enabled === true)
+  function currentTeamActivity(mode) {
+    return teamActivity({ mode, locked:settings.paperOnly === true, roster:enabledRoster, manualHost,
+      timer:researchTimer, configured:config?.timedResearch !== undefined,
+      pilotState(id) {
+        if (!teamPilot.has(id)) return 'absent'
+        const row = teamPilot.list().find(p => p.pipeline === id)
+        const diagnosis = teamPilot.inspect(id,teamActual(id))
+        if (!row || diagnosis.blockers.length) return 'blocked'
+        return teamPilot.cycleWindow(row,diagnosis)?.state === 'running' ? 'running' : 'registered'
+      } })
+  }
   const observeHandler = createObserveTool({
+    teams:currentTeamActivity,
+    watch: simulationWatch?.snapshot,
+    report: () => paperPeriodReport(paper, { now: sessionNow() }),
+    trial: () => paperTrial.inspect(),
+    evaluation: () => paperEvaluation(paper, {
+      now: +sessionNow(), pilots: teamPilot,
+      roster:enabledRoster,
+    }),
     bootId: () => bootId,
     effectiveMode,
     startedAt: pluginStartedAt,
@@ -4473,6 +4645,7 @@ export function apply(ctx, config) {
     locks: () => protectionsState().active || [],
     watchdog: () => watchdogState,
     audit: () => auditLedger.summary(),
+    recentEvents: auditLedger.recent,
     learning,
     currentModel,
     fitSamples,
@@ -4541,7 +4714,8 @@ export function apply(ctx, config) {
   })
 
   const learnTool = createLearnTool({
-    mutationGuard: () => { if (teamPilot.list().length) humanOnly() },
+    // No tool call proves operator identity, even before a pilot exists.
+    mutationGuard: humanOnly,
     currentModel,
     learning,
     learningReport,
@@ -5489,8 +5663,14 @@ export function apply(ctx, config) {
         output: TEXT_OUTPUT, execute: (input, context) => agentPaperCancel(input, context, execute, 'replace') })),
       )
     }
+    // Web-only navigation follows the status tool's exposure. In particular,
+    // custom groups without market access and headless hosts gain no tools.
+    if (typeof webServer?.register === 'function' && visibleTools.has('lb_status')) {
+      registered.push(panelHandoff.forTools(registered))
+    }
     const disposers = registered.map((definition) => ctx.tools.register(definition))
     return () => {
+      panelHandoff.dispose()
       for (const dispose of disposers.reverse()) {
         try {
           dispose?.()
@@ -5500,6 +5680,10 @@ export function apply(ctx, config) {
       }
     }
   }, 'longbridge-trader: tools')
+
+  // Opt-in research only. The Host service is not exposed to HTTP or model tools.
+  const researchTimer = bindTimedResearchHost(ctx, { rawPlan: config?.timedResearch, researchRuntime: config?.researchRuntime, paperOnly: settings.paperOnly,
+    effectiveMode, dbPath: `${teamExpandHome(stateFile)}.research-claims.sqlite`, getDrafts: getResearchDrafts })
 
   // Startup reconcile is best-effort: a slow or dead broker must not delay the
   // plugin loading, and a failed attempt is recorded on the gate instead of
@@ -5511,5 +5695,3 @@ export function apply(ctx, config) {
     return () => clearTimeout(timer)
   }, 'longbridge-trader: startup reconcile')
 }
-
-

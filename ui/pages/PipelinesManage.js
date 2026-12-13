@@ -1,68 +1,33 @@
-// PipelinesManage — pages/PipelinesManage
-define('pages/PipelinesManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/table'], (locale, format, constants, primitives, table) => {
-const { t, EN_PANEL } = locale
-const { money, num, percent, pct, parseSymbols, timeText, pnlTone } = format
-const { POOL_LABEL, CAP_FIELDS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS } = constants
-const { Card, Field, Badge, Empty, Stat, Meter } = primitives
-const { Table } = table
+define('pages/PipelinesManage', ['core/locale', 'core/format', 'components/ManagedItem'], ({ t }, { money, num, pnlTone }, { ManagedItem }) => {
   function PipelinesManage({ data, busy, error, onOpen, onCreate, onToggle, onRemove }) {
     const rows = data.pipelines || []
-    return h('div', { className: 'lbt-manage', role: 'tabpanel', id: 'lbt-panel-pipelines', 'aria-labelledby': 'lbt-tab-pipelines' },
-      h(Card, {
-        title: '管线管理',
-        hint: `${rows.length} 条 · 一条管线 = 一笔钱 + 一个方向 + 它自己的团队`,
-        actions: h('button', {
-          type: 'button',
-          className: 'lbt-btn lbt-btn-primary lbt-btn-sm',
-          disabled: busy,
-          onClick: onCreate,
-        }, t('panel.action.create', '+ 新建管线')),
-      },
-        h('p', { className: 'lbt-muted' },
-          '新建只要方向（一句话）+ 金额 + 币种；资产类别、风险等级、白名单、上限由这条线自己的团队填。删除前先清仓、删团队。'),
-        h(Table, {
-          head: [
-            { label: '编号' }, { label: '名称' }, { label: '池' }, { label: '方向' }, { label: '资金' },
-            { label: '额度使用', num: true }, { label: '已实现', num: true }, { label: '白名单' },
-            { label: '今日', num: true }, { label: '团队' }, { label: '状态' }, { label: '操作' },
+    return h('div', { className: 'lbt-manage' },
+      h('header', { className: 'lba-line' },
+        h('div', null, h('h2', null, t('panel.advanced.plans', '交易计划管理'), ` · ${rows.length}`),
+          h('p', null, t('panel.advanced.plansHint', '一条管线就是一个交易计划，有自己的预算、方向和团队。'))),
+        h('button', { type: 'button', className: 'lbh-button lbh-primary', disabled: busy, onClick: onCreate }, t('panel.action.create', '+ 新建管线'))),
+      error ? h('p', { className: 'lbt-banner lbt-error', role: 'alert' }, error) : null,
+      !rows.length ? h('p', { className: 'lba-empty' }, t('panel.advanced.emptyPlans', '还没有计划。新建时只需填写方向、金额和币种。')) : null,
+      rows.map(row => {
+        const capital = row.capitalText || (row.capital ? `${num(row.capital.amount, 0)} ${row.capital.currency}` : null)
+        const stats = row.stats
+        return h(ManagedItem, {
+          key: row.id, id: row.id, symbol: 'pipelines', title: row.name || row.id, enabled: row.enabled,
+          description: [capital, row.poolLabel || row.pool, row.direction].filter(Boolean).join(' · '),
+          primary: h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => onOpen(row.id) }, t('panel.pipeline.view', '查看')),
+          facts: [
+            [t('panel.home.crews', '团队'), row.crew ? `${row.crew.id} · ${row.crew.enabled ? t('panel.advanced.on', '已启用') : t('panel.advanced.off', '已停用')}` : t('panel.advanced.noTeam', '未创建团队')],
+            [t('panel.advanced.used', '已用金额 / 上限'), `${num(row.exposure?.marketValue, 0)} / ${num(row.caps?.maxNotional, 0)} ${row.currency || ''}`],
+            [t('panel.advanced.today', '今日订单 / 上限'), `${row.daily?.count ?? 0} / ${row.caps?.maxDailyOrders ?? '—'}`],
+            [t('panel.advanced.allowed', '允许交易的标的数'), row.symbols?.length || t('panel.advanced.pending', '待团队填写')],
+            [t('panel.advanced.pnl', '已实现盈亏'), stats?.fills ? h('span', { className: pnlTone(stats.realized) }, money(row.currency, stats.realized)) : '—'],
+            [t('panel.advanced.records', '成交 / 平仓次数'), `${stats?.fills ?? 0} / ${stats?.closes ?? 0}`],
           ],
-          rows: rows.map((row) =>
-            h('tr', { key: row.id, className: row.enabled ? undefined : 'lbt-muted' },
-              h('td', { className: 'lbt-mono' }, row.id),
-              h('td', null, row.name),
-              h('td', null, row.poolLabel || row.pool),
-              h('td', null, row.direction || '—'),
-              h('td', { className: 'lbt-num' },
-                row.capitalText || (row.capital ? `${num(row.capital.amount, 0)} ${row.capital.currency}` : '—')),
-              h('td', { className: 'lbt-num' },
-                h('div', { className: 'lbt-cell-meter' },
-                  h('span', null, num(row.exposure?.marketValue, 0)),
-                  h(Meter, { value: row.exposure?.marketValue || 0, max: row.caps?.maxNotional || 0, label: `${row.id} 额度使用` })),
-                h('div', { className: 'lbt-muted' }, `上限 ${num(row.caps?.maxNotional, 0)}`)),
-              h('td', { className: `lbt-num ${pnlTone(row.stats?.realized)}` },
-                row.stats && row.stats.fills
-                  ? h('div', null,
-                      h('div', null, money(row.currency, row.stats.realized)),
-                      h('div', { className: 'lbt-muted' }, `${row.stats.fills} 笔 · ${row.stats.closes} 平`))
-                  : h('span', { className: 'lbt-muted' }, '—')),
-              h('td', null, (row.symbols || []).length
-                ? `${(row.symbols || []).length} 个`
-                : h('span', { className: 'lbt-muted' }, '待团队填写')),
-              h('td', { className: 'lbt-num' }, `${row.daily?.count ?? 0}/${row.caps?.maxDailyOrders ?? '?'}`),
-              h('td', null, row.crew
-                ? `${row.crew.id} ${row.crew.enabled ? '启用' : '停用'}`
-                : h('span', { className: 'lbt-muted' }, '未开团队')),
-              h('td', null, row.enabled ? '启用' : '停用'),
-              h('td', null,
-                h('div', { className: 'lbt-row-actions' },
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onOpen(row.id) }, t('panel.pipeline.view', '查看')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onToggle(row.id, !row.enabled) }, row.enabled ? '停用' : '启用'),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm lbt-btn-danger', disabled: busy, onClick: () => onRemove(row) }, t('panel.action.delete', '删除')))))),
-          empty: '还没有管线：点右上角「+ 新建管线」（只要方向 + 金额）。',
-        })),
-      error ? h('p', { className: 'lbt-error', role: 'alert' }, error) : null)
+        },
+        h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => onToggle(row.id, !row.enabled) }, row.enabled ? t('panel.advanced.disable', '停用') : t('panel.advanced.enable', '启用')),
+        h('button', { type: 'button', className: 'lbt-btn lbt-btn-danger-ghost', disabled: busy, onClick: () => onRemove(row) }, t('panel.action.delete', '删除')),
+        h('span', { className: 'lbt-muted' }, t('panel.advanced.removePlan', '删除前需清空持仓并删除团队。')))
+      }))
   }
-
-
   return { PipelinesManage }
 })

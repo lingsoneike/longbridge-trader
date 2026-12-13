@@ -160,7 +160,7 @@ function renderTradePage(view, navigation = {}) {
   let selectedTab = false
   const hooks = { ...React, useState: (initial) => {
     if (initial && initial.loading === true && initial.data === null) return [{ loading: false, data: panelSnapshot, error: null }, () => {}]
-    if (initial === 'trade' && !selectedTab) {
+    if (initial === 'home' && !selectedTab) {
       selectedTab = true
       return [view, value => { navigation.view = value }]
     }
@@ -183,7 +183,7 @@ function mountTradePage(data, view) {
   const { __testing: { TradePage } } = loadUi({ ...React,
     useState(initial) {
       const seeded = active.root && initial?.loading && initial.data === null
-        ? { loading: false, data, error: null } : active.root && initial === 'trade' ? view : initial
+        ? { loading: false, data, error: null } : active.root && initial === 'home' ? view : initial
       const [cells, index] = cell(seeded)
       return [cells[index], next => { cells[index] = typeof next === 'function' ? next(cells[index]) : next }]
     },
@@ -485,6 +485,130 @@ await check('collaboration shows only host-issued identities for the selected te
     if (!text(active).includes('host-agent-001') || !text(active).includes('仅查看白名单。') || !text(byLabel(active, '交接记录')).includes('摘要已完成交接') || !byText(active, 'button', '启动只读协作')?.props.disabled) throw new Error('real role identity, handoff or in-flight gate missing')
     if (text(byLabel(active, '研究员')).includes('Agent ID')) throw new Error('queued role should not have a fabricated identity')
   } finally { panelSnapshot = snapshot }
+})
+
+await check('research drafts require a scoped manual read and review in either simulator', async () => {
+  const savedFetch = globalThis.fetch
+  const savedWindow = globalThis.window
+  try {
+    for (const mode of ['paper', 'broker-paper', 'live']) {
+      const render = mountTradePage({ ...(mode === 'paper' ? snapshot : brokerSnapshot), ...workspaceTeamsFixture,
+        mode, researchDraftPipelines: [teamPipeline, existingPilotPipeline] }, 'workspace')
+      const select = value => elements(byLabel(render(), '团队工作区'), node => node.type === 'select')[0].props.onChange({ target: { value } })
+      const read = () => byText(byLabel(render(), '研究草稿'), 'button', '查看草稿与复盘') || byText(byLabel(render(), '研究草稿'), 'button', '重新读取草稿与复盘')
+      const row = { runId: 'native:01', symbol: '700.HK', confidence: 0.72, thesis: '<img src=x onerror=alert(1)>' }
+      const review = () => byLabel(render(), `标为已阅 ${row.symbol} 研究草稿 ${row.runId}`)
+      const calls = []
+      const confirms = []
+      let accept = false
+      let release
+      let uncertain = false
+      globalThis.window = { ...savedWindow, confirm: message => { confirms.push(message); return accept } }
+      globalThis.fetch = async (url, init) => {
+        const body = JSON.parse(init.body)
+        calls.push({ url, method: init.method, marker: init.headers['x-longbridge-operator'], body })
+        if (body.action === 'research-draft-list') {
+          if (release === undefined) await new Promise(resolve => { release = resolve })
+          return { ok: true, json: async () => ({ ok: true, data: { mode, pipeline: body.pipeline, drafts: [row], more: true } }) }
+        }
+        if (uncertain) throw new Error('lost response')
+        return { ok: true, json: async () => ({ ok: true, data: { runId: row.runId, status: 'acknowledged' } }) }
+      }
+      if (read()) throw new Error('research mounted before scope selection')
+      select(teamPipeline)
+      if (mode === 'live') {
+        if (read()) throw new Error('research controls visible in live mode')
+        continue
+      }
+      const oldClick = read().props.onClick
+      const first = oldClick()
+      await oldClick()
+      select(existingPilotPipeline)
+      if (!read()?.props.disabled || calls.length !== 1) throw new Error('inflight research did not survive pipeline transition')
+      release()
+      await first
+      if (review()) throw new Error('previous pipeline listing leaked into new selection')
+      select(teamPipeline)
+      await read().props.onClick()
+      if (!review() || !text(render()).includes(row.thesis) || elements(render(), node => node.type === 'img' && node.props.src === 'x').length || !text(render()).includes('最多显示 50 条')) throw new Error('bounded research DTO not rendered as plain text')
+      await review().props.onClick()
+      if (calls.length !== 2 || !confirms[0]?.includes(row.runId)) throw new Error('declined review made a request or did not identify draft')
+      accept = true
+      await review().props.onClick()
+      const expected = { action: 'research-draft-review', mode, pipeline: teamPipeline, runId: row.runId, review: 'acknowledge', confirm: 'REVIEW_RESEARCH_DRAFT' }
+      if (JSON.stringify(calls[2]?.body) !== JSON.stringify(expected) || review() || !text(render()).includes('未创建交易提案')) throw new Error('scoped review did not display its non-trading receipt')
+      await read().props.onClick()
+      uncertain = true
+      await review().props.onClick()
+      if (review() || !text(render()).includes('请重新读取待审草稿并核对') || calls.length !== 5 ||
+        calls.some(c => !c.url.endsWith('/action') || c.method !== 'POST' || c.marker !== '1')) throw new Error('uncertain review retained stale actions or retried')
+    }
+  } finally { globalThis.fetch = savedFetch; globalThis.window = savedWindow }
+})
+
+await check('one-shot diagnostics are scoped manual snapshots; review receipts survive tab navigation', async () => {
+  const savedFetch = globalThis.fetch, savedWindow = globalThis.window
+  const slotMs = Date.UTC(2026, 11, 12, 3, 30)
+  try {
+    for (const mode of ['paper', 'broker-paper']) {
+      const render = mountTradePage({ ...(mode === 'paper' ? snapshot : brokerSnapshot), ...workspaceTeamsFixture,
+        mode, researchDraftPipelines: [teamPipeline, existingPilotPipeline] }, 'workspace')
+      const selector = () => elements(byLabel(render(), '团队工作区'), node => node.type === 'select')[0]
+      const select = value => selector().props.onChange({ target: { value } })
+      const section = () => byLabel(render(), '研究草稿')
+      const read = () => (byText(section(), 'button', '查看草稿与复盘') || byText(section(), 'button', '重新读取草稿与复盘')).props.onClick()
+      const tab = id => elements(render(), node => node.props.id === `lbt-tab-${id}`)[0].props.onClick()
+      const row = { runId: 'native:02', symbol: '700.HK', confidence: 0.72, thesis: 'fixture' }
+      let schedule, calls = 0, release, failRead = false
+      globalThis.window = { ...savedWindow, confirm: () => true }
+      globalThis.fetch = async (_, init) => {
+        calls++
+        const body = JSON.parse(init.body)
+        if (failRead) throw new Error('PRIVATE_ERROR')
+        if (body.mode !== mode || body.pipeline !== teamPipeline) throw new Error('wrong scope')
+        let data
+        if (body.action === 'research-draft-list') data = { mode, pipeline: teamPipeline, drafts: [row], schedule }
+        else if (body.action === 'research-draft-review') {
+          await new Promise(resolve => { release = resolve })
+          data = { runId: row.runId, status: 'dismissed' }
+        } else throw new Error('unexpected action')
+        return { ok: true, json: async () => ({ ok: true, data }) }
+      }
+      select(teamPipeline)
+      if (!text(section()).includes('不会启动任务') || calls) throw new Error('missing manual read hint')
+      for (const [value, expected] of [
+        [undefined, '没有可显示的计划'], [{ state: 'armed', slotMs }, '等待定时触发'],
+        [{ state: 'dispatching', slotMs }, '正在处理'], [{ state: 'stale', slotMs }, '不会补跑'],
+        [{ state: 'denied', code: 'RESEARCH_CREDENTIAL_UNAVAILABLE', slotMs }, '专用密钥'],
+        [{ state: 'denied', code: 'PRIVATE_ERROR', slotMs }, '未通过校验'],
+        [{ state: 'PRIVATE_ERROR', slotMs }, '结果未确认'], [{ state: 'draft-recorded', slotMs: Number.MAX_SAFE_INTEGER }, '结果未确认'],
+        [{ state: 'draft-recorded', slotMs }, '不代表已批准交易'],
+      ]) {
+        schedule = value
+        const before = calls
+        await read()
+        const body = text(section()), time = elements(section(), node => node.type === 'time')[0]
+        if (!body.includes(expected) || body.includes('PRIVATE_ERROR') || calls !== before + 1 ||
+            time?.props.dateTime !== (value?.slotMs === slotMs ? new Date(slotMs).toISOString() : undefined)) throw new Error(`wrong schedule projection: ${expected}`)
+      }
+      failRead = true
+      await read()
+      if (!text(section()).includes('无法读取') || /PRIVATE_ERROR|草稿已写入/.test(text(section()))) throw new Error('stale or raw diagnostics retained')
+      failRead = false
+      await read()
+      const oldSelect = selector().props.onChange
+      const before = calls
+      const review = byLabel(section(), `忽略 ${row.symbol} 研究草稿 ${row.runId}`).props.onClick()
+      oldSelect({ target: { value: existingPilotPipeline } })
+      if (!selector().props.disabled || selector().props.value !== teamPipeline) throw new Error('pipeline switch during review')
+      tab('trade'); render()
+      release(); await review
+      tab('workspace')
+      if (!text(section()).includes('已忽略') || selector().props.disabled || calls !== before + 1) throw new Error('lost or replayed review')
+      select(existingPilotPipeline)
+      if (/已忽略|计划触发时间/.test(text(section()))) throw new Error('out-of-scope receipt')
+    }
+  } finally { globalThis.fetch = savedFetch; globalThis.window = savedWindow }
 })
 
 await check('all three modes share account activity but broker modes never mount local pilot actions', () => {

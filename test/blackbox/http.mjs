@@ -55,6 +55,24 @@ s.test('GET snapshot returns a usable panel payload', async () => {
   assert.ok(!JSON.stringify(data).includes('undefined'), 'payload must not leak undefined literals')
 })
 
+s.test('DSH 0.3 Desktop owner can load balances without requestRejection; revoked sessions cannot', async () => {
+  const controller = new AbortController()
+  const desktopPeer = { principal: { kind: 'owner' }, signal: controller.signal, interactions: 'answer' }
+  const desktop = await boot({ mode: 'paper', paperOnly: true }, { desktopPeer })
+  try {
+    const response = await desktop.call(`${P}/snapshot`, { headers: { origin: undefined } })
+    assert.equal(response.status, 200, code(response))
+    assert.equal(response.json.data.mode, 'paper')
+    assert.ok(response.json.data.account.cash.some(row => row.currency === 'HKD' && Number.isFinite(row.amount ?? row.cash)))
+    assert.deepEqual(response.json.data.account.positions, [])
+    assert.equal(desktop.routes.get(`${P}/snapshot`).auth, 'required')
+    controller.abort()
+    const denied = await desktop.call(`${P}/snapshot`)
+    assert.equal(denied.status, 403)
+    assert.equal(denied.json?.data, undefined)
+  } finally { await desktop.stop(); await desktop.close() }
+})
+
 s.test('an unadmitted request fails closed with AUTH_UNAVAILABLE', async () => {
   gate.admitted = false
   try {

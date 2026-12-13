@@ -24,7 +24,9 @@ define('pages/TradePage', [
   'pages/CrewsManage',
   'pages/WorkspacePage',
   'components/KnowledgeWorkspace',
-], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage, workspacePage, knowledge) => {
+  'pages/Home',
+  'pages/Workbench',
+], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage, workspacePage, knowledge, home, desk) => {
   const { t, EN_PANEL } = locale
   const { money, num, percent, pct, parseSymbols, timeText, dailyQuota, driftRatio, pnlTone } = format
   const { POLL_MS, VIEWS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL, TEAM_DRAFT_PREVIEW, TEAM_DRAFT_SAVE, canDraftPilot, canOperateBrokerPaper } = constants
@@ -56,7 +58,7 @@ define('pages/TradePage', [
   const { PipelinesManage } = pipelinesManage
   const { CrewsManage } = crewsManage
   const { WorkspacePage } = workspacePage
-  function TradePage({ layout }) {
+  function TradePage({ layout, workspace }) {
     const [state, setState] = React.useState({ loading: true, data: null, error: null })
     const [modeBusy, setModeBusy] = React.useState(false)
     const [confirmOpen, setConfirmOpen] = React.useState(false)
@@ -69,7 +71,7 @@ define('pages/TradePage', [
     const [teamContext, setTeamContext] = React.useState(null)
     const [teamReport, setTeamReport] = React.useState(null)
     const [autoRefresh, setAutoRefresh] = React.useState(true)
-    const [view, setView] = React.useState('trade')
+    const [view, navigate] = React.useState('home')
     const [limitsBusy, setLimitsBusy] = React.useState(false)
     const [removeTarget, setRemoveTarget] = React.useState(null)
     const [removeBusy, setRemoveBusy] = React.useState(false)
@@ -83,6 +85,7 @@ define('pages/TradePage', [
     const [poolError, setPoolError] = React.useState(null)
     const alive = React.useRef(true)
     const loadSeq = React.useRef(0)
+    const snapshotPending = React.useRef(false)
     const detailSeq = React.useRef(0)
     const crewSeq = React.useRef(0)
     const [cancelling, setCancelling] = React.useState(null)
@@ -94,30 +97,74 @@ define('pages/TradePage', [
     const [teamDraftReport, setTeamDraftReport] = React.useState(null)
     const [brokerPaperBusy, setBrokerPaperBusy] = React.useState(false)
     const brokerPaperPending = React.useRef(false)
+    const researchPending = React.useRef(false)
+    const [researchBusy, setResearchBusy] = React.useState(false)
+    const [researchReceipt, setResearchReceipt] = React.useState(null)
+    const trialFlight = React.useRef(false)
+    const [trialBusy, setTrialBusy] = React.useState(false)
+    const [trialReceipt, setTrialReceipt] = React.useState(null)
     const brokerPaperRequestIds = React.useRef(new Map())
     const collaborationStarts = React.useRef(new Set())
     const modeTransition = React.useRef({ pending: false, generation: 0 })
     const currentSnapshot = React.useRef(state.data)
     const modeGeneration = modeTransition.current.generation
+    const [section, setSection] = React.useState('desk')
+    const [goal, saveGoal] = React.useState(null)
+    const titleRef = React.useRef(null)
+    const [focus, setFocus] = React.useState(null)
+    const [handled, setHandled] = React.useState(null)
+    const topic = focus && focus.mode === state.data?.mode ? focus.topic : null
+    const setView = next => { setFocus(null); navigate(next) }
+    React.useEffect(() => {
+      if (topic || view !== 'home') titleRef.current?.focus()
+    }, [topic, view === 'home'])
+    const openFromHome = (target, id, viaMenu, pipeline, ticketId) => {
+      if (trialFlight.current) return
+      if (target === 'more') return setView('trade')
+      const latest = currentSnapshot.current
+      if (!latest || latest.mode !== state.data?.mode) return
+      if (id) {
+        const request = home.requestFor(latest)
+        if (request?.id !== id || request.topic !== target) return load()
+        setHandled(id)
+      }
+      const next = home.destination(target)
+      if (!next) return
+      setFocus({ topic: target, mode: latest.mode, ticketId, pipeline })
+      setWorkspacePipeline(pipeline || '')
+      navigate(next)
+    }
+    React.useEffect(() => {
+      if (focus && !topic) setView('home')
+    }, [focus, topic])
 
-    React.useEffect(() => () => {
-      alive.current = false
+    React.useEffect(() => {
+      alive.current = true
+      return () => { alive.current = false }
     }, [])
 
     const load = React.useCallback(async (quiet, scoped = false) => {
       // Only the newest snapshot may paint. A slow poll from before a mode
       // switch must not overwrite the fresh state with a stale one.
       const seq = ++loadSeq.current
+      snapshotPending.current = true
       if (!quiet) setState((prev) => ({ ...prev, loading: true }))
       try {
         const data = await api('/snapshot')
+        if (!Array.isArray(data?.account?.cash) || !Array.isArray(data.account.positions)) throw new Error('Invalid account snapshot')
         if (alive.current && seq === loadSeq.current) {
+          if (data.mode !== 'paper' || !data.paperTrialAvailable) setTrialReceipt(null)
           currentSnapshot.current = data
           setState({ loading: false, data, error: null })
         }
       } catch (error) {
-        if (alive.current && seq === loadSeq.current) setState((prev) => ({ ...prev, loading: false, error: scoped ? prev.error : error.message }))
+        if (alive.current && seq === loadSeq.current) {
+          const reason = home.loadError(error)
+          setState((prev) => ({ ...prev, loading: false, error: scoped ? prev.error : reason }))
+        }
         if (scoped) throw error
+      } finally {
+        if (seq === loadSeq.current) snapshotPending.current = false
       }
     }, [])
 
@@ -203,15 +250,17 @@ define('pages/TradePage', [
       setPipelineError(null)
       const seq = detailSeq.current
       try {
-        await api('/action', {
+        const result = await api('/action', {
           method: 'POST',
           body: JSON.stringify({ action: 'pipeline-update', pipeline: id, confirm: 'UPDATE', patch: { caps } }),
         })
         await load(true)
         // A detail switch while the update was in flight must win over this reload.
         if (detailSeq.current === seq) await loadDetail(id)
+        return result
       } catch (error) {
         setPipelineError(error.message)
+        return { error: error.message }
       } finally {
         if (alive.current) setPipelineBusy(false)
       }
@@ -248,6 +297,40 @@ define('pages/TradePage', [
     const currentAccount = () => !modeTransition.current.pending && modeGeneration === modeTransition.current.generation
       && state.data?.mode === currentSnapshot.current?.mode ? currentSnapshot.current : null
 
+    const runResearchDraftAction = async (action, mode, pipeline, row, review) => {
+      const startedGeneration = modeTransition.current.generation
+      const stillCurrent = () => {
+        const current = currentAccount()
+        return alive.current && startedGeneration === modeTransition.current.generation &&
+          current?.mode === mode && current.researchDraftPipelines?.includes(pipeline)
+      }
+      if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
+      if (researchPending.current) throw new Error('上一项草稿操作尚未结束。')
+      researchPending.current = action
+      setResearchBusy(action)
+      setResearchReceipt(old => old?.mode === mode && old.pipeline === pipeline ? null : old)
+      try {
+        const extra = action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
+        const result = await api('/action', { method: 'POST', headers: operatorHeaders,
+          body: JSON.stringify({ action, mode, pipeline, ...extra }) })
+        if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
+        if (row) {
+          if (result?.runId !== row.runId || result.status !== (review === 'acknowledge' ? 'acknowledged' : 'dismissed')) {
+            throw new Error('返回状态不匹配。')
+          }
+          setResearchReceipt({ mode, pipeline, text: `已${review === 'acknowledge' ? '阅' : '忽略'} ${row.symbol} 的草稿。未创建交易提案。` })
+        }
+        return result
+      } catch (error) {
+        if (row && alive.current) setResearchReceipt({ mode, pipeline, error: true,
+          text: '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
+        throw error
+      } finally {
+        researchPending.current = false
+        if (alive.current) setResearchBusy(false)
+      }
+    }
+
     const startCollaboration = async (pipeline) => {
       const current = currentAccount()
       const entries = current?.teamCollaboration || {}
@@ -276,7 +359,7 @@ define('pages/TradePage', [
     const cancelOrder = async (orderId) => {
       const current = currentAccount()
       const mode = current?.mode
-      if (!mode || modeBusy || brokerPaperPending.current || cancelling !== null || (mode === 'live' && !current.channels.credentials)
+      if (!mode || state.error || desk.uncertain(current) || modeBusy || brokerPaperPending.current || cancelling !== null || (mode === 'live' && !current.channels.credentials)
         || (mode === 'broker-paper' && current.brokerPaperReadOnly)) return
       const brokerOperator = canOperateBrokerPaper(current)
       if (brokerOperator !== canOperateBrokerPaper(state.data)) return
@@ -322,6 +405,7 @@ define('pages/TradePage', [
 
     const runBrokerPaperAction = async (action, body) => {
       const current = currentAccount()
+      if ((state.error || desk.uncertain(current || {})) && action !== 'broker-paper-preflight') return null
       const local = action.startsWith('local-paper-')
       const localConfirm = { 'local-paper-propose':'PROPOSE_LOCAL_PAPER', 'local-paper-review':'REVIEW_LOCAL_PAPER', 'local-paper-execute':'EXECUTE_LOCAL_PAPER' }
       const confirm = local ? localConfirm[action] : brokerPaperConfirm[action]
@@ -430,6 +514,7 @@ define('pages/TradePage', [
 
     const runPilotAction = async (name, body) => {
       const paperAction = name.startsWith('team-paper-')
+      if (paperAction && (!currentAccount() || state.error || desk.uncertain(currentAccount()))) return null
       const resumeAction = name === 'team-cycle-resume'
       const draftAction = name === TEAM_DRAFT_PREVIEW || name === TEAM_DRAFT_SAVE
       const operatorAction = paperAction || operatorPilotActions.has(name)
@@ -588,12 +673,29 @@ define('pages/TradePage', [
       if (!autoRefresh) return undefined
       const timer = setInterval(() => {
         if (globalThis.document?.visibilityState === 'hidden') return
-        load(true)
+        // A 15s poll must not invalidate a pending 20s request on every tick.
+        if (!snapshotPending.current) load(true)
         // 详情弹窗开着的时候也要跟着刷新，否则看的是打开那一刻的旧数字。
         if (pipelineDialog?.kind === 'detail') loadDetail(pipelineDialog.id, true)
       }, POLL_MS)
       return () => clearInterval(timer)
     }, [load, loadDetail, autoRefresh, pipelineDialog?.kind, pipelineDialog?.id])
+
+    // Mark the cached observation stale even when automatic refresh is paused.
+    // This timer only redraws; it never requests a fresh account or runs a task.
+    const [, redrawWatch] = React.useState(0)
+    const observedAt = state.data?.simulationWatch?.at
+    React.useEffect(() => {
+      if (!Number.isFinite(observedAt)) return
+      const expire = () => redrawWatch(n => n + 1)
+      const remaining = observedAt + 60001 - Date.now()
+      const timer = remaining > 0 && remaining <= 60001 ? setTimeout(expire, remaining) : null
+      globalThis.document?.addEventListener?.('visibilitychange', expire)
+      return () => {
+        if (timer !== null) clearTimeout(timer)
+        globalThis.document?.removeEventListener?.('visibilitychange', expire)
+      }
+    }, [observedAt])
 
     // Esc closes whatever dialog is open (keyboard users should not need the mouse).
     const dialogOpen = Boolean(pipelineDialog || confirmOpen || removeTarget || crewDetail || closeTarget)
@@ -648,8 +750,10 @@ define('pages/TradePage', [
     }, [dialogOpen])
 
     const choices = modeChoices(state.data)
-    const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy
-    const canSwitchMode = (next) => !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
+    const reviewingResearch = researchBusy === 'research-draft-review'
+    const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy || reviewingResearch
+    const canSwitchMode = (next) => !trialFlight.current && !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
+      && researchPending.current !== 'research-draft-review'
       && !!currentAccount() && next !== state.data.mode && choices.some(option => option.id === next && option.allowed)
 
     const switchMode = async (next, confirm) => {
@@ -670,6 +774,9 @@ define('pages/TradePage', [
         setTeamContext(null)
         setTeamReport(null)
         setTeamDraftReport(null)
+        setResearchReceipt(null)
+        setTrialReceipt(null)
+        saveGoal(null)
         // A failed reload must not expose controls backed by the previous account.
         currentSnapshot.current = null
         setState({ loading: true, data: null, error: null })
@@ -710,13 +817,10 @@ define('pages/TradePage', [
     }
 
     const data = state.data
-    if (!data && state.loading) {
-      return h('div', { className: 'lbt-root' }, h(Style, null), h(Empty, null, '正在加载交易面板…'))
-    }
     if (!data) {
-      return h('div', { className: 'lbt-root' }, h(Style, null),
-        h(Empty, null, `读取失败：${state.error || '未知错误'}`),
-        h('button', { type: 'button', className: 'lbt-btn', onClick: () => load() }, '重试'))
+      return h('div', { className: 'lbt-root lbh-shell' }, h(Style, null), h(home.Home, {
+        loading: state.loading, reason: state.error, onRefresh: () => load(), onChat: () => layout.selectPanel(null),
+      }))
     }
 
     const live = data.mode === 'live'
@@ -749,7 +853,7 @@ define('pages/TradePage', [
         ? `${row.currency} 上限 ${row.limit} 笔`
         : `${row.currency} 名义 ${num(row.notional, 0)}/${num(row.notionalLimit, 0)}`))
       .join(' · ')
-    const pendingTickets = (data.tickets || []).filter((ticket) => ticket.status === 'approved' || ticket.status === 'proposed')
+    const pendingTickets = (data.tickets || []).filter(ticket => ['approved','proposed'].includes(ticket.status) && (ticket.expiresAt == null || ticket.expiresAt > Date.now()))
     const guardCount = (data.guard || []).length
     const restingCount = (data.resting || []).length
 
@@ -783,11 +887,28 @@ define('pages/TradePage', [
       onOpenPipeline: openPipeline,
       onCreatePipeline: openCreatePipeline,
     }
+    const request = home.requestFor(data)
+    const model = desk.project(data, { stale: Boolean(state.error), quotaFull, request: request?.id === handled ? null : request })
+    const focusedId = topic && focus.ticketId
+    const focusedTicket = focusedId && model.tickets.find(x => x.id === focusedId && x.topic === topic && x.pipeline === focus.pipeline)
+    const blocked = Boolean(state.error || desk.uncertain(data))
+    const onDraft = typeof workspace?.startSession === 'function' ? async options => {
+      if (!currentAccount()) throw new Error('Account changed')
+      await workspace.startSession(undefined, options)
+      await layout.selectPanel(null)
+    } : null
     const workspaceProps = {
+      focusedId, focusedTicket, onLater: () => setView('home'), onOrders: () => openFromHome('orders'),
+      blocked: blocked || Boolean(focusedId && !focusedTicket),
+      onAdjust: onDraft ? async () => {
+        try { await onDraft({ whenDraftExists: 'keep', prompt: t('panel.desk.adjustPrompt','请先用 lb_status 只读核对当前账户和权限。问我想调整哪份建议，解释风险和可选方案；不要创建或批准提案、申请授权、提交或修改订单。') }) }
+        catch { window.alert(t('panel.home.failed','无法打开对话，请从侧边栏进入会话。')) }
+      } : null,
+      topic,
       data, live, brokerPaper, brokerLike, pendingTickets, cancelling,
-      cancelDisabled: modeBusy || brokerPaperBusy || (live && !data.channels.credentials),
+      cancelDisabled: blocked || modeBusy || brokerPaperBusy || (live && !data.channels.credentials),
       onCancelOrder: cancelOrder,
-      onReplaceOrder: canOperateBrokerPaper(state.data) ? async row => {
+      onReplaceOrder: !blocked && canOperateBrokerPaper(state.data) ? async row => {
         const raw = window.prompt(`${row.symbol} · 委托 ${row.id}\n当前限价 ${row.price}。仅支持更保守的价格（买单降价，卖单提价）。`, '')
         if (raw == null || !raw.trim()) return
         const price = Number(raw)
@@ -801,17 +922,42 @@ define('pages/TradePage', [
       } : null,
       brokerPaperBusy: modeBusy || brokerPaperBusy || cancelling !== null,
       onBrokerPaperAction: runBrokerPaperAction,
-      onOpenOperationsView: destination => {
-        setView(destination)
-        globalThis.document?.getElementById(`lbt-tab-${destination}`)?.focus()
-      },
+      researchDraftsDisabled: modeBusy || Boolean(researchBusy),
+      researchReceipt: researchReceipt?.mode === data.mode ? researchReceipt : null,
+      onResearchDraftAction: runResearchDraftAction,
       onPaperReadonlyProbe: pipeline => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ action: 'broker-paper-readonly-probe', pipeline, confirm: 'CHECK_PAPER_READONLY' }) }),
+      trialBusy, trialReceipt,
+      onPaperTrial: async (body, generation) => {
+        const current = currentAccount()
+        if (trialFlight.current) throw new Error('Trial busy')
+        if (blocked || current?.mode !== 'paper' || !current.paperTrialAvailable || desk.uncertain(current)) {
+          if (body.change && alive.current && current?.mode === 'paper') setTrialReceipt({ failed:true, invalid:true })
+          throw new Error('Trial unavailable')
+        }
+        trialFlight.current = true
+        setTrialBusy(true)
+        try {
+          const row = await api('/action', { method:'POST', headers:operatorHeaders, body:JSON.stringify({ ...body, mode:'paper' }) })
+          if (row?.mode !== 'paper' || row.trialOnly !== true || !Number.isSafeInteger(row.generation) || row.generation < 0) throw new Error('Trial response')
+          if (body.action==='paper-trial-read' && (typeof row.readOnly!=='boolean' || 'token' in row || 'expiresAt' in row)) throw new Error('Trial read response')
+          if (body.change && (row.change !== body.change || row.generation !== generation+1)) throw new Error('Trial receipt')
+          if (alive.current && currentAccount()?.paperTrialAvailable) setTrialReceipt(body.change ? { change:body.change, generation:row.generation } : null)
+          return row
+        } catch (error) {
+          if (body.change && alive.current && currentAccount()?.paperTrialAvailable) setTrialReceipt({ failed:true, invalid:['TRIAL_CHANGED','TRIAL_CONFIRM','TRIAL_SCOPE','TEAM_PAPER_ONLY'].includes(error.code) })
+          throw error
+        } finally {
+          trialFlight.current = false
+          if (alive.current) setTrialBusy(false)
+        }
+      },
       onKnowledgeAction: (action, body) => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) }),
       onAgentPaperPairing: (action, body = {}) => {
+        if ((blocked || desk.uncertain(currentAccount() || {})) && (['agent-paper-request-approve','agent-paper-replace-approve','agent-paper-cancel-approve'].includes(action) || body.confirm === 'BIND_AGENT_PAPER_DIRECT')) throw new Error('Verify account first')
         if (!currentAccount()?.agentPaperPairingAvailable) throw new Error('模拟盘配对已关闭。')
         return api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) })
       },
-      closeDisabled: modeBusy || closeBusy,
+      closeDisabled: blocked || modeBusy || closeBusy,
       onClosePosition: askClosePosition,
     }
 
@@ -843,16 +989,36 @@ define('pages/TradePage', [
       }, state.loading ? t('panel.action.loading', '刷新中…') : t('panel.action.refresh', '刷新')),
     ]
 
-    return h('div', { className: 'lbt-root' },
+    const settingsBusy = poolBusy || pipelineBusy
+    const locked = modeBusy || accountBusy || settingsBusy || dialogOpen || !!researchBusy || trialBusy
+    const select = key => {
+      if (locked) return
+      if (key === 'settings') return openFromHome('settings')
+      setSection(key)
+      setView('home')
+    }
+    const frame = { select, count: model.tasks.length, disabled: locked, page: view === 'settings' ? 'settings' : section }
+    const back = h(home.Back, { disabled: locked, text: t('panel.desk.back','返回'), onClick: () => setView('home') })
+    if (view === 'home' || (focus && !topic)) {
+      return h('div', { className: 'lbt-root lbh-shell', key: 'home' }, h(Style, null), h(desk.Frame, frame, h(desk.Workbench, {
+        key: data.mode, data, page: section, model, select, goal: goal?.mode === data.mode ? goal : null, saveGoal, operator: workspaceProps, label: home.label, modeName: home.modeName, accountSummary: home.accountSummary,
+        loading: state.loading, stale: Boolean(state.error), autoRefresh, onIgnore: setHandled, onResume: () => { setAutoRefresh(true); load() },
+        onOpen: openFromHome, onRefresh: () => load(), onChat: () => layout.selectPanel(null), onDraft,
+        onBrief: onDraft ? () => onDraft(home.checkAccountDraft()) : null,
+      })))
+    }
+    const modePicker = h(ModeSwitch, { mode: data.mode, choices, busy: modeBusy || accountBusy || settingsBusy, onPick: pick })
+    const environment = h(EnvLine, { live, brokerPaper, brokerPaperReadOnly: data.brokerPaperReadOnly,
+      brokerPaperOperator: canOperateBrokerPaper(data), credentials: data.channels.credentials })
+    return h('div', { className: 'lbt-root lbh-shell', key: 'details' },
       h(Style, null),
-      h('div', { className: 'lbt-page' },
-        h(TopBar, {
-          source: data.source,
-          actions: topActions,
-          modeSwitch: h(ModeSwitch, { mode: data.mode, choices, busy: modeBusy || accountBusy, onPick: pick }),
-          environment: h(EnvLine, { live, brokerPaper, brokerPaperReadOnly: data.brokerPaperReadOnly,
-            brokerPaperOperator: canOperateBrokerPaper(data), credentials: data.channels.credentials }),
-        }),
+      h(desk.Frame, frame, h('div', { className: topic ? 'lbt-page lbx-page lba' : 'lbt-page lbx-page lbx-advanced lba' },
+        h('div',{className:'lbw-line'},back,topic && topic !== 'settings' ? topActions.slice(1) : null),
+        blocked && !state.error ? h('div',{role:'alert',className:'lbt-banner lbt-warn'},t('panel.home.uncertain','有订单还没确认结果，可能已经成交。请先核对，不要重复提交。')) : null,
+        topic ? h('h1', { className: 'lbh-heading', ref: titleRef, tabIndex: -1 }, home.label(topic), h('span', { className: 'lbh-mode', 'data-live': live }, home.modeName(data)))
+          : h(TopBar, { titleRef, mode: home.modeName(data), live, source: data.source,
+              actions: view === 'settings' ? null : topActions.slice(1),
+              modeSwitch: view === 'settings' ? null : modePicker, environment }),
         h(StatusBanners, {
           live,
           credentials: data.channels.credentials,
@@ -861,26 +1027,32 @@ define('pages/TradePage', [
           quotaHot,
           quotaText,
         }),
-        h(ViewTabs, { view, onSelect: setView, onKeyDown: onTabKeyDown }),
+        topic ? null : h(ViewTabs, { view, onSelect: setView, onKeyDown: onTabKeyDown }),
+        topic === 'account' ? h('div', { className: 'lbh lbh-detail' }, h(home.Account, { data })) : null,
 
         view === 'trade'
-          ? h(ViewPanel, { view: 'trade' },
-              h(OverviewView, { p: overviewProps, onManagePipelines: () => setView('pipelines'), onWorkspace: () => openWorkspace() }),
+          ? h(topic ? 'section' : ViewPanel, { view: 'trade' },
+              h(OverviewView, { p: overviewProps, topic, onManagePipelines: () => { setView('pipelines'); globalThis.document?.getElementById('lbt-tab-pipelines')?.focus() }, onWorkspace: () => openWorkspace() }),
               h(Footer, { generatedAt: data.generatedAt, autoRefresh }))
           : view === 'knowledge'
-            ? h(ViewPanel, { view: 'knowledge' }, h(knowledge.KnowledgeWorkspace, { onAction: workspaceProps.onKnowledgeAction }))
+            ? h(topic ? 'section' : ViewPanel, { view: 'knowledge' }, h(knowledge.KnowledgeWorkspace, { onAction: workspaceProps.onKnowledgeAction }))
           : view === 'settings'
-            ? h(ViewPanel, { view: 'settings' },
+            ? h(topic ? 'section' : ViewPanel, { view: 'settings' },
                 h(SettingsPage, {
-                  data,
-                  busy: poolBusy || pipelineBusy,
-                  error: poolError || pipelineError,
+                  key: data.mode, data, modePicker, environment,
+                  reset: topActions[0], refresh: topActions.slice(1),
+                  busy: settingsBusy || modeBusy || accountBusy,
+                  poolBusy, stale: Boolean(state.error),
+                  onAdvice: typeof workspace?.startSession === 'function' ? async () => {
+                    await workspace.startSession(undefined, { whenDraftExists: 'keep', prompt: t('panel.options.prompt', '请只读查看长桥当前账户权限和预算分配，用日常语言解释短线、长线比例和风险。先问我的目标，再拟一份方案供我考虑。不要修改设置、申请权限或交易。') })
+                    await layout.selectPanel(null)
+                  } : null,
                   onAllocate: allocatePools,
-                  onGoPipelines: () => setView('pipelines'),
+                  onGoPipelines: () => openFromHome('pipelines'),
                   onSaveCaps: savePipelineCaps,
                 }))
             : view === 'pipelines'
-              ? h(ViewPanel, { view: 'pipelines' },
+              ? h(topic ? 'section' : ViewPanel, { view: 'pipelines' },
                   h(PipelinesManage, {
                     data,
                     busy: pipelineBusy,
@@ -891,11 +1063,11 @@ define('pages/TradePage', [
                     onRemove: askRemovePipeline,
                   }))
               : view === 'crews'
-                ? h(ViewPanel, { view: 'crews' }, h(CrewsManage, {
+                ? h(topic ? 'section' : ViewPanel, { view: 'crews' }, h(CrewsManage, {
                     data,
                     busy: pipelineBusy,
                     error: pipelineError,
-                    brief: crewBrief,
+                    brief: crewBrief, onHideBrief: () => setCrewBrief(null),
                     onOpenTeam: openCrew,
                     onPrompt: showCrewPrompt,
                     onRotate: askRotateCrew,
@@ -904,13 +1076,14 @@ define('pages/TradePage', [
                     onDetail: openCrewDetail,
                     onWorkspace: openWorkspace,
                   }))
-                : h(ViewPanel, { view: 'workspace' }, h(WorkspacePage, {
+                : h(topic ? 'section' : ViewPanel, { view: 'workspace' }, h(WorkspacePage, {
                     p: workspaceProps,
                     orderError: orderError?.mode === data.mode ? orderError.message : null,
                     collaboration: { autoRefresh, disabled: modeBusy, onStart: startCollaboration, onRefresh: refreshCollaboration },
                     pilot: {
                       busy: pilotBusy || modeBusy, error: pilotError,
-                      selectedPipeline: workspacePipeline, onSelectPipeline: setWorkspacePipeline,
+                      selectedPipeline: workspacePipeline, reviewingResearch, blocked:workspaceProps.blocked, focusedId,
+                      onSelectPipeline: id => { if (researchPending.current !== 'research-draft-review') setWorkspacePipeline(id) },
                       teamContext, teamReport, teamDraftReport,
                       onPilotActivate: row => {
                         if (window.confirm(`激活 ${row.pipeline} 本地模拟盘试点？不包含券商或实盘权限。配置摘要：${row.digest}`)) {
@@ -1010,7 +1183,7 @@ define('pages/TradePage', [
               onCancel: () => setConfirmOpen(false),
               onConfirm: (text) => switchMode('live', text),
             })
-          : null))
+          : null)))
   }
 
   // ---- 侧边栏图标（betterSidebar 注册用）---------------------------------

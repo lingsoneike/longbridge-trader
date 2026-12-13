@@ -85,6 +85,7 @@ s.test('reuses proposal idempotency, signed review and a single local fill', asy
   assert.equal((await action(ticketAction('review', ticket.ticketId))).status, 'approved')
   await assert.rejects(() => app.tools.get('lb_execute_ticket').execute({ ticketId: ticket.ticketId }, {}), /面板创建/)
   assert.equal((await snapshot()).localPaperOperatorTickets[0].status, 'approved')
+  assert.equal((await snapshot()).localPaperOperatorTickets[0].currency, 'HKD')
   const originalQuote = fake.contexts.quote.quote
   let reached, release
   const atQuote = new Promise(resolve => { reached = resolve })

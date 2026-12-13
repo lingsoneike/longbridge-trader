@@ -1,10 +1,9 @@
 // CrewsManage — pages/CrewsManage
-define('pages/CrewsManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/table'], (locale, format, constants, primitives, table) => {
+define('pages/CrewsManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/ManagedItem'], (locale, format, constants, primitives, { ManagedItem }) => {
 const { t } = locale
 const { money, num, timeText, pnlTone } = format
 const { CREW_ROLE_LABEL } = constants
-const { Card, Badge } = primitives
-const { Table } = table
+const { Badge } = primitives
   const blockerLabels = {
     SPEC_REMOVED: '未加载试点配置', CONFIG_DRIFT: '配置摘要已变化', PILOT_EXPIRED: '试点已到期',
     PIPELINE_DRIFT: '管线与试点配置不一致', MODE_NOT_LOCAL_PAPER: '当前不是插件模拟盘',
@@ -19,7 +18,7 @@ const { Table } = table
   const paperField = (label, control, { full, hint } = {}) => h('label', { className: `lbt-field${full ? ' lbt-field-full' : ''}` },
     h('span', { className: 'lbt-field-label' }, label), control, hint ? h('small', null, hint) : null)
 
-  function PaperOperator({ row, busy, onAction, latest }) {
+  function PaperOperator({ row, focusedId, busy, onAction, latest }) {
     const request = React.useRef(null)
     const binding = { digest: row.digest, fence: row.cycle.fence }
     const submit = async (event) => {
@@ -34,11 +33,12 @@ const { Table } = table
       })
       if (result?.ticketId) request.current = null
     }
-    const tickets = row.operatorTickets || []
+    const tickets = (row.operatorTickets || []).filter(x=>!focusedId || focusedId === x.id)
     return h('section', { className: 'lbt-operator', 'aria-label': '人工票据' },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h3', null, '人工票据 · 仅本地模拟盘'), h('p', null, '提交提案后，再单独审核和执行。不会向券商下单。')),
         h(Badge, { tone: 'ok' }, '无需输入凭证')),
+      focusedId ? null : h('details', { className: 'lbx-manual' },h('summary',null,t('panel.desk.manual','手动填写模拟市价建议')),
       h('form', { className: 'lbt-operator-form', onSubmit: submit, onChange: () => { request.current = null } },
         paperField('白名单标的', h('select', { className: 'lbt-sel', name: 'symbol', disabled: busy, required: true }, ...row.spec.symbols.map(symbol => h('option', { key: symbol, value: symbol }, symbol)))),
         paperField('方向', h('select', { className: 'lbt-sel', name: 'side', disabled: busy }, h('option', { value: 'buy' }, '买入'), h('option', { value: 'sell' }, '卖出减仓'))),
@@ -46,7 +46,7 @@ const { Table } = table
         paperField('置信度（0–1）', h('input', { className: 'lbt-input', name: 'confidence', type: 'number', min: '0.01', max: 1, step: '0.01', placeholder: '例如 0.70', disabled: busy, required: true })),
         paperField('证据编号', h('input', { className: 'lbt-input', name: 'evidence', type: 'text', placeholder: '例如 E000001', disabled: busy, required: row.spec.minEvidence > 0 }), { full: true, hint: '多个编号用逗号分隔' }),
         paperField('提案理由', h('textarea', { className: 'lbt-textarea', name: 'thesis', minLength: row.spec.minThesisChars, maxLength: 1200, rows: 3, disabled: busy, required: true }), { full: true, hint: `至少 ${row.spec.minThesisChars} 字` }),
-        h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', { type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy }, '建立本地模拟市价提案'))),
+        h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', { type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy }, '建立本地模拟市价提案')))),
       latest?.result?.ticketId ? h('p', { className: 'lbt-operator-receipt', role: 'status' },
         `${latest.result.ticketId} · ${ticketReceiptLabels[latest.result.status] || '已收到操作回执'}`) : null,
       h('div', { className: 'lbt-operator-tickets' },
@@ -76,82 +76,70 @@ const { Table } = table
     })
   }
 
-  function CrewsManage({ data, busy, error, brief, onOpenTeam, onPrompt, onRotate, onClose, onRemove, onDetail, onWorkspace }) {
+  function CrewsManage({ data, busy, error, brief, onHideBrief, onOpenTeam, onPrompt, onRotate, onClose, onRemove, onDetail, onWorkspace }) {
     const crews = data.crews || []
-    const pipelines = data.pipelines || []
-    const covered = new Set(crews.map((crew) => crew.pipeline))
-    const openable = pipelines.filter((pipeline) => !covered.has(pipeline.id))
+    const covered = new Set(crews.map(crew => crew.pipeline))
+    const openable = (data.pipelines || []).filter(plan => !covered.has(plan.id))
     const [pick, setPick] = React.useState('')
-    const target = pick || (openable[0] ? openable[0].id : '')
+    const target = openable.some(plan => plan.id === pick) ? pick : !pick ? openable[0]?.id || '' : ''
     const workspaceCrewIds = new Set(workspaceTeams(data).map(({ crew }) => crew.id))
+    const action = (text, onClick, blocked = false, danger = false) => h('button', {
+      type: 'button', className: danger ? 'lbt-btn lbt-btn-danger-ghost' : 'lbt-btn', disabled: busy || blocked, onClick,
+    }, text)
     return h('div', { className: 'lbt-manage' },
+      h('header', { className: 'lba-line' }, h('div', null,
+        h('h2', null, t('panel.view.crews', '团队管理'), ' · ', crews.length, ' / 12'),
+        h('p', null, t('panel.advanced.teamHint', '每个交易计划可配一个团队。已关闭的团队仍占用名额。')))),
+      openable.length ? h('div', { className: 'lbx-item lba-create' },
+        h('label', { className: 'lbt-inline-form' }, t('panel.home.pipelines', '交易计划'),
+          h('select', { className: 'lbt-sel', value: target, disabled: busy, onChange: event => setPick(event.target.value) },
+            !target ? h('option', { value: '', disabled: true }, t('panel.advanced.choose', '选择交易计划')) : null,
+            ...openable.map(plan => h('option', { key: plan.id, value: plan.id }, [plan.name, plan.id].filter(Boolean).join(' · '))))),
+        h('button', { type: 'button', className: 'lbh-button lbh-primary', disabled: busy || !target, onClick: () => onOpenTeam(target) }, t('panel.crew.open', '开团队'))) : null,
       error ? h('p', { className: 'lbt-banner lbt-error', role: 'alert' }, error) : null,
-      h(Card, {
-        title: '团队管理',
-        hint: `${crews.length} 个团队 · 一条管线一个团队 · 上限 12（已关闭的也占位）`,
+      brief ? h('section', { className: 'lbt-banner lbt-warn' },
+        h('div', { className: 'lba-line' }, h('strong', { role: 'status' }, t('panel.advanced.private', '已获取团队提示词，含凭证，请勿分享或粘贴到聊天。')),
+          action(t('panel.advanced.clear', '清除显示'), onHideBrief)),
+        h('details', { className: 'lba-secret' }, h('summary', null, t('panel.advanced.show', '显示敏感内容')),
+          h('textarea', { className: 'lbt-textarea lbt-brief', readOnly: true, rows: 12, value: brief, 'aria-label': t('panel.advanced.show', '显示敏感内容') }))) : null,
+      !crews.length ? h('p', { className: 'lba-empty' }, openable.length ? t('panel.advanced.newTeam', '选择一个交易计划，为它创建团队。') : t('panel.advanced.needPlan', '请先在「交易计划」中新建计划，再为它创建团队。')) : null,
+      crews.map(crew => h(ManagedItem, {
+        key: crew.id, symbol: 'crews', id: crew.id, title: crew.name || crew.id, enabled: crew.enabled,
+        description: [crew.pipelineMissing ? t('panel.advanced.removed', '计划已删除') : crew.pipelineName, crew.pipeline].filter(Boolean).join(' · '),
+        primary: h(React.Fragment, null,
+          workspaceCrewIds.has(crew.id) ? action(t('panel.view.workspace', '工作区'), () => onWorkspace(crew.pipeline)) : null,
+          action(t('panel.advanced.detail', '详情'), () => onDetail(crew.id))),
+        facts: [
+          [t('panel.advanced.roles', '分工'), (crew.roles || []).map(id => CREW_ROLE_LABEL[id] || id).join(' / ') || '—'],
+          [t('panel.advanced.pnl', '已实现盈亏'), crew.stats?.fills ? h('span', { className: pnlTone(crew.stats.realized) }, num(crew.stats.realized, 0)) : '—'],
+          [t('panel.advanced.records', '成交 / 平仓次数'), [crew.stats?.fills ?? 0, crew.stats?.closes ?? 0].join(' / ')],
+          [t('panel.advanced.updated', '最近更新'), timeText(crew.updatedAt)],
+        ],
       },
-        h('div', { className: 'lbt-inline-form' },
-          h('span', { className: 'lbt-field-label' }, '给管线开团队：'),
-          h('select', {
-            className: 'lbt-sel',
-            value: target,
-            'aria-label': '给哪条管线开团队',
-            disabled: busy || !openable.length,
-            onChange: (event) => setPick(event.target.value),
-          }, openable.length
-            ? openable.map((pipeline) => h('option', { key: pipeline.id, value: pipeline.id }, `${pipeline.id} ${pipeline.name}`))
-            : h('option', { value: '' }, '每条管线都有团队了')),
-          h('button', {
-            type: 'button',
-            className: 'lbt-btn lbt-btn-primary lbt-btn-sm',
-            disabled: busy || !target,
-            onClick: () => onOpenTeam(target),
-          }, busy ? t('panel.action.creating', '开通中…') : t('panel.crew.open', '开团队'))),
-        h('p', { className: 'lbt-muted' },
-          '团队凭证仅供管线使用。本地人工票据无需复制凭证，不要把团队提示词贴进聊天。'),
-        h(Table, {
-          head: [
-            { label: '团队' }, { label: '名称' }, { label: '管线' }, { label: '角色' },
-            { label: '战绩', num: true }, { label: '状态' }, { label: '更新' }, { label: '操作' },
-          ],
-          rows: crews.map((crew) =>
-            h('tr', { key: crew.id, className: crew.enabled ? undefined : 'lbt-muted' },
-              h('td', { className: 'lbt-mono' }, crew.id),
-              h('td', null, crew.name),
-              h('td', null, crew.pipelineMissing
-                ? `${crew.pipeline}（管线已删除）`
-                : `${crew.pipeline} ${crew.pipelineName || ''}`.trim()),
-              h('td', null, (crew.roles || []).map((id) => CREW_ROLE_LABEL[id] || id).join(' / ') || '—'),
-              h('td', { className: `lbt-num ${pnlTone(crew.stats?.realized)}` },
-                crew.stats && crew.stats.fills
-                  ? `${crew.stats.closes} 平 · ${num(crew.stats.realized, 0)}`
-                  : h('span', { className: 'lbt-muted' }, '—')),
-              h('td', null, h(Badge, { tone: crew.enabled ? 'ok' : 'neutral' }, crew.enabled ? '启用' : '已关闭')),
-              h('td', null, timeText(crew.updatedAt)),
-              h('td', null,
-                h('div', { className: 'lbt-row-actions' },
-                  workspaceCrewIds.has(crew.id) ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', onClick: () => onWorkspace(crew.pipeline) }, t('panel.view.workspace', '工作区')) : null,
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onDetail(crew.id) }, '详情'),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onPrompt(crew.id) }, t('panel.crew.prompt', '看提示词')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy || crew.pipelineMissing, onClick: () => onRotate(crew.id) }, t('panel.crew.rotate', '轮换凭证')),
-                  crew.enabled
-                    ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onClose(crew.id) }, t('panel.crew.close', '关闭'))
-                    : h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy || crew.pipelineMissing, onClick: () => onOpenTeam(crew.pipeline) }, t('panel.crew.reopen', '重新打开')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm lbt-btn-danger', disabled: busy, onClick: () => onRemove(crew) }, t('panel.crew.delete', '删除')))))),
-          empty: '还没有团队：选一条管线开一个。',
-        }),
-        brief ? h('textarea', { className: 'lbt-textarea lbt-brief', readOnly: true, rows: 12, value: brief, 'aria-label': '团队提示词（含凭证，请勿分享）' }) : null))
+      action(t('panel.crew.prompt', '看提示词'), () => onPrompt(crew.id)),
+      action(t('panel.crew.rotate', '轮换凭证'), () => onRotate(crew.id), crew.pipelineMissing),
+      crew.enabled ? action(t('panel.crew.close', '关闭'), () => onClose(crew.id))
+        : action(t('panel.crew.reopen', '重新打开'), () => onOpenTeam(crew.pipeline), crew.pipelineMissing),
+      action(t('panel.crew.delete', '删除'), () => onRemove(crew), false, true))))
   }
 
-  function LocalPilotWorkspace({ data, busy, error, selectedPipeline, onPilotActivate, onPilotPause, teamContext, onCycle, teamReport, onPortfolioApprove, onTeamReport }) {
+  function LocalPilotWorkspace({ data, focusedId, blocked, busy, error, selectedPipeline, onPilotActivate, onPilotPause, teamContext, onCycle, teamReport, onPortfolioApprove, onTeamReport }) {
     const allPilots = data.teamPilots || []
-    const pilots = selectedPipeline ? allPilots.filter(row => row.pipeline === selectedPipeline) : allPilots
+    const pilots = focusedId && !selectedPipeline ? [] : selectedPipeline ? allPilots.filter(row => row.pipeline === selectedPipeline) : allPilots
     if (data.mode !== 'paper' || !allPilots.length || (!pilots.length && !data.teamPortfolio?.policy)) return null
+    if (focusedId) {
+      const row = pilots.find(item => item.pipeline === selectedPipeline)
+      const report = teamReport?.pipeline === selectedPipeline && teamReport?.fence === row?.cycle?.fence ? teamReport : null
+      return h('section',{className:'lbt-pilots'},
+        error ? h('p',{role:'alert'},error) : null,
+        row?.cycle && row.status === 'active' && data.teamPaperOperator && row.operatorTickets?.some(x=>x.id===focusedId) ?
+          h(PaperOperator,{key:row.cycle.fence,row,focusedId,busy:busy || blocked,onAction:onTeamReport,latest:report}) : null)
+    }
     const pipelines = data.pipelines || []
     const labelFor = (id) => pipelines.find(item => item.id === id)?.name
-    return h('section', { className: 'lbt-pilots', 'aria-label': 'v2 本地模拟盘试点' },
+    return h('section', { className: 'lbt-pilots', 'aria-label': '本地模拟任务' },
           h('header', { className: 'lbt-pilot-head' },
-            h('div', null, h('h3', null, 'v2 本地模拟盘试点'), h('p', null, '订单只写入本地账本，不发送给券商。由操作员开启轮次、审核和执行票据。')),
+            h('div', null, h('h3', null, '本地模拟任务'), h('p', null, '订单只写入本地账本，不发送给券商。由操作员开启轮次、审核和执行票据。')),
             h(Badge, { tone: 'neutral' }, '仅人工 · 无自动调度')),
           error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, error) : null,
           data.teamPortfolio?.policy ? h('details', { className: 'lbt-pilot-details' },
@@ -207,7 +195,7 @@ const { Table } = table
                   row.status !== 'paused' ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-danger-ghost', disabled: busy, onClick: () => onPilotPause(row) }, '暂停试点') : null)),
               blockers.length ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, blockers.map(code => blockerLabels[code] || code).join('；')) : null,
               data.teamPaperOperator && active && running && requiresCycle ?
-                h(PaperOperator, { key: cycle.fence, row, busy, onAction: onTeamReport, latest: paperReport?.fence === cycle.fence ? paperReport : null }) : null,
+                h(PaperOperator, { key: cycle.fence, row, focusedId, busy: busy || blocked, onAction: onTeamReport, latest: paperReport?.fence === cycle.fence ? paperReport : null }) : null,
               h('details', { className: 'lbt-pilot-details' },
                 h('summary', null, '学习、实验与账本'),
                 h('p', { className: 'lbt-muted' }, `配置摘要 ${String(row.digest || '').slice(0, 12) || '—'}${spec ? ` · 每轮 ${spec.maxOrdersPerCycle ?? '—'} 笔 · 每日 ${spec.maxOrdersPerDay ?? '—'} 笔` : ''}${cycle?.slot ? ` · 轮次 ${cycle.slot}` : ''}`),

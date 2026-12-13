@@ -9,7 +9,7 @@ import {
   confirmCodeFor, confirmMatches, consumeTicket, createTicket, expireOpenTickets,
   exportKey, exportTickets, formatConfidence, getTicket, hashNonce, importKey,
   importTickets, listTickets, releaseTicket, reviewTicket, scanThesis, snapshotHashOf,
-  ticketModeMismatch, ticketSummary,
+  ticketModeMismatch, ticketSummary, markTicketUnconfirmed,
 } from '../../lib/tickets.js'
 
 const s = suite('tickets')
@@ -570,6 +570,31 @@ s.test('importTickets 拒绝把 used 票改回 proposed（重放）', () => {
   assert.equal(result, 0)
   assert.equal(calls.length, 1)
   assert.equal(getTicket(ticket.id).status, 'used')
+})
+
+s.test('重启保留已烧毁的待确认票；不恢复审核、退回或执行权，也不复用编号', async () => {
+  const mode = 'broker-paper'
+  const ticket = makeTicket({ mode })
+  const now = HK_NOW + 120_000
+  assert.equal(reviewTicket(ticket.id, reviewCtx({ mode })).ok, true)
+  assert.equal(consumeTicket(ticket.id, now).ok, true)
+  assert.equal(markTicketUnconfirmed(ticket.id).ok, true)
+  const raw = JSON.parse(JSON.stringify(exportTickets().find(t => t.id === ticket.id)))
+  const restarted = await import('../../lib/tickets.js?unit=lost-reply')
+  assert.equal(restarted.importKey(exportKey()), true)
+  for (const change of [{ status: 'used' }, { status: 'approved', usedAt: null }, { usedAt: null },
+    { mode: 'live' }, { fields: { ...raw.fields, quantity: 200 } }]) {
+    assert.equal(captureWarnings(() => restarted.importTickets([{ ...raw, ...change }], now)).result, 0)
+  }
+  assert.equal(restarted.getTicket(ticket.id), null)
+  assert.deepEqual(captureWarnings(() => restarted.importTickets([raw], now)), { result: 1, calls: [] })
+  assert.equal(restarted.getTicket(ticket.id).status, 'unconfirmed')
+  assert.equal(restarted.confirmCodeFor(ticket.id), null)
+  assert.equal(restarted.reviewTicket(ticket.id, reviewCtx({ mode })).code, 'NOT_PROPOSED')
+  assert.equal(restarted.releaseTicket(ticket.id).code, 'NOT_USED')
+  assert.equal(restarted.consumeTicket(ticket.id, now).code, 'NOT_APPROVED')
+  assert.equal(restarted.getTicket(ticket.id).usedAt, now)
+  assert.equal(Number(restarted.createTicket(raw).id.slice(1)), Number(ticket.id.slice(1)) + 1)
 })
 
 s.test('importTickets 拒绝状态字段自相矛盾的行', () => {

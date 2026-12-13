@@ -134,4 +134,10 @@ s.test('audit write failures and state notes are surfaced', async () => {
   assert.match(text, /状态提示：有 1 条保护锁已过期/)
 })
 
+s.test('status rejects even a switch back to the original venue during a credential check', async () => {
+  let epoch = 0
+  const status = make({ epoch: () => epoch, brokerPaperReadiness: async () => { epoch += 2; return 'paper' } })
+  await assert.rejects(() => status('paper'), /账户模式已切换/)
+})
+
 s.run()

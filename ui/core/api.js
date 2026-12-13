@@ -16,8 +16,9 @@ const { BASE } = constants
       let payload = null
       try {
         payload = await response.json()
-      } catch {
-        throw new Error(`HTTP ${response.status}：返回不是 JSON`)
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
+        throw Object.assign(new Error(`HTTP ${response.status}：返回不是 JSON`), { status: response.status, code: 'NON_JSON' })
       }
       if (!response.ok || !payload?.ok) {
         const error = new Error(payload?.error?.message || `HTTP ${response.status}`)
@@ -28,7 +29,7 @@ const { BASE } = constants
       return payload.data
     } catch (error) {
       if (error?.name === 'AbortError') {
-        throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没有回应）：服务可能卡住了，稍后再试。`)
+        throw Object.assign(new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没有回应）：服务可能卡住了，稍后再试。`), { code: 'REQUEST_TIMEOUT' })
       }
       throw error
     } finally {

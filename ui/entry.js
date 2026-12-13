@@ -47,11 +47,16 @@ define('entry', [
         }
         globalThis.__longbridgeTraderPanelDispose = null
       }
+      function panel() {
+        let workspace
+        try { workspace = ctx.get?.('uiWorkspace') } catch { /* optional on older clients */ }
+        return h(TradePage, { layout: ctx.layout, workspace })
+      }
       ctx.effect(() => {
         const disposers = [
-          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, () => h(TradePage, { layout: ctx.layout }))),
+          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, panel)),
           ctx.slots.inject('sidebar.panellist', () =>
-            ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, label: t('panel.sidebar.label', '交易') }, (props) => h(PanelIcon, props))),
+            ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, label: t('panel.sidebar.label', '长桥助手') }, (props) => h(PanelIcon, props))),
         ]
         let disposed = false
         const dispose = () => {
@@ -78,11 +83,11 @@ define('entry', [
           try {
             return betterSidebar.registerTab({
               id: PANEL_ID,
-              title: t('panel.sidebar.label', '交易'),
-              description: t('panel.title', '长桥交易'),
+              title: t('panel.sidebar.label', '长桥助手'),
+              description: t('panel.home.title', '长桥助手'),
               order: 90,
               icon: (size) => h(PanelIcon, { width: size || 18, height: size || 18 }),
-              component: () => h(TradePage, { layout: ctx.layout }),
+              component: panel,
             })
           } catch (error) {
             console.warn('[longbridge-trader] better-sidebar tab registration failed', error)

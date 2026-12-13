@@ -10,7 +10,8 @@ define('views/overview', [
   'views/overview/learning',
   'views/overview/guard',
   'views/overview/rebalance',
-], (locale, primitives, summary, pools, pipelines, limits, performance, learning, guard, rebalance) => {
+  'components/ActionList',
+], (locale, primitives, summary, pools, pipelines, limits, performance, learning, guard, rebalance, { Expander }) => {
   const { t } = locale
   const { Card } = primitives
   const { SummaryStats, AttentionStrip } = summary
@@ -22,28 +23,28 @@ define('views/overview', [
   const { GuardCard } = guard
   const { RebalanceCard } = rebalance
 
-  function OverviewView({ p, onManagePipelines, onWorkspace }) {
-    const { reconcile } = p.data
+  function OverviewView({ p, topic, onManagePipelines, onWorkspace }) {
+    const { reconcile, exposure, pools: budget } = p.data
+    if (topic === 'diagnostics') return h('div', { className: 'lbt-overview' },
+      exposure?.gate?.any ? h('section',null,h('div',{className:'lbt-banner lbt-warn'},exposure.label || t('panel.advanced.over','已超过预算，请先核对持仓与订单。')),h(PoolsCard,{p}),h(PipelinesCard,{p,onManage:onManagePipelines})) : null,
+      h(GuardCard, { p }), h(LimitsCard, { p }))
     return h('div', { className: 'lbt-overview' },
-      h(SummaryStats, { p }),
-      h(AttentionStrip, { p }),
-      h(Card, {
-        title: t('panel.view.workspace', '工作区'),
-        actions: h('button', { type: 'button', className: 'lbt-btn', onClick: onWorkspace }, t('panel.workspace.open', '进入工作区')),
-      },
-        h('p', { className: 'lbt-muted' }, '在工作区查看当前账户的持仓、委托与票据，并处理可执行的操作。'),
-        reconcile?.label ? h('p', { className: reconcile.unknown ? 'lbt-warn' : 'lbt-muted' }, reconcile.label) : null),
-      h('div', { className: 'lbt-columns' },
-        h('div', { className: 'lbt-col lbt-col-main' },
-          h(PoolsCard, { p }),
-          h(PipelinesCard, { p, onManage: onManagePipelines })),
-        h('div', { className: 'lbt-col lbt-col-side' },
-          h(LimitsCard, { p }),
-          h(PerformanceCard, { p }),
-          h(LearningCard, { p }))),
-      h('div', { className: 'lbt-columns lbt-columns-even' },
-        h(GuardCard, { p }),
-        h(RebalanceCard, { p })))
+      h('div', { className: 'lbx-item lba-snapshot' },
+        h(SummaryStats, { p }),
+        h('div', { className: 'lba-line' }, h(AttentionStrip, { p }),
+          h('button', { type: 'button', className: 'lbh-button lbh-primary', onClick: onWorkspace }, t('panel.workspace.open', '进入工作区'))),
+        reconcile?.unknown ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, reconcile.label || t('panel.advanced.unknown', '有订单结果尚未确认，请先核对，不要重复提交。'))
+          : reconcile?.label ? h('div', { className: 'lbt-muted' }, reconcile.label) : null,
+        exposure?.gate?.any ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, exposure.label || t('panel.advanced.over', '已超过预算，请先核对持仓与订单。')) : null,
+        budget?.base?.some(row => row.missing?.length) ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, t('panel.advanced.fx', '部分汇率缺失，请展开预算查看详情。')) : null),
+      h(GuardCard, { p }),
+      h('div', { className: 'lba-group' },
+        h('h2', null, t('panel.advanced.reports', '账户明细')),
+        h(Expander, { symbol: 'split', title: t('panel.advanced.budget', '预算与交易计划'), description: t('panel.advanced.budgetHint', '查看资金分配、计划用量和持仓偏差') },
+          h(PoolsCard, { p }), h(PipelinesCard, { p, onManage: onManagePipelines }), h(RebalanceCard, { p })),
+        h(Expander, { symbol: 'pairing', title: t('panel.advanced.safety', '交易限制'), description: t('panel.advanced.safetyHint', '查看当前账户适用的限制和交易时段') }, h(LimitsCard, { p })),
+        h(Expander, { symbol: 'limits', title: t('panel.advanced.results', '历史表现'), description: t('panel.advanced.resultsHint', '查看成交、盈亏和 Agent 学习记录') },
+          h(PerformanceCard, { p }), h(LearningCard, { p }))))
   }
 
   return { OverviewView }

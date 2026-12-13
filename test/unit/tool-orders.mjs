@@ -128,4 +128,16 @@ s.test('broker detail requires an orderId', async () => {
   await assert.rejects(() => tool({ scope: 'detail' }), /必须给 orderId/)
 })
 
-s.run()
+s.test('a stale account response or filtered result cannot reconcile or escape',async()=>{
+  let epoch=0, sync=0
+  const change=async()=>{epoch++;return []}
+  const base={modeOf:()=> 'broker-paper', epochOf:()=>epoch, syncLiveIntents:()=>{sync++}, credentials:()=>assert.fail('live fallback')}
+  const tool=make({...base,brokerPaperAccount:async()=>({trade:{orderDetail:change,todayOrders:change,historyOrders:change}})})
+  for(const scope of ['detail','history','today']) await assert.rejects(()=>tool({scope,orderId:'B'}),/账户模式已变更/)
+  await assert.rejects(()=>make({...base,brokerPaperAccount:async()=>null})({}),/模拟账户不可用/)
+  const read=make({...base,brokerPaperAccount:async()=>({trade:{todayOrders:async()=>[],historyOrders:async()=>[]}})})
+  await read({scope:'today',symbol:'700.HK'});await read({scope:'history'});assert.equal(sync,0)
+  await read({scope:'today'});assert.equal(sync,1)
+})
+
+await s.run()

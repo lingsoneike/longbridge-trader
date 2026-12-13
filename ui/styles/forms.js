@@ -77,6 +77,7 @@ define('styles/forms', [], () => ({ css: `
 .lbt-collab-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 158px), 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
 .lbt-collab-role { display: grid; align-content: start; gap: 5px; min-width: 0; padding: 9px 10px; border: 1px solid var(--lbt-border); border-radius: 9px; background: var(--lbt-bg-sub); }
 .lbt-collab-output { white-space: pre-wrap; }
+.lbt-research-drafts { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .lbt-collab-events ol { padding-inline-start: 20px; margin: 4px 0 0; }
 .lbt-pilots :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--lbt-brand); outline-offset: 2px; }
 .lbt-pilots .lbt-btn { min-height: 32px; font-size: 12px; }

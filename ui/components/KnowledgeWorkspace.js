@@ -1,4 +1,4 @@
-define('components/KnowledgeWorkspace', [], () => {
+define('components/KnowledgeWorkspace', ['core/locale'], ({ t }) => {
   const conditionLabels = {
     atPreplannedLevel: '价格已到达事先标记的关键位', orderFlowConfirms: '实际买卖行为与价格反应支持同一方向',
     eventRiskAcceptable: '已检查重要事件，风险在计划范围内', riskDefined: '已明确判断失效的位置和最大可接受亏损',
@@ -14,8 +14,15 @@ define('components/KnowledgeWorkspace', [], () => {
     const [busy, setBusy] = React.useState(false)
     const [revisionId, setRevisionId] = React.useState(null)
     const [pending, setPending] = React.useState([])
+    const [inboxState, setInboxState] = React.useState('loading')
     async function refresh() {
-      try { setPending((await onAction('knowledge-shared-inbox')).pending) } catch { /* Preview remains available. */ }
+      setInboxState('loading')
+      try {
+        const rows = (await onAction('knowledge-shared-inbox')).pending
+        if (!Array.isArray(rows)) throw new Error('Invalid inbox')
+        setPending(rows)
+        setInboxState('ready')
+      } catch { setInboxState('error') }
     }
     const [cards, setCards] = React.useState([])
     const [listError, setListError] = React.useState('')
@@ -77,12 +84,35 @@ define('components/KnowledgeWorkspace', [], () => {
       finally { setBusy(false) }
     }
     return h('section', { className: 'lbt-knowledge', 'aria-label': '知识库' },
-      h('h3', null, '知识库'),
+      h('div', { className: 'lbt-knowledge-inbox', 'aria-label': 'Agent 待确认结果' },
+        h('h3', null, t('panel.advanced.inbox', 'Agent 待确认结果')),
+        h('button', { type: 'button', onClick: refresh, disabled: busy || inboxState === 'loading' }, t('panel.advanced.reload', '刷新 Agent 结果')),
+        inboxState === 'error' ? h('p', { role: 'alert', className: 'lbt-error lbx-full' }, t('panel.advanced.failed', '暂时无法读取 Agent 结果，请刷新重试。'))
+          : inboxState === 'loading' || !pending.length ? h('p', { role: 'status', className: 'lbt-muted lbx-full' }, inboxState === 'loading' ? t('panel.advanced.loading', '正在读取…') : t('panel.advanced.none', '暂无待确认的结果。'))
+          : pending.map(item => h('button', { type: 'button', key: item.id, disabled: busy, onClick: () => run(null, item) }, `${item.title} · ${item.symbol ?? '通用参考'}`))),
       h('form', { onSubmit: run },
+        h('h3', null, t('panel.advanced.newRule', '整理知识')),
+        h('p', null, t('panel.advanced.ruleHint', '先预览规则和适用条件，确认后才会加入共享库。')),
         h('textarea', { 'aria-label': '输入知识', placeholder: '输入知识或粘贴原文…', rows: 6, maxLength: 20000, value: source, disabled: busy,
           style: { width: '100%', boxSizing: 'border-box', resize: 'vertical' },
           onChange: event => { setSource(event.target.value); setResult(null) } }),
         h('button', { type: 'submit', className: 'lbt-btn', disabled: busy || !source.trim() }, busy ? '正在处理…' : '处理知识')),
+      result && h('div', { className: 'lbt-knowledge-result', role: 'status' },
+        result.candidate?.title && h('strong', null, result.candidate.title),
+        result.candidate?.symbol && h('p', null, `${result.candidate.symbol} · ${result.candidate.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
+        result.candidate && h('div', null,
+          h('h4', null, '策略说明与出处'),
+          h('p', { style: { whiteSpace: 'pre-wrap' } }, readableSource(result.candidate.source) || '未附策略说明。'),
+          h('h4', null, '使用时要核对的条件'),
+          readableConditions(result.candidate),
+          h('p', null, '这些是规则要求，不代表当前行情已满足。')),
+        h('p', null, result.message),
+        result.pendingId && h('button', { type: 'button', disabled: busy, onClick: dismiss }, '驳回候选'),
+        result.canAdd && h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add() }, '确认加入共享库'),
+        result.canAdd && (result.revisions ?? []).map(previous => h('div', { key: previous.id },
+          h('p', null, `将替换：${previous.title} v${previous.version} · ${previous.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
+          h('p', null, `原条件：${previous.conditions.map(rule => `${rule.key} = ${rule.equals ? '是' : '否'}（${rule.maxAgeMs / 1000} 秒）`).join('；')}`),
+          h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add(previous) }, '确认更新')))),
       h('section', { 'aria-label': '已有知识' },
         h('h4', null, '已有知识'),
         listError ? h('div', { role: 'alert' }, listError, h('button', { type: 'button', onClick: loadCards }, '重试')) : null,
@@ -100,26 +130,7 @@ define('components/KnowledgeWorkspace', [], () => {
               card.state === 'published' && h('div', null,
                 h('button', { type: 'button', disabled: busy, onClick: () => { setSource(card.source); setRevisionId(card.id); setResult(null) } }, '载入输入框修订'),
                 h('button', { type: 'button', disabled: busy, onClick: () => withdraw(card) }, '撤回此版本')))))
-        })),
-      h('div', { className: 'lbt-knowledge-inbox', 'aria-label': 'Agent 待确认结果' },
-        h('button', { type: 'button', onClick: refresh, disabled: busy }, '刷新 Agent 结果'),
-        ...pending.map(item => h('button', { type: 'button', key: item.id, disabled: busy, onClick: () => run(null, item) }, `${item.title} · ${item.symbol ?? '通用参考'}`))),
-      result && h('div', { className: 'lbt-knowledge-result', role: 'status' },
-        result.candidate?.title && h('strong', null, result.candidate.title),
-        result.candidate?.symbol && h('p', null, `${result.candidate.symbol} · ${result.candidate.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
-        result.candidate && h('div', null,
-          h('h4', null, '策略说明与出处'),
-          h('p', { style: { whiteSpace: 'pre-wrap' } }, readableSource(result.candidate.source) || '未附策略说明。'),
-          h('h4', null, '使用时要核对的条件'),
-          readableConditions(result.candidate),
-          h('p', null, '这些是规则要求，不代表当前行情已满足。')),
-        h('p', null, result.message),
-        result.pendingId && h('button', { type: 'button', disabled: busy, onClick: dismiss }, '驳回候选'),
-        result.canAdd && h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add() }, '确认加入共享库'),
-        result.canAdd && (result.revisions ?? []).map(previous => h('div', { key: previous.id },
-          h('p', null, `将替换：${previous.title} v${previous.version} · ${previous.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
-          h('p', null, `原条件：${previous.conditions.map(rule => `${rule.key} = ${rule.equals ? '是' : '否'}（${rule.maxAgeMs / 1000} 秒）`).join('；')}`),
-          h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add(previous) }, '确认更新')))))
+        })))
   }
   return { KnowledgeWorkspace }
 })

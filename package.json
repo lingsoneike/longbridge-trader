@@ -35,6 +35,7 @@
     "cordis.patch.yml",
     "README.md",
     "scripts/teamctl.mjs",
+    "scripts/build-research-windows.mjs",
     "teams/example.paper.json",
     "docs/team-v2-pilot.md",
     "teams/example.cycle.paper.json",

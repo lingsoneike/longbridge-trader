@@ -1,6 +1,6 @@
 // Human-operated Longbridge simulator: a proposal, review, and broker submission are separate.
-define('components/BrokerPaperOperator', ['core/constants', 'components/primitives'], (constants, primitives) => {
-  const { POOL_LABEL, STATUS_LABEL, STATUS_TONE } = constants
+define('components/BrokerPaperOperator', ['core/constants', 'components/primitives', 'core/locale'], (constants, primitives, { t }) => {
+  const { POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER } = constants
   const { Badge } = primitives
   const initial = { pipeline: '', symbol: '', side: 'Buy', quantity: '', price: '', thesis: '', confidence: '', evidenceIds: '' }
   const statusLabel = status => status === 'used' ? '票据已使用 · 不代表成交' : STATUS_LABEL[status] || status || '状态未知'
@@ -12,11 +12,14 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
       h('span', { className: 'lbt-field-label' }, label), input)
   }
 
-  function BrokerPaperOperator({ pipelines = [], tickets = [], busy, onAction, local = false }) {
+  function BrokerPaperOperator({ pipelines = [], tickets = [], busy, onAction, local = false, focusedId, blocked, selectedPipeline, onAdjust }) {
+    const rank = row => (TICKET_ORDER[row.status] ?? 9) * 2 + Number(row.pipeline !== selectedPipeline)
+    const sorted = tickets.filter(x=>!focusedId || x.id === focusedId).sort((a,b) => rank(a) - rank(b))
+    const sent = React.useRef(new Set())
     const venue = local ? '本地模拟' : '长桥模拟盘'
     const prefix = local ? 'local-paper' : 'broker-paper'
     const title = `${venue}人工票据`
-    const ticketsTitle = `本面板创建的${local ? '本地模拟' : '长桥模拟'}票据`
+    const ticketsTitle = `可在本面板处理的${local ? '本地模拟' : '长桥模拟'}票据`
     const [values, setValues] = React.useState(initial)
     const [error, setError] = React.useState(null)
     const [receipt, setReceipt] = React.useState(null)
@@ -25,11 +28,21 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
     const symbol = symbols.includes(values.symbol) ? values.symbol : (values.symbol === '' && symbols.length === 1 ? symbols[0] : '')
 
     async function act(action, body) {
+      const executing = action.endsWith('-execute')
+      if (busy || (blocked && !action.endsWith('-preflight'))) return
+      if (executing) {
+        if (sent.current.has(body.ticketId)) return
+        sent.current.add(body.ticketId)
+      }
       setError(null)
       setReceipt(null)
       try {
         const result = await onAction(action, body)
         if (result) setReceipt(result)
+        else {
+          if (executing) sent.current.delete(body.ticketId)
+          setError(t('panel.operator.refresh', '请刷新并检查票据和委托状态。'))
+        }
         return result
       } catch (err) {
         setError(err.message)
@@ -76,8 +89,10 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
     return h('section', { className: 'lbt-operator lbt-pilots', 'aria-label': title },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h3', null, title), h('p', null, local ? '仅写入本地模拟账本，不连接券商；提案、审核、执行各自独立。' : '由长桥模拟账户撮合，不动用真实资金；仅限人工提案、审核和提交，不会自动下单。')),
-        h(Badge, { tone: 'neutral' }, '实盘已锁定')),
-      pipelines.length ? h('form', { className: 'lbt-operator-form', onSubmit: propose },
+        h(Badge, { tone: 'neutral' }, venue)),
+      focusedId ? null : pipelines.length ? h('details', { className: 'lbx-manual' },
+        h('summary', null, t('panel.advanced.manual', '手动填写限价提案')),
+        h('form', { className: 'lbt-operator-form', onSubmit: propose },
         field('管线', select('pipeline', pipeline?.id || '', [option('', '选择管线'), ...pipelines.map(row => option(row.id,
           [row.name || row.id, POOL_LABEL[row.pool] || row.pool].filter(Boolean).join(' · ')))])),
         field('标的', select('symbol', symbol, [option('', '选择白名单标的'), ...symbols.map(value => option(value))], busy || !pipeline)),
@@ -88,8 +103,8 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
         field('证据编号（选填，逗号或空格分隔）', input('evidenceIds', { type: 'text', required: false, placeholder: 'E000001, E000002' })),
         field('提案理由', input('thesis', { maxLength: 800, rows: 2 }, 'textarea'), true),
         h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', {
-          type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy || !pipeline || !symbol,
-        }, local ? '创建本地模拟限价提案' : '创建长桥模拟限价提案')))
+          type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: blocked || busy || !pipeline || !symbol,
+        }, local ? '创建本地模拟限价提案' : '创建长桥模拟限价提案'))))
         : h('p', { className: 'lbt-muted lbt-pilot-error' }, local ? '暂无合资格的普通管线。已有团队接管或试点的管线，请使用对应的团队入口。' : '没有合资格的管线。请启用不属于本地试点的专用管线并配置标的白名单；本地试点保留的标的不可用于长桥模拟盘。'),
       error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, error) : null,
       receipt ? h('p', { className: 'lbt-operator-receipt', role: 'status' },
@@ -98,7 +113,9 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
           : `票据 ${receipt.ticketId || '—'}：${statusLabel(receipt.status)}。请在${local ? '本地模拟委托' : '券商委托'}中确认实际状态。`) : null,
       h('section', { className: 'lbt-operator-tickets', 'aria-label': ticketsTitle },
         h('h4', null, ticketsTitle),
-        tickets.length ? tickets.map(row => h('div', { className: 'lbt-operator-ticket', key: row.id },
+        h('p', { className:'lbt-muted' }, t('panel.operator.steps', '审核会尝试批准提案，不会下单。批准后仍需单独确认执行；只读预检不代表成交。')),
+        onAdjust && sorted.length ? h('button', { type:'button', className:'lbt-btn', disabled: busy, onClick: () => onAdjust() }, t('panel.operator.adjust', '请 Agent 调整（草稿）')) : null,
+        sorted.length ? sorted.map(row => h('div', { className: 'lbt-operator-ticket', key: row.id },
           h('div', null, h('strong', null, row.id), ` · ${ticketDetails(row)}`),
           h('div', { className: 'lbt-pilot-actions' },
             h(Badge, { tone: STATUS_TONE[row.status] || 'neutral' }, statusLabel(row.status)),
@@ -107,10 +124,12 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
               onClick: () => !busy && act('broker-paper-preflight', { ticketId: row.id, pipeline: row.pipeline }),
             }, '只读预检') : null,
             row.status === 'proposed' ? h('button', {
-              type: 'button', className: 'lbt-btn', disabled: busy, 'aria-label': `审核模拟票据 ${row.id}`,
-              onClick: () => !busy && act(`${prefix}-review`, { ticketId: row.id, ...(local ? { pipeline:row.pipeline, decision:'approve' } : {}) }),
-            }, '审核模拟票据') : row.status === 'approved' ? h('button', {
-              type: 'button', className: 'lbt-btn lbt-btn-primary', disabled: busy, 'aria-label': `${local ? '执行本地模拟票据' : '提交至长桥模拟盘'} ${row.id}`,
+              type: 'button', className: 'lbt-btn', disabled: busy || blocked, 'aria-label': `审核模拟票据 ${row.id}`,
+              onClick: () => !busy && !blocked && window.confirm(`${row.id} · ${ticketDetails(row)}\n${t('panel.operator.approve', '确认审核并申请通过这笔提案？此步不下单。')}`) && act(`${prefix}-review`, { ticketId: row.id, ...(local ? { pipeline:row.pipeline, decision:'approve' } : {}) }),
+            }, t('panel.operator.review', '审核模拟票据并申请通过')) : row.status === 'approved' && sent.current.has(row.id)
+              ? h('span', { role:'status' }, t('panel.operator.verify', '已尝试执行，请核对委托，勿重复提交。'))
+              : row.status === 'approved' ? h('button', {
+              type: 'button', className: 'lbt-btn lbt-btn-primary', disabled: busy || blocked, 'aria-label': `${local ? '执行本地模拟票据' : '提交至长桥模拟盘'} ${row.id}`,
               onClick: () => {
                 if (!busy && window.confirm(`将票据 ${row.id} 执行至${venue}？\n${ticketDetails(row)}\n${local ? '仅写入本地账本，不连接券商。' : '仅发送模拟限价委托，不动用真实资金。'}`)) {
                   return act(`${prefix}-execute`, { ticketId: row.id, ...(local ? {pipeline:row.pipeline} : {}) })

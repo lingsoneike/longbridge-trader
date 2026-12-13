@@ -1,24 +1,13 @@
 #!/usr/bin/env node
-// Creates the training pipelines + their crews directly in the plugin state
-// files, with the same validation the panel uses.
-//
-// Why a script: pipeline-create and crew-open are HUMAN_ONLY on the tool side,
-// and this session has no panel (the web UI port is closed). The files are the
-// plugin's own persistence format; it reloads them at boot. Run with the plugin
-// stopped (or restart DSH afterwards) so the in-memory copy is refreshed.
-//
-// Idempotent: a theme that already exists is left alone.
+// The historical direct file writer is retired. A detached preview is still
+// available to help enter the same specs through the authenticated panel.
+import { defaultPipelines, createPipeline } from '../lib/pipelines.js'
+import { defaultCrews, openCrew } from '../lib/crews.js'
 
-import fs from 'node:fs'
-import path from 'node:path'
-import os from 'node:os'
-import { loadPipelines, savePipelines, createPipeline } from '../lib/pipelines.js'
-import { loadCrews, saveCrews, openCrew } from '../lib/crews.js'
-
-const dataDir = process.env.LONGBRIDGE_TRADER_DIR || path.join(os.homedir(), '.dsh', 'longbridge-trader')
-const pipelinesFile = path.join(dataDir, 'pipelines.json')
-const crewsFile = path.join(dataDir, 'crews.json')
-const backupDir = path.join(dataDir, `discipline-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`)
+if (process.argv.length !== 3 || process.argv[2] !== '--preview') {
+  console.error('LEGACY_SCOPE_WRITE_DISABLED: use the authenticated Longbridge panel; --preview reads no profile data')
+  process.exit(1)
+}
 
 const wanted = [
   { pool: 'short', capital: 60000, theme: '港股AI算力短线', kind: 'equity', riskLevel: 'high',
@@ -41,49 +30,16 @@ const wanted = [
     note: '龙头平台，按季度财报与回购节奏持有；单一标的不超过管线额度 35%。' },
 ]
 
-let pipelines = loadPipelines(pipelinesFile).state
-let crews = loadCrews(crewsFile).state
-
-fs.mkdirSync(backupDir, { recursive: true })
-fs.writeFileSync(path.join(backupDir, 'pipelines.json'), JSON.stringify(pipelines, null, 2), 'utf8')
-fs.writeFileSync(path.join(backupDir, 'crews.json'), JSON.stringify(crews, null, 2), 'utf8')
-
-const created = []
+const pipelines = defaultPipelines()
+const crews = defaultCrews()
+const proposals = []
 for (const spec of wanted) {
-  const existing = (pipelines.items || []).find((item) => item.theme === spec.theme)
-  let pipeline = existing
-  if (!pipeline) {
-    const result = createPipeline(pipelines, spec)
-    if (!result.ok) {
-      console.error(`skip ${spec.theme}: ${result.code} ${result.message}`)
-      continue
-    }
-    pipeline = result.pipeline
-  }
-  const crewResult = openCrew(crews, { pipeline: pipeline.id, name: `${spec.theme} 团队` }, { allowReopen: true })
-  if (!crewResult.ok) {
-    console.error(`crew for ${spec.theme}: ${crewResult.code} ${crewResult.message}`)
-    continue
-  }
-  pipeline.crewRequired = true
-  pipeline.crewId = crewResult.crew.id
-  created.push({
-    pipeline: pipeline.id,
-    theme: spec.theme,
-    pool: pipeline.pool,
-    currency: pipeline.currency,
-    capital: pipeline.capital,
-    maxNotional: pipeline.caps?.maxNotional,
-    crew: crewResult.crew.id,
-    token: crewResult.crew.token,
-  })
+  const result = createPipeline(pipelines, spec)
+  if (!result.ok) throw new Error(`Invalid training spec: ${result.code}`)
+  const { pipeline } = result
+  const crew = openCrew(crews, { pipeline: pipeline.id, name: `${spec.theme} 团队` })
+  if (!crew.ok) throw new Error(`Invalid training team: ${crew.code}`)
+  proposals.push({ ...spec, currency: pipeline.currency, caps: pipeline.caps, teamName: crew.crew.name })
 }
 
-const pSaved = savePipelines(pipelinesFile, pipelines)
-const cSaved = saveCrews(crewsFile, crews)
-if (!pSaved || !cSaved) {
-  console.error('persist failed; backups at', backupDir)
-  process.exitCode = 1
-}
-
-console.log(JSON.stringify({ created, backups: backupDir, pipelines: pipelines.items.length, crews: crews.items.length }, null, 2))
+console.log(JSON.stringify({ previewOnly: true, proposals }, null, 2))

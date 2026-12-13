@@ -75,6 +75,12 @@ s.test('learning status and evaluate', async () => {
   assert.match(status.text, /样本|模型/)
   const evaluated = await tool('lb_learn', { action: 'evaluate' })
   assert.match(evaluated.text, /Brier|样本|评估/)
+  for (const action of ['apply', 'revert']) {
+    const result = await tool('lb_learn', { action, note: 'human-approved' })
+    assert.equal(result.ok, false)
+    assert.match(result.text, /HUMAN_ONLY/)
+  }
+  assert.equal((await tool('lb_learn', {action:'status'})).text, status.text)
 })
 
 s.test('crews through the tool surface', async () => {

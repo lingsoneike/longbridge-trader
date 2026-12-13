@@ -43,7 +43,7 @@ s.test('a passed evaluation prints both Brier columns and the candidate diff', (
       samples: 40,
       weak: 2,
       drift: 0.11,
-      train: { n: 28, brier: 0.2 },
+      train: { n: 28, before: 0.22, brier: 0.2 },
       holdout: { n: 12, before: { brier: 0.25 }, after: { brier: 0.238 } },
       diff: ['权重 tier 上调'],
     },
@@ -54,7 +54,9 @@ s.test('a passed evaluation prints both Brier columns and the candidate diff', (
   assert.match(text, /参数漂移 L1 0\.11（上限 0\.3）；留出集改善门槛 0\.005；判定 accept/)
   assert.match(text, /另有 2 条弱样本未计入/)
   assert.match(text, /候选模型改了什么：\n· 权重 tier 上调/)
-  assert.match(text, /要落地就 lb_learn action=apply/)
+  assert.match(text, /模型变更须人工批准/)
+  assert.match(text, /训练 \| 28 \| 0\.2200 \| 0\.2000/)
+  assert.doesNotMatch(text, /action=apply/)
 })
 
 s.test('a hold explains itself and an unready run reports the thresholds', () => {
@@ -75,7 +77,7 @@ s.test('a hold explains itself and an unready run reports the thresholds', () =>
   const notReady = report.evaluateText({ code: 'NOT_ENOUGH_SAMPLES', message: '样本不足' }, { samplesTotal: 5 })
   assert.match(notReady, /走查还不能跑：样本不足/)
   assert.match(notReady, /门槛：有效样本至少 20 条/)
-  assert.match(notReady, /现有 5 条已结算样本/)
+  assert.match(notReady, /现有 5 条记录/)
 })
 
 s.test('apply/revert lines and the history table keep their columns', () => {

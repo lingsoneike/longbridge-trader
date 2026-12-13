@@ -1,16 +1,16 @@
-// topbar — 标题与刷新工具在上，交易账户与说明在下。
-define('layout/topbar', ['core/locale'], (locale) => {
-  const { t } = locale
-
-  function TopBar({ source, actions, modeSwitch, environment }) {
-    return h('header', { className: 'lbt-topbar' },
-      h('div', { className: 'lbt-topbar-main' },
-        h('div', { className: 'lbt-title-block' },
-          h('h1', { className: 'lbt-title' }, t('panel.title', '长桥交易')),
-          source ? h('p', { className: 'lbt-topbar-source' }, `${t('panel.quote.source', '行情来源')} · ${source}`) : null),
-        h('div', { className: 'lbt-topbar-actions' }, actions)),
-      h('div', { className: 'lbt-topbar-mode' }, modeSwitch, environment))
+// Keep the account and its permissions visible, but put switching behind a disclosure.
+define('layout/topbar', ['core/locale'], ({ t }) => {
+  function TopBar({ titleRef, mode, live, source, actions, modeSwitch, environment }) {
+    return h('header', { className: 'lba-header' },
+      h('div', { className: 'lba-line' },
+        h('h1', { className: 'lbh-heading', ref: titleRef, tabIndex: -1 }, t('panel.home.advanced', '高级面板'),
+          h('span', { className: 'lbh-mode', 'data-live': live }, mode)),
+        actions ? h('div', { className: 'lbt-topbar-actions' }, actions) : null),
+      modeSwitch ? h('div', { className: 'lba-context' }, environment,
+        h('details', { className: 'lba-switch' },
+          h('summary', null, t('panel.advanced.switch', '切换账户')),
+          modeSwitch,
+          source ? h('p', { className: 'lbt-topbar-source' }, `${t('panel.quote.source', '行情来源')} · ${source}`) : null)) : null)
   }
-
   return { TopBar }
 })

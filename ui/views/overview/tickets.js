@@ -18,13 +18,13 @@ define('views/overview/tickets', ['core/locale', 'core/format', 'core/constants'
 
   function TicketsCard({ p }) {
     const { data, pendingTickets } = p
-    const sorted = [...(data.tickets || [])]
+    const sorted = (data.tickets || []).filter(x=>!p.focusedId || x.id === p.focusedId)
       .sort((a, b) => (TICKET_ORDER[a.status] ?? 9) - (TICKET_ORDER[b.status] ?? 9))
     const shown = sorted.slice(0, 12)
 
     return h(Card, {
       title: '最近票据',
-      hint: `${pendingTickets.length} 张待处理 · 提案 → 审核 → 执行，页面只读`,
+      hint: `${p.focusedId ? Number(!!p.focusedTicket) : pendingTickets.length} · ${t('panel.operator.pending', '待处理票据优先显示，本表仅供查看。')}`,
       actions: sorted.length > shown.length
         ? h('span', { className: 'lbt-muted lbt-sm' }, `共 ${sorted.length} 张，显示最近 ${shown.length} 张`)
         : null,
@@ -49,7 +49,7 @@ define('views/overview/tickets', ['core/locale', 'core/format', 'core/constants'
             STATUS_LABEL[ticket.status] || ticket.status)),
           h('td', { className: 'lbt-mono' }, ticket.confirmCode || '—'),
           h('td', null, timeText(ticket.expiresAt)))),
-      empty: '还没有票据：Agent 用 lb_propose 提一笔才会出现',
+      empty: t('panel.operator.empty', '暂无票据。创建提案后可在这里查看进度。'),
       maxHeight: 360,
     }))
   }

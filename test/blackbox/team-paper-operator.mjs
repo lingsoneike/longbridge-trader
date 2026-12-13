@@ -22,7 +22,10 @@ const raw = { apiVersion: 'team/v2', kind: 'TradingTeam', metadata: { pipeline: 
   risk: { maxOrderNotional: 10000, maxDailyNotional: 20000, maxOrdersPerDay: 2, maxOrdersPerCycle: 1, maxMarketDataAgeMs: 60000, minThesisChars: 40, minEvidence: 1 },
 } }
 const spec = normalizeTeamSpec(raw)
-const app = await boot({ mode: 'paper', paperOnly: true, toolExposure: 'custom', toolsets: { intel: true },
+// The ledger must predate the fixture clock, independently of the host date.
+writeFileSync(paperFile, JSON.stringify({version:3, createdAt:new Date(time-1000).toISOString(), seq:0,
+  cash:{HKD:1000000,USD:100000,CNH:500000}, positions:{},shorts:{},orders:[],adjustments:[], realized:{short:0,long:0,unassigned:0}}))
+const app = await boot({ mode: 'paper', paperOnly: true, toolExposure: 'custom', toolsets: { intel: true, market: true },
   credentialsFile, auditFile, paperFile, stateFile: join(home(), 'fixture-operator.json'), teamPilotSpecs: [raw],
   useCli: false, publicQuotes: false, verifyEvidence: false, watchdogEnabled: false,
 })
@@ -44,6 +47,7 @@ async function snapshot() {
   return res.json.data
 }
 const pipeline = spec.pipeline
+const evaluation = async () => JSON.parse(await app.tools.get('lb_observe').execute({view:'evaluation',format:'json'},{})).data
 const propose = (cycle, side, key) => ({ action: 'team-paper-propose', confirm: 'PROPOSE_LOCAL_PAPER', pipeline,
   digest: spec.digest, fence: cycle.fence, clientRequestId: key, symbol: '9988.HK', side, quantity: 100, confidence: 0.75,
   thesis: '这是本地模拟盘自动化回归使用的虚构证据与固定行情，只用于验证受信操作员提案审核执行和风险边界，不构成投资判断。', evidenceIds: ['E000001'],
@@ -67,7 +71,14 @@ s.test('credentials stay server-side; operator actions are not model tools', asy
     summary: '测试资料', direction: 'neutral', publishedAt: new Date(time).toISOString(),
   }, {})
   await action({ action: 'team-pilot-activate', pipeline, confirm: 'ACTIVATE_PAPER', digest: spec.digest })
+  const teams=async()=>JSON.parse(await app.tools.get('lb_observe').execute({view:'teams',format:'json'},{})).data
+  assert.equal((await teams()).rows[0].pilot,'registered')
   cycle = (await start()).cycle
+  const view=await snapshot()
+  assert.equal(view.pipelines.find(p=>p.id===pipeline).enabled,true)
+  assert.deepEqual(view.teamActivity,await teams())
+  assert.equal(view.teamActivity.rows[0].pilot,'running')
+  assert.equal(view.teamActivity.rows[0].schedule.state,'absent')
   const body = propose(cycle, 'buy', 'fixture-buy')
   gate.admitted = false
   try { await refusal(body, 'AUTH_UNAVAILABLE', desktopHeaders) } finally { gate.admitted = true }
@@ -139,6 +150,7 @@ s.test('operator independently proposes, reviews and executes one ticket; repeat
   await refusal(ticketAction(cycle, 'execute', buy.ticketId), 'ALREADY_USED')
   assert.equal((await snapshot()).account.positions[0].quantity, 100)
   assert.equal((await finish(cycle)).cycle.reason, 'intents-recorded')
+  assert.equal((await evaluation()).pilots.rows[0].code,'NO_CLOSED_EPISODES')
 })
 s.test('next cycle cannot reuse old tickets and closes one learning episode with no broker submissions', async () => {
   time = Date.parse('2026-11-30T10:30:00+08:00')
@@ -152,6 +164,18 @@ s.test('next cycle cannot reuse old tickets and closes one learning episode with
   const report = await action({ action: 'team-learn-report', pipeline })
   assert.equal(report.episodes.length, 1)
   assert.equal(report.episodes[0].cycleIds.length, 2)
+  const before = readFileSync(paperFile,'utf8')
+  const resultView = await evaluation()
+  const [row] = resultView.pilots.rows
+  assert.equal(row.pipeline,pipeline)
+  assert.equal(row.code,'VERIFIED')
+  assert.equal(row.closed,1)
+  assert.equal(row.netPnl,report.episodes[0].netPnl)
+  assert.equal(row.fees,report.episodes[0].fees)
+  assert.equal(row.sameDay,1)
+  assert.equal(readFileSync(paperFile,'utf8'),before)
+  assert.ok(!JSON.stringify(resultView).includes(crew))
+  assert.doesNotMatch(JSON.stringify(resultView),/T000|P000|digest|ticketKey|9988\.HK/)
   assert.equal((await snapshot()).account.positions.length, 0)
   assert.equal((await action({ action: 'team-pilot-pause', pipeline })).status, 'paused')
   assert.equal(fake.state.submitted.length, 0)
@@ -198,5 +222,28 @@ s.test('browser can resume an empty expiry in the same slot, preserving quotas a
   await finish(result.cycle)
   assert.equal((await snapshot()).teamPilots[0].cycleWindow.state, 'consumed')
   assert.equal(fake.state.submitted.length, 0)
+})
+s.test('closing a fixture crew removes its pilot from current performance without touching cash or orders',async()=>{
+  const before=await evaluation()
+  assert.equal(before.pilots.rows[0].code,'VERIFIED')
+  const bytes=readFileSync(paperFile,'utf8')
+  await action({action:'crew-close',crew:'CR000001'})
+  const after=await evaluation()
+  assert.deepEqual(after.pilots.rows,[])
+  assert.deepEqual(after.pilots.excluded,[{pipeline,code:'NOT_ON_ROSTER',needsReconciliation:false}])
+  assert.deepEqual(after.byCurrency,before.byCurrency)
+  await action({action:'pipeline-create',pipeline:{name:'second',theme:'separate',pool:'short',capital:10000,currency:'HKD',symbols:['700.HK'],markets:['HK']}})
+  await action({action:'crew-open',pipeline:'PL000002'})
+  const changed=await evaluation()
+  assert.deepEqual(changed.pilots.withoutPilot,['PL000002'])
+  assert.deepEqual(changed.pilots.excluded,after.pilots.excluded)
+  assert.deepEqual(changed.pilots.rows,[])
+  assert.deepEqual(changed.byCurrency,before.byCurrency)
+  const text=await app.tools.get('lb_observe').execute({view:'evaluation'}, {})
+  assert.match(text,/已启用团队 PL000002 尚未登记本地模拟试点/)
+  assert.match(text,/历史或停用试点 PL000001/)
+  assert.doesNotMatch(text,/净损益|9988\.HK|700\.HK/)
+  assert.equal(readFileSync(paperFile,'utf8'),bytes)
+  assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
 })
 try { await s.run() } finally { await app.stop(); await app.close(); fake.restore(); Date.now = realNow; cleanup() }

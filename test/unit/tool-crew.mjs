@@ -6,7 +6,7 @@ const NL = '\n'
 const table = (rows) => rows.map((row) => row.join(' | ')).join(NL)
 
 function harness({ pipelines = [], crews = [], pipelineCrew = null, openResult = null, persistFlag = true } = {}) {
-  const calls = { audits: [], saved: [], required: [], briefs: [] }
+  const calls = { audits: [], opened: [], briefs: [] }
   const tool = createCrewTool({
     pipelines: { items: pipelines },
     crews: { items: crews },
@@ -16,16 +16,12 @@ function harness({ pipelines = [], crews = [], pipelineCrew = null, openResult =
     crewByExactToken: (token) => crews.find((item) => item.token === token) || null,
     pipelineById: (state, id) => state.items.find((item) => item.id === id) || null,
     pipelineCrew: () => pipelineCrew,
-    openCrew: () => {
+    openScopedCrew: (pipeline, name, allowReopen) => {
+      calls.opened.push([pipeline.id, name, allowReopen])
+      if (!persistFlag) throw new Error('[PERSIST_FAILED] 团队写不进磁盘')
       if (openResult) return openResult
       return { ok: true, created: true, reopened: false, crew: { id: 'CR000002', token: 'new-token', pipeline: 'PL000002', roles: ['short'], enabled: true } }
     },
-    setCrewRequired: (pipeline, value) => {
-      calls.required.push([pipeline.id, value])
-      return persistFlag
-    },
-    saveOrThrow: (label, value) => calls.saved.push([label, value]),
-    persistCrews: () => ({ items: crews }),
     crewBrief: (crew, pipeline, opts) => {
       calls.briefs.push([crew.id, pipeline.id, opts.poolLabel])
       return `BRIEF ${crew.id} ${pipeline.id}`
@@ -85,14 +81,14 @@ s.test('open creates a team, marks the pipeline and audits it', async () => {
   const text = await h.tool({ action: 'open', pipeline: 'pl000002', name: '半导体' })
   assert.match(text, /已给管线 PL000002（港股）开了团队 CR000002/)
   assert.match(text, /BRIEF CR000002 PL000002/)
-  assert.deepEqual(h.calls.required, [['PL000002', true]])
-  assert.equal(h.calls.saved[0][0], '团队')
+  assert.deepEqual(h.calls.opened, [['PL000002', '半导体', false]])
   assert.equal(h.calls.audits[0][1].event, 'crew.opened')
 })
 
-s.test('a failed pipeline flag write is fatal and reported', async () => {
+s.test('a failed scoped save is fatal and never audits team creation', async () => {
   const h = harness({ pipelines: [{ id: 'PL000002', name: '港股', pool: 'short' }], persistFlag: false })
-  await assert.rejects(() => h.tool({ action: 'open', pipeline: 'PL000002' }), /\[PERSIST_FAILED\] 管线 PL000002/)
+  await assert.rejects(() => h.tool({ action: 'open', pipeline: 'PL000002' }), /\[PERSIST_FAILED\] 团队写不进磁盘/)
+  assert.deepEqual(h.calls.audits, [])
 })
 
 s.test('prompt requires the exact token, rejects closed teams and returns the brief', async () => {

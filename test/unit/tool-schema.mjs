@@ -7,50 +7,17 @@
 // The surface is captured in-process (no child process: the sandbox denies
 // spawning node, and importing the entry directly is what test/load.mjs does).
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { collectTools } from '../../scripts/dump-tools.mjs'
 import { suite } from './_harness.mjs'
 import { TOOL_CATALOG } from '../../lib/tool-catalog.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const root = path.join(here, '..', '..')
 const snapshotFile = path.join(here, '..', 'tool-schema.snapshot.json')
 
-// The host gives the entry a `dsh-tools` module to import; tests provide the same
-// stub test/load.mjs uses, in a throwaway install dir.
-const stubRoot = path.join(tmpdir(), 'lbt-schema')
-const stubDir = path.join(stubRoot, 'stub', 'dsh-tools', 'lib')
-mkdirSync(stubDir, { recursive: true })
-writeFileSync(
-  path.join(stubDir, 'index.js'),
-  'export function defineTool(options) { return options }\nexport default { defineTool }\n',
-)
-process.env.DSH_INSTALL_DIR = path.join(stubRoot, 'stub', 'install')
-
-const entry = new URL('../../index.js', import.meta.url)
-const mod = await import(entry.href)
-
-function captureSurface() {
-  const registered = []
-  const ctx = {
-    tools: { register: (definition) => { registered.push(definition); return () => {} } },
-    effect: (fn) => { fn(); return () => {} },
-    get: () => null,
-    on: () => {},
-  }
-  mod.apply(ctx, { mode: 'paper' })
-  return registered
-    .map((definition) => ({
-      name: definition.name,
-      description: definition.description,
-      parameters: definition.parameters,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name))
-}
-
-const surface = captureSurface()
+const surface = await collectTools()
 const s = suite('tool-schema')
 
 s.test('the registered surface matches the snapshot', () => {

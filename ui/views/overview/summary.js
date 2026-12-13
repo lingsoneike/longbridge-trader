@@ -49,8 +49,7 @@ define('views/overview/summary', ['core/locale', 'core/format', 'core/constants'
 
   /** 关注条：把「需要你处理」的计数摊在首屏，不用滚到页面底部找。 */
   function AttentionStrip({ p }) {
-    const { pendingTickets, restingCount, guardCount, data, quota, quotaFull } = p
-    const remaining = quotaFull ? 0 : Math.max(0, (quota.strict?.limit || 0) - (quota.strict?.count || 0))
+    const { pendingTickets, restingCount, guardCount, data } = p
     // 券商模式看券商今日委托，本地模式看本地挂单：两者不是同一个数。
     const orderSource = data.orders?.source || 'local'
     const orderOpen = data.orders?.counts?.open ?? restingCount
@@ -63,18 +62,7 @@ define('views/overview/summary', ['core/locale', 'core/format', 'core/constants'
         tone: orderOpen ? 'neutral' : 'ok',
       },
       { key: 'guard', label: '巡检触发', value: guardCount, tone: guardCount ? 'warn' : 'ok' },
-      {
-        key: 'quota',
-        label: '今日剩余笔数',
-        value: quota.strict?.limit ? `${remaining} 笔` : '∞',
-        tone: quotaFull ? 'danger' : remaining <= 1 ? 'warn' : 'ok',
-      },
-      {
-        key: 'pipelines',
-        label: '启用管线',
-        value: `${(data.pipelines || []).filter((row) => row.enabled).length}/${(data.pipelines || []).length}`,
-        tone: 'neutral',
-      },
+
     ]
     return h('ul', { className: 'lbt-attention', 'aria-label': '需要关注的计数' },
       items.map((item) =>

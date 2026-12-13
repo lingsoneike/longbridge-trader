@@ -27,10 +27,10 @@
         # live alone enforces money/count caps. mode: paper|broker-paper|live.
         # Structural checks (lot/tick/session/whitelist/ticket) always stay.
         mode: paper
-        # Keep live locked; only an authenticated operator can submit limits to the broker simulator.
+        # Desktop acceptance: live locked and broker simulator strictly read-only.
         paperOnly: true
         allowBrokerPaperReadOnly: true
-        allowBrokerPaperOrders: true
+        allowBrokerPaperOrders: false
         allowAgentPaperPairing: true
         allowAgentKnowledgeReview: true
         watchdog: { enabled: false }

@@ -48,8 +48,9 @@ const { BASE } = constants
       let payload = null
       try {
         payload = await response.json()
-      } catch {
-        throw new Error(`HTTP ${response.status}：返回不是 JSON`)
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
+        throw Object.assign(new Error(`HTTP ${response.status}：返回不是 JSON`), { status: response.status, code: 'NON_JSON' })
       }
       if (!response.ok || !payload?.ok) {
         const error = new Error(payload?.error?.message || `HTTP ${response.status}`)
@@ -60,7 +61,7 @@ const { BASE } = constants
       return payload.data
     } catch (error) {
       if (error?.name === 'AbortError') {
-        throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没有回应）：服务可能卡住了，稍后再试。`)
+        throw Object.assign(new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没有回应）：服务可能卡住了，稍后再试。`), { code: 'REQUEST_TIMEOUT' })
       }
       throw error
     } finally {
@@ -278,8 +279,439 @@ define('core/locale', [], () => {
   // and hints, long explanatory paragraphs, settings form labels, pipeline/crew
   // detail field labels, and dynamic banners built from server numbers.
   const EN_PANEL = {
+    'panel.trial.ready': "The new score had lower error on a separate validation set. You can try it.",
+    'panel.trial.ledger': "The ledger could not be verified. Avoid changing the score.",
+    'panel.trial.invalid': "Sample IDs or dates look wrong. Keep the current score.",
+    'panel.trial.wait': "Wait for at least 29 eligible round trips. No action needed.",
+    'panel.trial.later': "More independent outcomes are needed. Keep the current score.",
+    'panel.trial.hold': "The trial criteria were not met. Keep the current score.",
+    'panel.trial.count': " round trips, error ",
+    'panel.trial.span': "Range of influence of evidence",
+    'panel.trial.second': "Weight of the second item",
+    'panel.trial.third': "Weight of the third item",
+    'panel.trial.failed': "Could not load the results. Check local simulation mode and the plugin version.",
+    'panel.trial.prompt': "Check lb_status in read-only mode, then use the trial and evaluation views of lb_observe to explain local simulation scores, sample limitations and fees. Do not approve, roll back, grant access or place orders.",
+    'panel.trial.invalidated': "This confirmation is no longer valid. Check the version again.",
+    'panel.trial.uncertain': "Change not confirmed. Check the version again. Do not resubmit.",
+    'panel.trial.applied': "Trial started. Reload the results to see the rollback option. ",
+    'panel.trial.reverted': "Previous score restored. ",
+    'panel.trial.version': "Review version: ",
+    'panel.trial.title': "Scoring trial · Local simulation",
+    'panel.trial.hint': "Compare scores with actual outcomes. For review only. This does not change trading rules or permissions or predict returns.",
+    'panel.trial.reload': "Reload version and results",
+    'panel.trial.read': "View scoring results",
+    'panel.trial.explain': "Ask Agent to explain (draft)",
+    'panel.trial.busy': "Working…",
+    'panel.trial.restored': " (rolled back)",
+    'panel.trial.used': "Eligible round trips: ",
+    'panel.trial.excluded': " · Excluded: ",
+    'panel.trial.older': " · Outside window: ",
+    'panel.trial.filter': "Uses the latest 500 local simulated round trips with evidence, one purchase and one full exit. Outcomes include fees. Lower error is better.",
+    'panel.trial.new': "Round trips started since the last change · before → after",
+    'panel.trial.none': "No new round trips completed since the last change.",
+    'panel.trial.validation': "Historical validation · current → candidate",
+    'panel.trial.readOnly': "This session can view scores but cannot approve a trial or rollback.",
+    'panel.trial.better': "The new score had lower error on held-out historical samples.",
+    'panel.trial.preview': "Preview available changes",
+    'panel.team.active': "Processing scheduled research",
+    'panel.team.scope': "Scheduled research runs once and cannot place orders. Local pilots are separate.",
+    'panel.team.title': "What the teams are doing",
+    'panel.team.retry': "Team status is unverified. Refresh to check.",
+    'panel.team.empty': "No enabled teams are linked to plans.",
+    'panel.team.absent': "Not scheduled in this mode",
+    'panel.team.armed': "Waiting to start",
+    'panel.team.claim': "Claiming this slot",
+    'panel.team.busy': "In progress",
+    'panel.team.done': "Draft recorded",
+    'panel.team.past': "Missed; no catch-up",
+    'panel.team.once': "Already claimed; no repeat",
+    'panel.team.denied': "Checks failed",
+    'panel.team.stop': "Stopped",
+    'panel.team.invalid': "Invalid schedule",
+    'panel.team.off': "Research service unavailable",
+    'panel.team.credential': "Research credentials unavailable",
+    'panel.team.noPilot': "Not registered",
+    'panel.team.cycle': "Cycle open",
+    'panel.team.idle': "Registered, no open cycle",
+    'panel.team.block': "Check required",
+    'panel.team.unknown': "Unverified",
+    'panel.team.manual': "Manual team sessions are unavailable. You can ask your chat Agent for a read-only check.",
+    'panel.team.timer': "Scheduled research: ",
+    'panel.team.missing': "No research symbols selected",
+    'panel.team.pilot': "Local pilot: ",
+    'panel.team.details': "View research",
+    'panel.team.ask': "Ask Agent to check teams (draft)",
+    'panel.team.prompt': "Use lb_status and the teams and watch views of lb_observe for a read-only check. Explain research activity, open simulation cycles, and missing prerequisites for each team. Do not switch modes, schedule, rerun, authorize or trade.",
+    'panel.trial.expired': "This preview expired. Reload to continue.",
+    'panel.research.restricted': "This session cannot view private drafts. Check team status under Agent without changing trading permissions.",
+    'panel.trial.undoAsk': "Restore the score from before the last change?",
+    'panel.trial.ask': "Try the new score for local review only?",
+    'panel.trial.consent': "Confirming saves a new version. Rolling back does not reset validation history.",
+    'panel.trial.cancel': "Cancel",
+    'panel.trial.undoYes': "Confirm rollback",
+    'panel.trial.yes': "Confirm trial",
+    'panel.trial.compare': "Review proposed changes",
+    'panel.trial.undo': "Review rollback",
+    'panel.period.part': " (partial fill)",
+    'panel.period.buy': "Buy",
+    'panel.period.sell': "Sell",
+    'panel.period.last': "Each order shows cumulative fills, sorted by the time of its last fill.",
+    'panel.period.more': "Showing the latest 50. Earlier orders included in totals: ",
+    'panel.period.owner': "Orders and fees count toward the submitting plan, but gains and losses go to the plan holding the position. A plan can show a result without a new order.",
+    'panel.watch.issue': "Incomplete order check",
+    'panel.watch.issueHint': "Checks paused or some records were unreadable. Check diagnostics and orders.",
+    'panel.watch.overdue': "An expired order still appears open",
+    'panel.watch.overdueHint': "Check the unfilled quantity. This check never cancels or repeats orders.",
+    'panel.watch.pre': "Before open",
+    'panel.watch.open': "Trading hours",
+    'panel.watch.break': "Lunch break",
+    'panel.watch.post': "After close",
+    'panel.watch.closed': "Closed",
+    'panel.watch.title': "Read-only checks",
+    'panel.watch.at': "Last check: ",
+    'panel.watch.local': "Open local simulated orders: ",
+    'panel.watch.broker': "Orders still being tracked by the plugin (not the entire simulated broker account): ",
+    'panel.watch.scope': "Initial checks and session changes since startup, based on the configured calendar and exchange time. No live prices or automatic trading.",
+    'panel.watch.gap': "There was a gap in checks. History may be incomplete.",
+    'panel.watch.quiet': "No team activity or open orders. See My investments for fills.",
+    'panel.watch.old': "Order checks are outdated or unavailable",
+    'panel.watch.refresh': "Refresh before comparing orders.",
+    'panel.watch.attention': " · Needs attention",
+    'panel.watch.unknown': "Unconfirmed: ",
+    'panel.watch.late': "Overdue: ",
+    'panel.watch.invalid': "Inconsistent records: ",
+    'panel.period.title': "Local simulation review",
+    'panel.period.none': "Unassigned",
+    'panel.period.realized': "Realized P&L",
+    'panel.period.fees': "Fees",
+    'panel.period.count': "Orders with fills",
+    'panel.period.today': "Today",
+    'panel.period.week': "This week",
+    'panel.period.stale': "Refresh the account to see this report.",
+    'panel.period.unavailable': "The local simulation ledger is unavailable. Check its status.",
+    'panel.period.zone': "Beijing time",
+    'panel.period.partial': "Some records may be missing",
+    'panel.period.empty': "No eligible fills in this period. This does not mean zero return.",
+    'panel.period.explain': "Counts and fees include partially filled orders. Realized results cover closed quantities only and exclude open gains and dividends. Buying alone may show zero. Do not deduct fees again.",
+    'panel.period.details': "View by plan and reporting notes",
+    'panel.period.orders': "Check fills in this period",
+    'panel.period.open': "Review today and this week",
+    'panel.operator.refresh': "Refresh and check ticket and order status.",
+    'panel.advanced.manual': "Enter a limit proposal manually",
+    'panel.operator.steps': "Review requests approval without placing an order. Execution requires separate confirmation. A read-only check is not a fill.",
+    'panel.operator.adjust': "Ask Agent for changes (draft)",
+    'panel.operator.approve': "Review and request approval for this proposal? This will not place an order.",
+    'panel.operator.review': "Review simulated ticket for approval",
+    'panel.operator.verify': "Execution attempted. Check orders; do not resubmit.",
+    'panel.plan.practice': "Try paper trading",
+    'panel.plan.learn': "What would you like to practice first?",
+    'panel.plan.analyze': "Analyze an opportunity",
+    'panel.plan.target': "Which company or industry? What do you want to know?",
+    'panel.plan.budget': "Plan around my budget",
+    'panel.plan.amount': "How much is available? Include currency and purpose.",
+    'panel.plan.custom': "My own idea",
+    'panel.plan.idea': "What would you like to work out?",
+    'panel.plan.time': "How long would you watch or invest?",
+    'panel.plan.risk': "What loss could you accept? Anything to avoid?",
+    'panel.plan.start': "What would you like to do?",
+    'panel.plan.details': "Describe your goal",
+    'panel.plan.check': "Review your request",
+    'panel.plan.unsure': "To be confirmed",
+    'panel.plan.policy': "Analysis only. Ask about missing details in plain language first. Wait for me to confirm my goals before comparing strategies, supporting evidence, potential losses and when to walk away. Do not invent account data. No trading is authorized. Do not place orders, switch accounts, change settings or start tasks.",
+    'panel.plan.optional': "Leave questions blank if unsure. The agent can follow up after you send.",
+    'panel.plan.intro': "Start with a goal. The agent can compare options and risks.",
+    'panel.plan.change': "Change goal",
+    'panel.plan.preview': "Preview request",
+    'panel.desk.discard': "Discard draft",
+    'panel.desk.discardAsk': "Discard the unsent request for this account?",
+    'panel.plan.cancel': "Cancel",
+    'panel.plan.safe': "Read-only analysis. No automatic messages or trades.",
+    'panel.plan.local': "Planning only. No automatic messages or trades.",
+    'panel.plan.title': "Chat draft · Unsent",
+    'panel.plan.guide': "Next steps",
+    'panel.plan.send': "Check and send manually in chat",
+    'panel.plan.offline': "Draft insertion unavailable. Copy the text above and paste it in chat.",
+    'panel.plan.error': "Could not insert. Check your existing draft or copy the text above.",
+    'panel.plan.done': "Check in chat. Any existing draft is preserved.",
+    'panel.plan.keep': "Edit your answers to preview again. Existing drafts are preserved.",
+    'panel.plan.busy': "Inserting…",
+    'panel.plan.stage': "Insert into chat draft",
+    'panel.plan.chat': "Return to chat",
+    'panel.advanced.inbox': "Agent results for review",
+    'panel.advanced.reload': "Refresh Agent results",
+    'panel.advanced.failed': "Cannot load Agent results. Refresh to try again.",
+    'panel.advanced.loading': "Loading…",
+    'panel.advanced.none': "Nothing to review.",
+    'panel.advanced.newRule': "Organize knowledge",
+    'panel.advanced.ruleHint': "Preview the rule and conditions before confirming it for the shared library.",
+    'panel.advanced.on': "Enabled",
+    'panel.advanced.off': "Disabled",
+    'panel.advanced.manage': "Details and controls",
+    'panel.desk.pairs': "All pairing requests",
+    'panel.desk.single': "Individual orders",
+    'panel.desk.management': "Management requests",
+    'panel.desk.drafts': "Research drafts",
+    'panel.desk.rules': "All shared knowledge",
+    'panel.desk.private': "Requests for your review",
+    'panel.desk.privateHint': "Choose a plan to load pending items. This does not grant access or run a task.",
+    'panel.operator.plan': "Choose a plan to manage permissions",
+    'panel.desk.read': "Load requests and drafts",
+    'panel.desk.snapshot': "Results at the time of reading. Verify again in details.",
+    'panel.desk.unread': "Could not load",
+    'panel.advanced.switch': "Switch account",
+    'panel.desk.manual': "Enter a simulated market proposal manually",
+    'panel.advanced.teamHint': "Each plan can have one team. Closed teams still occupy their slot.",
+    'panel.advanced.choose': "Choose a trading plan",
+    'panel.advanced.private': "The team prompt contains credentials. Never share it or paste it into chat.",
+    'panel.advanced.clear': "Clear display",
+    'panel.advanced.show': "Show sensitive content",
+    'panel.advanced.newTeam': "Select a plan to create its team.",
+    'panel.advanced.needPlan': "Create a trading plan before adding a team.",
+    'panel.advanced.removed': "Plan deleted",
+    'panel.advanced.detail': "Details",
+    'panel.advanced.roles': "Roles",
+    'panel.advanced.pnl': "Realized P&L",
+    'panel.advanced.records': "Fills / exits",
+    'panel.advanced.updated': "Last updated",
+    'panel.advanced.plans': "Manage trading plans",
+    'panel.advanced.plansHint': "Each pipeline is a trading plan with its own budget, focus and team.",
+    'panel.advanced.emptyPlans': "No plans yet. Choose a focus, amount and currency to begin.",
+    'panel.advanced.noTeam': "No team",
+    'panel.advanced.used': "Amount used / limit",
+    'panel.advanced.today': "Orders today / limit",
+    'panel.advanced.allowed': "Allowed instruments",
+    'panel.advanced.pending': "Awaiting team input",
+    'panel.advanced.disable': "Disable",
+    'panel.advanced.enable': "Enable",
+    'panel.advanced.removePlan': "Close positions and delete the team before removing the plan.",
+    'panel.desk.adjustPrompt': "Use lb_status to verify the current account and permissions in read-only mode. Ask which suggestion I want to change. Explain risks and alternatives. Do not create or approve proposals, request access, submit orders or modify them.",
+    'panel.desk.back': "Back",
+    'panel.desk.desk': "Workspace",
+    'panel.desk.assets': "My investments",
+    'panel.desk.inbox': "Inbox",
+    'panel.desk.stale': "Account refresh unavailable",
+    'panel.desk.unknown': "Verify order results first",
+    'panel.desk.check': "Check orders",
+    'panel.desk.incomplete': "Order history may be incomplete",
+    'panel.desk.compare': "Check the orders in your account. Do not submit again.",
+    'panel.desk.partial': "Incomplete account data",
+    'panel.desk.partialHint': "Check the account connection. Some holdings and balances could not be verified.",
+    'panel.desk.budget': "Over budget",
+    'panel.advanced.over': "Over budget. Check holdings and orders first.",
+    'panel.desk.distribution': "View allocations",
+    'panel.desk.risk': "Review account risk alerts",
+    'panel.desk.riskHint': "Check positions, budget and monitoring alerts before deciding.",
+    'panel.desk.proposed': "Review a trade idea",
+    'panel.desk.reviewHint': "Check the direction, size and risks. Approval is not an order.",
+    'panel.desk.view': "View idea",
+    'panel.desk.approved': "Idea reviewed. Check the next step.",
+    'panel.desk.approvedHint': "Review does not mean the order filled. Check orders and permissions first.",
+    'panel.desk.portfolio': "Shared simulation limits need review",
+    'panel.desk.portfolioHint': "Check the limits shared across plans. Approval does not submit an order.",
+    'panel.desk.resume': "Simulation interrupted",
+    'panel.desk.resumeHint': "Check orders and time remaining before resuming.",
+    'panel.desk.failed': "Team research did not finish",
+    'panel.desk.failedHint': "Read-only research does not place orders. Check why it stopped.",
+    'panel.desk.running': "Team research in progress",
+    'panel.desk.runningHint': "Read-only analysis. Progress reflects the latest team report.",
+    'panel.desk.cycle': "Local simulation round open",
+    'panel.desk.cycleHint': "An open round does not mean the Agent is trading. Check tasks, finish the round or pause.",
+    'panel.desk.done': "Team research complete",
+    'panel.desk.doneHint': "Review team findings and risks. Research does not authorize trades.",
+    'panel.desk.cancelled': "Research stopped",
+    'panel.desk.open': "Some orders are not fully filled",
+    'panel.desk.openHint': "Check fills and the remaining quantity. Do not submit again.",
+    'panel.desk.buy': "Buy",
+    'panel.desk.sell': "Sell",
+    'panel.desk.shadow': "Shadow record",
+    'panel.desk.active': "Tasks in progress",
+    'panel.desk.attention': "Workspace alerts",
+    'panel.desk.privateCount': "Excludes private requests",
+    'panel.desk.activity': "Tasks and orders",
+    'panel.desk.empty': "No team tasks or orders in this snapshot. Check the conversation for chat progress.",
+    'panel.desk.lock': "Live trading locked",
+    'panel.desk.new': "New request",
+    'panel.desk.all': "All alerts",
+    'panel.desk.daily': "Review my investments",
+    'panel.desk.dailyHint': "Check holdings and orders. Start a request for a new analysis at any time.",
+    'panel.desk.account': "Balances and holdings",
+    'panel.desk.positions': "View holdings and P&L",
+    'panel.desk.control': "Permissions and manual control",
+    'panel.desk.local': "Local simulation only updates the local ledger. Pausing does not cancel existing orders.",
+    'panel.desk.scope': "Actions require permission. Revoking access does not cancel submitted orders.",
+    'panel.desk.pause': "View or pause simulations",
+    'panel.desk.revoke': "Review or revoke access",
+    'panel.desk.assist': "Analysis and research",
+    'panel.desk.none': "No alerts in this snapshot.",
+    'panel.desk.clear': "No alerts in this snapshot. Load access requests and research drafts separately below.",
+    'panel.desk.tools': "Advanced tools",
+    'panel.operator.choose': "Select a plan",
+    'panel.operator.scope': "Manage one plan at a time. Load requests after selecting a plan. Switch plans to grant or revoke permissions separately.",
+    'panel.desk.grantsHint': "Loading requests also checks permissions for this plan.",
+    'panel.desk.grants': "Agent permissions at last check",
+    'panel.desk.noGrants': "No active bindings when last checked.",
+    'panel.operator.revoke': "Revoke all Agent bindings and unused authorizations for this plan? Existing orders will not be canceled.",
+    'panel.operator.busy': "Working… Please do not repeat the action.",
+    'panel.desk.located': "Reviewing only this idea: ",
+    'panel.desk.cost': "Estimated value at the limit price (fees excluded)",
+    'panel.desk.gone': "This idea was handled, expired or is unavailable. Check orders.",
+    'panel.desk.priceRisk': "Limit orders might fill partially or not at all. Discuss unclear risks before executing.",
+    'panel.desk.noPrice': "No amount estimate is available. Verify the price and risks first.",
+    'panel.desk.later': "Decide later",
+    'panel.operator.block': "Data is stale or order status is unresolved. Refresh and check orders. New orders and direct trading grants are paused here.",
+    'panel.operator.read': "Tickets are read-only here. Manual proposals and execution require an eligible simulator account.",
+    'panel.advanced.activity': "Account activity",
+    'panel.advanced.unknown': "Some order results are unknown. Check them before submitting again.",
+    'panel.operator.pause': "Taking over manually? Select the plan, pause its pilot on the card below and check existing orders.",
+    'panel.desk.details': "View original record",
+    'panel.advanced.fx': "Some exchange rates are unavailable. Expand the budget to review.",
+    'panel.advanced.reports': "Account details",
+    'panel.advanced.budget': "Budget and trading plans",
+    'panel.advanced.budgetHint': "Review allocations, plan usage and position drift",
+    'panel.advanced.safety': "Trading limits",
+    'panel.advanced.safetyHint': "Check current account limits and trading hours",
+    'panel.advanced.results': "Performance history",
+    'panel.advanced.resultsHint': "Review fills, gains and Agent learning records",
+    'panel.operator.pending': "Pending tickets first. This table is read-only.",
+    'panel.operator.empty': "No tickets yet. Track progress here after creating a proposal.",
+    'panel.options.common': "Everyday tasks",
+    'panel.options.account': "View your balance and holdings",
+    'panel.options.orders': "Check orders and fills",
+    'panel.options.pairing': "Review pairing requests and choose what the Agent can do",
+    'panel.options.manage': "Manage",
+    'panel.options.settings': "Switch accounts, refresh data and adjust trading limits",
+    'panel.options.diagnostics': "Check alerts and system status",
+    'panel.options.more': "Manage trading plans, teams and knowledge",
+    'panel.options.minutes': "min",
+    'panel.options.seconds': "sec",
+    'panel.options.sideEffects': "Submitting pauses team simulations for this plan, even if the change fails. Saving successfully invalidates related Agent authorizations for simulated trading.",
+    'panel.options.daily': "Daily limit",
+    'panel.options.confirm': "Save this change?",
+    'panel.options.saved': "Daily limit updated.",
+    'panel.options.verify': "The updated limit has not been verified. Refresh and check before making further changes.",
+    'panel.options.needsRefresh': "Refresh to check the latest settings before saving.",
+    'panel.options.general': "Account and display",
+    'panel.options.sync': "Data refresh",
+    'panel.options.rules': "Trading rules",
+    'panel.options.settingsInfo': "These rules apply to the plugin. Changing them will not place an order or grant trading access.",
+    'panel.options.caps': "Daily order limits",
+    'panel.options.capsHint': "Choose how many orders each trading plan can place per day",
+    'panel.options.used': "Used today",
+    'panel.options.details': "Other limits and symbols",
+    'panel.options.single': "Per order",
+    'panel.options.total': "Total budget",
+    'panel.options.frozen': "No symbols selected. Trading paused.",
+    'panel.options.integer': "Enter a whole number greater than zero.",
+    'panel.options.empty': "No trading plans yet.",
+    'panel.options.managePlans': "Manage trading plans",
+    'panel.options.split': "Budget allocation",
+    'panel.options.splitHint': "Divide the budget between short and long-term plans and set Agent rules",
+    'panel.options.edit': "Unsaved changes",
+    'panel.options.short': "Short term",
+    'panel.options.long': "Long term",
+    'panel.options.impact': "Only future suggestions and budgets change. This does not move holdings or place orders.",
+    'panel.options.ask': "Ask the Agent to draft a plan",
+    'panel.options.draft': "You send the draft yourself. Existing drafts are kept.",
+    'panel.options.manual': "Adjust the budget and rules manually",
+    'panel.options.weight': "Short-term share",
+    'panel.options.current': "Current",
+    'panel.options.perDay': "Changes today",
+    'panel.options.step': "Max. change in percentage points",
+    'panel.options.range': "Range",
+    'panel.options.budget': "Confidence in this adjustment",
+    'panel.options.low': "Minimum",
+    'panel.options.evidence': "Evidence IDs (optional)",
+    'panel.options.evidenceHelp': "Separate IDs with spaces. Without evidence, the minimum evidence rating applies.",
+    'panel.options.why': "Reason for the change (at least 8 characters)",
+    'panel.options.over': "This exceeds the per-change limit. Reduce the adjustment before saving.",
+    'panel.options.limitReached': "Daily budget changes are exhausted. Restore the original share to edit only the Agent rules.",
+    'panel.options.restore': "Restore current share",
+    'panel.options.instructions': "Rules the Agent must follow",
+    'panel.options.strategy': "Instructions",
+    'panel.options.noteHelp': "Up to 200 characters. The trading Agent must follow these instructions.",
+    'panel.options.symbols': "Allowed symbols",
+    'panel.options.symbolsHelp': "Separate symbols with spaces. If specified, new positions are limited to this list.",
+    'panel.options.positions': "Maximum new positions",
+    'panel.options.positionsHelp': "Enter 0–20, or leave empty for no limit.",
+    'panel.options.reason': "Enter at least 8 characters explaining the change.",
+    'panel.options.info': "Rules and status · Read only",
+    'panel.options.safety': "Account safeguards",
+    'panel.options.safetyHint': "View account limits and risk controls",
+    'panel.options.drift': "Allowed price change",
+    'panel.options.confidence': "Minimum / target confidence",
+    'panel.options.stops': "Stop loss / take profit / days held",
+    'panel.options.runtime': "Background activity",
+    'panel.options.runtimeHint': "Check monitoring, exchange rates and simulated fills",
+    'panel.options.watch': "Monitoring",
+    'panel.options.on': "On",
+    'panel.options.off': "Off",
+    'panel.options.last': "Last checked",
+    'panel.options.fx': "Exchange rates",
+    'panel.options.builtin': "Built-in rates",
+    'panel.options.excluded': "Rates unavailable, excluded from budget",
+    'panel.options.fill': "Simulated fills",
+    'panel.options.validity': "Valid for: proposal / after review",
+    'panel.options.window': "Performance period in days",
+    'panel.options.alert': "Monitoring works with the panel closed. For Longbridge paper and live accounts, it only sends alerts. It never cancels orders or closes positions.",
+    'panel.options.testing': "Local simulation tests",
+    'panel.options.reset': "Reset today’s counts",
+    'panel.options.resetHint': "Only resets the local simulation counters for accounts and plans. Longbridge accounts are unaffected.",
+    'panel.options.prompt': "Read only: check current Longbridge account permissions and budget allocation. Explain the short and long-term shares and risks in plain language. Ask about my goals before drafting a plan. Do not change settings, request permissions or trade.",
     'panel.title': 'Longbridge trading',
-    'panel.sidebar.label': 'Trading',
+    'panel.sidebar.label': 'Longbridge Assistant',
+    'panel.home.account': 'Account',
+    'panel.home.orders': 'Orders',
+    'panel.home.proposals': 'Trade ideas',
+    'panel.home.pairing': 'Agent access',
+    'panel.home.research': 'Research',
+    'panel.home.pilots': 'Simulation tasks',
+    'panel.home.pipelines': 'Trading plans',
+    'panel.home.crews': 'Teams',
+    'panel.home.knowledge': 'Knowledge',
+    'panel.home.settings': 'Settings',
+    'panel.home.diagnostics': 'System checks',
+    'panel.home.local': 'Local simulation',
+    'panel.home.read': 'Longbridge simulation · Read only',
+    'panel.home.broker': 'Longbridge simulation',
+    'panel.home.live': 'Live · Real money',
+    'panel.home.unknown': 'Unknown account mode',
+    'panel.home.balance': 'Account summary',
+    'panel.home.cash': 'Cash balance',
+    'panel.home.gain': 'Gain or loss on holdings',
+    'panel.home.noprice': 'Latest prices unavailable. Gains and losses are hidden.',
+    'panel.home.chat': 'Chat with Agent',
+    'panel.home.failed': 'Cannot open chat. Use the sidebar to open a conversation.',
+    'panel.home.title': 'Longbridge Assistant',
+    'panel.home.loading': 'Loading account…',
+    'panel.home.error': 'Cannot load the account. Try refreshing later.',
+    'panel.home.authDown': 'The panel could not verify your session. Quit DSH completely and reopen it, then try again.',
+    'panel.home.denied': 'This page cannot access the account. Reopen Longbridge Assistant from within DSH.',
+    'panel.home.timeout': 'Loading the account timed out. Check your connection and try again.',
+    'panel.home.retry': 'Reload account',
+    'panel.home.uncertain': 'An order may have gone through. Check the result before submitting again.',
+    'panel.home.noorders': 'The order list may be incomplete. Check before continuing.',
+    'panel.home.partial': 'Some account data is unavailable. Check the connection.',
+    'panel.home.risk': 'There is a risk alert. Review it before continuing.',
+    'panel.home.pending': 'Trade ideas need your attention.',
+    'panel.home.more': 'More options',
+    'panel.home.advanced': 'Advanced panel',
+    'panel.home.stale': 'Refresh failed. This is the last known data. Refresh before deciding.',
+    'panel.home.attention': 'Needs your attention',
+    'panel.home.request': 'Agent invites you to review: ',
+    'panel.home.pairNote': 'Viewing does not grant access. Pairing requests expire in two minutes. Ask the Agent to request again if needed.',
+    'panel.home.linkNote': 'Opening this page does not run an action or grant access.',
+    'panel.home.ignore': 'Dismiss',
+    'panel.home.view': 'View',
+    'panel.home.ask': 'Ask your Agent',
+    'panel.home.readhint': 'Your Agent can check the account and orders, but cannot place or cancel orders.',
+    'panel.home.hint': 'Describe what you need. Come back here if your approval is required.',
+    'panel.home.brief': 'Ask Agent to check account',
+    'panel.home.draftHint': 'You send the draft yourself. An existing draft will be kept.',
+    'panel.home.resume': 'Resume auto-refresh',
+    'panel.home.updated': 'Last updated ',
+    'panel.home.back': 'Back to home',
+    'panel.home.unavailable': 'This feature is unavailable for this account.',
+    'panel.home.prompt': 'Use lb_status to verify the current Longbridge account and permissions first. Check the balance, orders and risk alerts in read-only mode. Explain in plain language what I need to decide. Do not place orders, change settings or retry operations with unknown results.',
     'panel.views': 'Panel views',
     'panel.view.trade': 'Trading',
     'panel.view.workspace': 'Workspace',
@@ -290,6 +722,48 @@ define('core/locale', [], () => {
     'panel.mode.group': 'Trading mode',
     'panel.mode.paper': 'Paper',
     'panel.mode.live': 'Live',
+    'panel.research.credential': 'Research model credential unavailable. Check the dedicated pipeline key, not your broker credentials.',
+    'panel.research.timeout': 'Research timed out. Check the draft records.',
+    'panel.research.stopped': 'Task stopped. Check for changes to the account mode, research service or credentials.',
+    'panel.research.scope': 'Research scope or authorization unavailable. Check the team, symbols and shared knowledge.',
+    'panel.research.duplicate': 'This slot was already claimed. It will not run again.',
+    'panel.research.denied': 'Research validation failed. Check task settings and draft records.',
+    'panel.research.armed': 'Waiting for the scheduled time.',
+    'panel.research.running': 'Processing this research run.',
+    'panel.research.recorded': 'Draft recorded. This does not approve trading.',
+    'panel.research.stale': 'The trigger time has passed. No catch-up run. Check existing drafts.',
+    'panel.research.unavailable': 'Research service not ready. Check runtime settings and service availability.',
+    'panel.research.unknown': 'Unconfirmed result. Read again to verify. Do not trigger another run.',
+    'panel.research.schedule': 'One-time research · Last read',
+    'panel.research.slot': 'Scheduled for: ',
+    'panel.research.absent': 'No plan to display for this mode and pipeline.',
+    'panel.research.historySelect': 'Choose a plan to see team activity. Research history is available even without pending drafts.',
+    'panel.research.historyLink': 'View research history',
+    'panel.research.pendingCount': 'Pending drafts',
+    'panel.research.historyMissing': 'No research history was returned. Check your plugin version.',
+    'panel.research.historyEmpty': 'No authorized research runs for this simulation mode, plan and rule version.',
+    'panel.research.historyReload': 'Refresh drafts and research history',
+    'panel.research.historyVotes': 'Agent decisions',
+    'panel.research.historyRuns': 'Run status',
+    'panel.research.historyUnit': ' runs',
+    'panel.research.historyNote': 'A failed run is not a no-trade decision.',
+    'panel.research.readHistory': 'View drafts and research history',
+    'panel.research.hintHistory': 'Read the one-time schedule, results and pending drafts without starting a run.',
+    'panel.research.history': 'Research history',
+    'panel.research.noTrade': 'No trade suggested',
+    'panel.research.insufficientData': 'Insufficient data',
+    'panel.research.unclassified': 'Draft without recorded decision',
+    'panel.research.failed': 'Failed',
+    'panel.research.stoppedCount': 'Stopped',
+    'panel.research.timeoutCount': 'Timed out',
+    'panel.research.awaiting': 'Awaiting result',
+    'panel.research.unresolved': 'Unconfirmed',
+    'panel.research.historyScope': 'Only authorized research runs for the current simulation mode, plan and rule version. Acknowledging or dismissing a draft does not change the decision. Excluded from win rates, profit and model training.',
+    'panel.research.last100': 'Only the 100 runs with the latest deadlines are shown.',
+    'panel.research.checkHistory': 'Read again to verify unconfirmed results. Do not rerun the task.',
+    'panel.research.historyInvalid': 'Incomplete research history. Read again.',
+    'panel.research.hint': 'Read drafts to check the one-time research schedule without triggering it.',
+    'panel.research.readFailed': 'Cannot read drafts and schedule. Refresh and check the account mode and pipeline permissions.',
     'panel.refresh': 'Refresh',
     'panel.refreshing': 'Refreshing…',
     'panel.autoRefresh.on': 'Auto-refresh on',
@@ -395,18 +869,159 @@ define('core/locale', [], () => {
       locale = null
     }
     const bundle = i18n?.panel || locale?.panel || i18n?.messages?.panel || locale?.messages?.panel
-    if (bundle && typeof bundle === 'object') hostPanelStrings = bundle
-    const id = i18n?.locale || locale?.current || locale?.id || locale?.lang
-    if (typeof id === 'string') hostPanelLocale = id
+    hostPanelStrings = bundle && typeof bundle === 'object' ? bundle : null
+    let active
+    try { active = locale?.getLocale?.()?.active } catch { /* older or unavailable service */ }
+    const id = active || i18n?.locale || locale?.current || locale?.id || locale?.lang
+    hostPanelLocale = typeof id === 'string' ? id : null
   }
 
   return { EN_PANEL, t, detectLocale, adoptHostLocale }
 })
 
+    // ===== ui/core/taskState.js ==========================================
+// Only the host snapshot describes work. A chat draft, an enabled plan and a running task are different things.
+define('core/taskState', [], () => {
+  function outdated(watch, now = Date.now()) {
+    return !Number.isFinite(watch?.at) || watch.stale || watch.unavailable || now < watch.at || now - watch.at > 60000
+  }
+  function uncertain(data) {
+    const r = data.reconcile
+    return !!((data.mode === 'broker-paper' && data.simulationWatch?.mode === data.mode && data.simulationWatch.unknown > 0) || r?.unknown || r?.stale || r?.unresolved?.length || data.orders?.rows?.some(x => x.unknown) ||
+      data.tickets?.some(x => x.status === 'unconfirmed') || (data.mode === 'paper' && data.teamPilots?.some(x => x.unresolved > 0)))
+  }
+  function cost(row) {
+    if (!row || row.orderType !== 'LO' || !/^[A-Z]{3}$/.test(row.currency || '') || !Number.isFinite(row.price) || row.price <= 0 || !Number.isSafeInteger(row.quantity) || row.quantity <= 0) return null
+    const value = row.price * row.quantity
+    return Number.isFinite(value) ? { value, currency: row.currency } : null
+  }
+  function teamRows(data, stale, now) {
+    const view = data.teamActivity
+    const at = Date.parse(data.generatedAt)
+    if (stale || !['paper','broker-paper'].includes(data.mode) || view?.mode !== data.mode ||
+        !Array.isArray(view.rows) || !Number.isFinite(at) || now < at || now - at > 60000) return null
+    const ids = new Set()
+    const rows = []
+    for (const row of view.rows) {
+      const id = row?.pipeline
+      if (typeof id !== 'string' || !/^PL\d{6,32}$/.test(id) || ids.has(id) || !data.pipelines?.some(p=>p.id===id && p.enabled===true)) return null
+      ids.add(id)
+      const { state, slotMs } = row.schedule || {}
+      const valid = Number.isSafeInteger(slotMs) && slotMs >= 0 && slotMs <= 8640000000000000
+      const scheduled = valid && ['armed','claiming','dispatching','draft-recorded','duplicate','stale','denied','stopped','credential','unavailable'].includes(state)
+      const status = scheduled || ['absent','invalid'].includes(state) ? state : 'unknown'
+      rows.push({pipeline:id, status, slot:scheduled ? slotMs : null, missing:row.hasSymbols===false,
+        pilot:data.mode==='paper' && ['absent','running','registered','blocked'].includes(row.pilot) ? row.pilot : null})
+    }
+    return rows
+  }
+  function project(data, { stale, quotaFull, request, now = Date.now() } = {}) {
+    const local = data.mode === 'paper'
+    const teams = teamRows(data,stale,now)
+    const timed = teams?.find(row=>row.status==='dispatching')
+    const pilots = local ? data.teamPilots || [] : []
+    const cycles = pilots.filter(p => p.status === 'active' && p.cycle && (p.cycleWindow ? p.cycleWindow.state === 'running' : p.cycle.state === 'running') && (!p.cycle.leaseUntil || p.cycle.leaseUntil > now))
+    const runs = Object.entries(data.teamCollaboration || {}).flatMap(([pipeline, entry]) => {
+      const run = entry?.run
+      if (!['running', 'done', 'failed', 'cancelled'].includes(run?.state)) return []
+      const roles = run.roles || []
+      return [{ pipeline, state: run.state, finished: roles.filter(r => r.state === 'done').length,
+        total: roles.length, time: run.finishedAt ?? run.startedAt }]
+    }).sort((a,b) => b.time - a.time)
+    const running = runs.filter(r => r.state === 'running')
+    const actionable = local ? data.localPaperOperatorTickets : data.mode === 'broker-paper' && !data.brokerPaperReadOnly ? data.brokerPaperOperatorTickets : []
+    const tickets = (data.tickets || []).filter(row => ['proposed','approved'].includes(row.status) && (row.expiresAt == null || row.expiresAt > now)).map(row => {
+      const team = cycles.find(p => p.operatorTickets?.some(x => x.id === row.id && x.status === row.status))
+      const match = actionable?.find(x => x.id === row.id && x.status === row.status)
+      return { id: row.id, symbol: row.symbol, side: row.side, quantity: row.quantity, status: row.status,
+        price: match?.price, cost: cost(match), shadow: row.shadow, pipeline: team?.pipeline || match?.pipeline, topic: team ? 'pilots' : 'proposals' }
+    })
+    const tasks = []
+    const add = (kind, topic, detail = {}) => tasks.push({ kind, topic, ...detail })
+    if (stale) add('stale', 'refresh')
+    if (uncertain(data)) add('unknown', 'orders')
+    else if (data.orders?.note) add('orders', 'orders')
+    const watch = data.simulationWatch
+    if (!stale && watch && watch.mode === data.mode && data.mode !== 'live') {
+      if (outdated(watch, now)) add('watchStale','refresh')
+      else if (watch.invalid > 0) add('watchIssue','diagnostics')
+      else if (local && watch.overdue > 0) add('overdue','orders')
+    }
+    if (!local && (data.account?.note || data.account?.managed === false)) add('partial', 'account')
+    if (data.exposure?.gate?.any) add('budget', 'diagnostics')
+    if (data.watchdog?.protections?.active?.length || data.watchdog?.scheduler || data.guard?.length || (data.limitsEnforced && quotaFull)) add('risk', 'diagnostics')
+    if (!stale) {
+      if (request) add('request', request.topic, { requestId: request.id })
+      tickets.forEach(ticket => add(ticket.status, ticket.topic, { pipeline: ticket.pipeline, ticket }))
+      if (local && data.teamPortfolio?.status === 'pending' && data.teamPortfolio.policy) add('portfolio', 'pilots')
+      for (const pilot of pilots) if (pilot.cycleWindow?.state === 'resumable') add('resume', 'pilots', { pipeline: pilot.pipeline })
+      for (const run of runs) if (run.state === 'failed') add('failed', 'research', run)
+    }
+    const established = !!(timed || pilots.length || runs.length || data.account?.positions?.length || data.orders?.rows?.length || data.tickets?.length || data.pipelines?.some(p => p.enabled && p.stats?.fills))
+    const daily = running.length ? { ...running[0], kind: 'running', topic: 'research' }
+      : timed ? {kind:'timed',topic:'research',pipeline:timed.pipeline}
+      : cycles.length ? { kind: 'cycle', topic: 'pilots', pipeline: cycles[0].pipeline }
+      : runs[0]?.state === 'done' ? { kind: 'done', topic: 'research', pipeline: runs[0].pipeline }
+      : data.orders?.counts?.open > 0 ? { kind: 'open', topic: 'orders' } : null
+    return { tasks, runs, teams, cycles: cycles.map(({ pipeline }) => ({ pipeline })), tickets,
+      count: cycles.length + running.length + (timed ? 1 : 0), first: tasks[0] || daily, established }
+  }
+  return { project, uncertain, cost, outdated }
+})
+
+    // ===== ui/components/ActionList.js ===================================
+// A navigation row opens a destination. An expander only reveals its own controls.
+define('components/ActionList', ['core/locale'], ({ t }) => {
+  const paths = {
+    crews: 'M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM16 4a3.5 3.5 0 0 1 0 7m1 3q5 0 5 6',
+    knowledge: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+    pipelines: 'M4 3h16v18H4ZM8 8h8m-8 4h8m-8 4h4',
+    account: 'M3 8V6a2 2 0 0 1 2-2h13v4M3 6a2 2 0 0 0 2 2h16v12H5a2 2 0 0 1-2-2Zm18 6h-5v2h5',
+    orders: 'M6 3h12a1 1 0 0 1 1 1v17l-3.5-2-3.5 2-3.5-2L5 21V4a1 1 0 0 1 1-1ZM9 8h6m-6 4h6',
+    pairing: 'M12 3 4 6v6q0 6 8 9 8-3 8-9V6ZM8.5 12l2.5 2.5 5-5',
+    settings: 'M3 7h5m4 0h9M3 17h10m4 0h4M8 5h4v4H8zM13 15h4v4h-4z',
+    diagnostics: 'M2 12h5l3-8 4 16 3-8h5',
+    more: 'M3 4h7v7H3zM14 4h7v4h-7zM3 15h7v5H3zM14 12h7v8h-7z',
+    split: 'M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z',
+    limits: 'M4 5h16M5 20v-7m7 7V9m7 11v-5',
+    refresh: 'M20 11a8 8 0 1 0-2 6M20 4v7h-7',
+    next: 'M9 5l7 7-7 7',
+  }
+  const mark = name => h('svg', { width: 22, height: 22, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: paths[name] }))
+  function Line({ symbol, title, description, end }) {
+    return h(React.Fragment, null,
+      h('span', { className: 'lbx-symbol' }, mark(symbol)),
+      h(end ? 'div' : 'span', { className: 'lbx-text' }, h('strong', null, title),
+        typeof description === 'string' ? h('span', null, description) : description),
+      end || h('span', { className: 'lbx-arrow' }, mark('next')))
+  }
+  function Expander({ symbol, title, description, children }) {
+    return h('details', { className: 'lbx-item' },
+      h('summary', { className: 'lbx-row' }, h(Line, { symbol, title, description })),
+      h('div', { className: 'lbx-content' }, children))
+  }
+  function MoreActions({ pairing, onOpen, label, selected, returnTo }) {
+    const row = (id, description) => h('button', { type: 'button', className: 'lbx-row', ref: id === returnTo ? selected : null, onClick: () => onOpen(id, null, true) },
+      h(Line, { symbol: id, title: id === 'more' ? t('panel.home.advanced', '高级面板') : label(id), description }))
+    return h('nav', { className: 'lbx-menu', 'aria-label': t('panel.home.more', '更多操作') },
+      h('section', null, h('h2', null, t('panel.options.common', '常用操作')),
+        h('div', { className: 'lbx-stack' },
+          row('account', t('panel.options.account', '查看余额和持仓')),
+          row('orders', t('panel.options.orders', '核对订单和成交进度')),
+          pairing ? row('pairing', t('panel.options.pairing', '查看配对申请，决定允许 Agent 做什么')) : null)),
+      h('section', null, h('h2', null, t('panel.options.manage', '管理')),
+        h('div', { className: 'lbx-stack' },
+          row('settings', t('panel.options.settings', '切换账户、设置刷新和交易限制')),
+          row('diagnostics', t('panel.options.diagnostics', '查看风险提醒和运行状态')),
+          row('more', t('panel.options.more', '管理交易计划、团队和知识库')))))
+  }
+  return { MoreActions, Line, Expander, mark }
+})
+
     // ===== ui/components/BrokerPaperOperator.js ==========================
 // Human-operated Longbridge simulator: a proposal, review, and broker submission are separate.
-define('components/BrokerPaperOperator', ['core/constants', 'components/primitives'], (constants, primitives) => {
-  const { POOL_LABEL, STATUS_LABEL, STATUS_TONE } = constants
+define('components/BrokerPaperOperator', ['core/constants', 'components/primitives', 'core/locale'], (constants, primitives, { t }) => {
+  const { POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER } = constants
   const { Badge } = primitives
   const initial = { pipeline: '', symbol: '', side: 'Buy', quantity: '', price: '', thesis: '', confidence: '', evidenceIds: '' }
   const statusLabel = status => status === 'used' ? '票据已使用 · 不代表成交' : STATUS_LABEL[status] || status || '状态未知'
@@ -418,11 +1033,14 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
       h('span', { className: 'lbt-field-label' }, label), input)
   }
 
-  function BrokerPaperOperator({ pipelines = [], tickets = [], busy, onAction, local = false }) {
+  function BrokerPaperOperator({ pipelines = [], tickets = [], busy, onAction, local = false, focusedId, blocked, selectedPipeline, onAdjust }) {
+    const rank = row => (TICKET_ORDER[row.status] ?? 9) * 2 + Number(row.pipeline !== selectedPipeline)
+    const sorted = tickets.filter(x=>!focusedId || x.id === focusedId).sort((a,b) => rank(a) - rank(b))
+    const sent = React.useRef(new Set())
     const venue = local ? '本地模拟' : '长桥模拟盘'
     const prefix = local ? 'local-paper' : 'broker-paper'
     const title = `${venue}人工票据`
-    const ticketsTitle = `本面板创建的${local ? '本地模拟' : '长桥模拟'}票据`
+    const ticketsTitle = `可在本面板处理的${local ? '本地模拟' : '长桥模拟'}票据`
     const [values, setValues] = React.useState(initial)
     const [error, setError] = React.useState(null)
     const [receipt, setReceipt] = React.useState(null)
@@ -431,11 +1049,21 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
     const symbol = symbols.includes(values.symbol) ? values.symbol : (values.symbol === '' && symbols.length === 1 ? symbols[0] : '')
 
     async function act(action, body) {
+      const executing = action.endsWith('-execute')
+      if (busy || (blocked && !action.endsWith('-preflight'))) return
+      if (executing) {
+        if (sent.current.has(body.ticketId)) return
+        sent.current.add(body.ticketId)
+      }
       setError(null)
       setReceipt(null)
       try {
         const result = await onAction(action, body)
         if (result) setReceipt(result)
+        else {
+          if (executing) sent.current.delete(body.ticketId)
+          setError(t('panel.operator.refresh', '请刷新并检查票据和委托状态。'))
+        }
         return result
       } catch (err) {
         setError(err.message)
@@ -482,8 +1110,10 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
     return h('section', { className: 'lbt-operator lbt-pilots', 'aria-label': title },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h3', null, title), h('p', null, local ? '仅写入本地模拟账本，不连接券商；提案、审核、执行各自独立。' : '由长桥模拟账户撮合，不动用真实资金；仅限人工提案、审核和提交，不会自动下单。')),
-        h(Badge, { tone: 'neutral' }, '实盘已锁定')),
-      pipelines.length ? h('form', { className: 'lbt-operator-form', onSubmit: propose },
+        h(Badge, { tone: 'neutral' }, venue)),
+      focusedId ? null : pipelines.length ? h('details', { className: 'lbx-manual' },
+        h('summary', null, t('panel.advanced.manual', '手动填写限价提案')),
+        h('form', { className: 'lbt-operator-form', onSubmit: propose },
         field('管线', select('pipeline', pipeline?.id || '', [option('', '选择管线'), ...pipelines.map(row => option(row.id,
           [row.name || row.id, POOL_LABEL[row.pool] || row.pool].filter(Boolean).join(' · ')))])),
         field('标的', select('symbol', symbol, [option('', '选择白名单标的'), ...symbols.map(value => option(value))], busy || !pipeline)),
@@ -494,8 +1124,8 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
         field('证据编号（选填，逗号或空格分隔）', input('evidenceIds', { type: 'text', required: false, placeholder: 'E000001, E000002' })),
         field('提案理由', input('thesis', { maxLength: 800, rows: 2 }, 'textarea'), true),
         h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', {
-          type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy || !pipeline || !symbol,
-        }, local ? '创建本地模拟限价提案' : '创建长桥模拟限价提案')))
+          type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: blocked || busy || !pipeline || !symbol,
+        }, local ? '创建本地模拟限价提案' : '创建长桥模拟限价提案'))))
         : h('p', { className: 'lbt-muted lbt-pilot-error' }, local ? '暂无合资格的普通管线。已有团队接管或试点的管线，请使用对应的团队入口。' : '没有合资格的管线。请启用不属于本地试点的专用管线并配置标的白名单；本地试点保留的标的不可用于长桥模拟盘。'),
       error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, error) : null,
       receipt ? h('p', { className: 'lbt-operator-receipt', role: 'status' },
@@ -504,7 +1134,9 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
           : `票据 ${receipt.ticketId || '—'}：${statusLabel(receipt.status)}。请在${local ? '本地模拟委托' : '券商委托'}中确认实际状态。`) : null,
       h('section', { className: 'lbt-operator-tickets', 'aria-label': ticketsTitle },
         h('h4', null, ticketsTitle),
-        tickets.length ? tickets.map(row => h('div', { className: 'lbt-operator-ticket', key: row.id },
+        h('p', { className:'lbt-muted' }, t('panel.operator.steps', '审核会尝试批准提案，不会下单。批准后仍需单独确认执行；只读预检不代表成交。')),
+        onAdjust && sorted.length ? h('button', { type:'button', className:'lbt-btn', disabled: busy, onClick: () => onAdjust() }, t('panel.operator.adjust', '请 Agent 调整（草稿）')) : null,
+        sorted.length ? sorted.map(row => h('div', { className: 'lbt-operator-ticket', key: row.id },
           h('div', null, h('strong', null, row.id), ` · ${ticketDetails(row)}`),
           h('div', { className: 'lbt-pilot-actions' },
             h(Badge, { tone: STATUS_TONE[row.status] || 'neutral' }, statusLabel(row.status)),
@@ -513,10 +1145,12 @@ define('components/BrokerPaperOperator', ['core/constants', 'components/primitiv
               onClick: () => !busy && act('broker-paper-preflight', { ticketId: row.id, pipeline: row.pipeline }),
             }, '只读预检') : null,
             row.status === 'proposed' ? h('button', {
-              type: 'button', className: 'lbt-btn', disabled: busy, 'aria-label': `审核模拟票据 ${row.id}`,
-              onClick: () => !busy && act(`${prefix}-review`, { ticketId: row.id, ...(local ? { pipeline:row.pipeline, decision:'approve' } : {}) }),
-            }, '审核模拟票据') : row.status === 'approved' ? h('button', {
-              type: 'button', className: 'lbt-btn lbt-btn-primary', disabled: busy, 'aria-label': `${local ? '执行本地模拟票据' : '提交至长桥模拟盘'} ${row.id}`,
+              type: 'button', className: 'lbt-btn', disabled: busy || blocked, 'aria-label': `审核模拟票据 ${row.id}`,
+              onClick: () => !busy && !blocked && window.confirm(`${row.id} · ${ticketDetails(row)}\n${t('panel.operator.approve', '确认审核并申请通过这笔提案？此步不下单。')}`) && act(`${prefix}-review`, { ticketId: row.id, ...(local ? { pipeline:row.pipeline, decision:'approve' } : {}) }),
+            }, t('panel.operator.review', '审核模拟票据并申请通过')) : row.status === 'approved' && sent.current.has(row.id)
+              ? h('span', { role:'status' }, t('panel.operator.verify', '已尝试执行，请核对委托，勿重复提交。'))
+              : row.status === 'approved' ? h('button', {
+              type: 'button', className: 'lbt-btn lbt-btn-primary', disabled: busy || blocked, 'aria-label': `${local ? '执行本地模拟票据' : '提交至长桥模拟盘'} ${row.id}`,
               onClick: () => {
                 if (!busy && window.confirm(`将票据 ${row.id} 执行至${venue}？\n${ticketDetails(row)}\n${local ? '仅写入本地账本，不连接券商。' : '仅发送模拟限价委托，不动用真实资金。'}`)) {
                   return act(`${prefix}-execute`, { ticketId: row.id, ...(local ? {pipeline:row.pipeline} : {}) })
@@ -782,6 +1416,72 @@ define('components/dialogs', ['core/locale', 'core/format', 'components/modal'],
   return { ConfirmLive, DeleteConfirm, ClosePositionConfirm }
 })
 
+    // ===== ui/components/GoalPlanner.js ==================================
+define('components/GoalPlanner', ['core/locale'], ({ t }) => {
+  function GoalPlanner({ mode, readOnly, onDraft, onChat, onCancel, draft, save }) {
+    const {scene=null, notes={}, review=false} = draft || {}
+    const change = patch => save({ mode, scene, notes, review, ...patch })
+    const [status, report] = React.useState('')
+    const scenes = [
+      [t('panel.plan.practice', '体验模拟交易'), t('panel.plan.learn', '想先练习什么？')],
+      [t('panel.plan.analyze', '分析一个机会'), t('panel.plan.target', '关注哪家公司或行业？想弄清什么？')],
+      [t('panel.plan.budget', '根据资金做计划'), t('panel.plan.amount', '可用多少钱？请注明币种和用途。')],
+      [t('panel.plan.custom', '自己的想法'), t('panel.plan.idea', '你希望解决什么问题？')],
+    ]
+    const selected = scenes[scene]
+    const answers = notes[scene] || []
+    const questions = [selected?.[1], t('panel.plan.time', '打算观察或投入多久？'), t('panel.plan.risk', '能接受多少亏损？有什么要避开？')]
+    const pending = status === 'pending'
+    const steps = [t('panel.plan.start', '你想做什么？'), t('panel.plan.details', '补充目标'), t('panel.plan.check', '核对需求')]
+    const step = !selected ? 0 : review ? 2 : 1
+    const prompt = selected && [selected[0], ...questions.map((q, i) => `${q}\n${answers[i]?.trim() || t('panel.plan.unsure', '待确认')}`), '',
+      t('panel.plan.policy', '请只做分析，先用通俗的话问清缺失信息，等我确认目标后再比较策略、依据、可能的亏损和何时应放弃。不要编造账户数据，不授权交易，不要下单、切换账户、修改设置或启动任何任务。')].join('\n')
+    async function stage() {
+      if (!onDraft || pending || !review) return
+      report('pending')
+      try {
+        await onDraft({ prompt, whenDraftExists: 'keep' })
+        report('done')
+      } catch { report('error') }
+    }
+    function button(text, action, primary = false) {
+      return h('button', { type: 'button', className: primary ? 'lbw-btn lbw-primary' : 'lbw-btn', onClick: action, disabled: pending }, text)
+    }
+    return h('section', { className: 'lbp-card' },
+      h('div', { className: 'lbp-main' },
+        h('h2', { 'aria-live': 'polite' }, selected ? selected[0] : steps[0]),
+        h('div', { className: 'lbp-hint' }, selected ? t('panel.plan.optional', '不确定的地方可以留空，发送后由 Agent 追问。') : t('panel.plan.intro', '从一个目标开始，让 Agent 帮你比较方案和风险。')),
+        !selected ? h('div', { className: 'lbp-grid' }, scenes.map(([name, hint], i) =>
+          h('button', { type: 'button', key: i, className: 'lbp-choice', onClick: () => { change({scene:i}) } },
+            h('strong', null, name), h('span', { className: 'lbp-hint' }, hint)))) :
+          questions.map((q, i) => h('label', { key: i, className: 'lbp-field' }, q,
+            h(i ? 'input' : 'textarea', { value: answers[i] || '', disabled: pending, maxLength: 800, onChange: e => {
+              const next = answers.slice()
+              next[i] = e.target.value
+              change({notes:{ ...notes, [scene]: next },review:false})
+              report('')
+            } }))),
+        h('div', { className: 'lbp-actions' },
+          selected && button(t('panel.plan.change', '换个目标'), () => { change({scene:null,review:false}); report('') }),
+          selected && !review && button(t('panel.plan.preview', '预览需求'), () => change({review:true}), true),
+          draft && Object.keys(notes).length ? button(t('panel.desk.discard','放弃草稿'),()=>{ if(window.confirm(t('panel.desk.discardAsk','放弃当前账户未发送的需求？'))) { save(null);report('') } }) : onCancel && button(t('panel.plan.cancel', '取消'), onCancel)),
+        h('div', { className: 'lbp-hint' }, mode === 'live' || readOnly ? t('panel.plan.safe', '仅做只读分析，不会自动发送或下单。') : t('panel.plan.local', '仅整理需求，不会自动发送或下单。'))),
+      h('div', { className: 'lbp-side' },
+        h('strong', null, review ? t('panel.plan.title', '对话草稿 · 未发送') : t('panel.plan.guide', '接下来')),
+        !review ? h('ol', null, steps.map((item, i) => h('li', { key: i, 'aria-current': step === i ? 'step' : undefined }, item)),
+          h('li', null, t('panel.plan.send', '在会话中确认后手动发送'))) :
+          h('div', { className: 'lbp-review' },
+            h('textarea', { autoFocus: true, readOnly: true, value: prompt, 'aria-label': steps[2], onFocus: e => e.target.select() }),
+            h('div', { role: 'status', className: 'lbp-hint' }, !onDraft ? t('panel.plan.offline', '无法写入草稿。请复制上文，再返回会话粘贴。') :
+              status === 'error' ? t('panel.plan.error', '未能写入，请检查已有草稿或手动复制上文。') :
+              status === 'done' ? t('panel.plan.done', '请在会话中核对，已有草稿会保留。') : t('panel.plan.keep', '可修改回答后重新预览。已有草稿不会被覆盖。')),
+            h('div', { className: 'lbp-actions' },
+              onDraft && status !== 'done' && button(pending ? t('panel.plan.busy', '写入中…') : t('panel.plan.stage', '填入对话草稿'), stage, true),
+              onChat && button(t('panel.plan.chat', '返回会话'), onChat)))))
+  }
+  return { GoalPlanner }
+})
+
     // ===== ui/components/icon.js =========================================
 // icon — 侧边栏图标。宿主按 size 缩放，所以 viewBox 固定、宽高可覆盖。
 define('components/icon', [], () => {
@@ -806,7 +1506,7 @@ define('components/icon', [], () => {
 })
 
     // ===== ui/components/KnowledgeWorkspace.js ===========================
-define('components/KnowledgeWorkspace', [], () => {
+define('components/KnowledgeWorkspace', ['core/locale'], ({ t }) => {
   const conditionLabels = {
     atPreplannedLevel: '价格已到达事先标记的关键位', orderFlowConfirms: '实际买卖行为与价格反应支持同一方向',
     eventRiskAcceptable: '已检查重要事件，风险在计划范围内', riskDefined: '已明确判断失效的位置和最大可接受亏损',
@@ -822,8 +1522,15 @@ define('components/KnowledgeWorkspace', [], () => {
     const [busy, setBusy] = React.useState(false)
     const [revisionId, setRevisionId] = React.useState(null)
     const [pending, setPending] = React.useState([])
+    const [inboxState, setInboxState] = React.useState('loading')
     async function refresh() {
-      try { setPending((await onAction('knowledge-shared-inbox')).pending) } catch { /* Preview remains available. */ }
+      setInboxState('loading')
+      try {
+        const rows = (await onAction('knowledge-shared-inbox')).pending
+        if (!Array.isArray(rows)) throw new Error('Invalid inbox')
+        setPending(rows)
+        setInboxState('ready')
+      } catch { setInboxState('error') }
     }
     const [cards, setCards] = React.useState([])
     const [listError, setListError] = React.useState('')
@@ -885,12 +1592,35 @@ define('components/KnowledgeWorkspace', [], () => {
       finally { setBusy(false) }
     }
     return h('section', { className: 'lbt-knowledge', 'aria-label': '知识库' },
-      h('h3', null, '知识库'),
+      h('div', { className: 'lbt-knowledge-inbox', 'aria-label': 'Agent 待确认结果' },
+        h('h3', null, t('panel.advanced.inbox', 'Agent 待确认结果')),
+        h('button', { type: 'button', onClick: refresh, disabled: busy || inboxState === 'loading' }, t('panel.advanced.reload', '刷新 Agent 结果')),
+        inboxState === 'error' ? h('p', { role: 'alert', className: 'lbt-error lbx-full' }, t('panel.advanced.failed', '暂时无法读取 Agent 结果，请刷新重试。'))
+          : inboxState === 'loading' || !pending.length ? h('p', { role: 'status', className: 'lbt-muted lbx-full' }, inboxState === 'loading' ? t('panel.advanced.loading', '正在读取…') : t('panel.advanced.none', '暂无待确认的结果。'))
+          : pending.map(item => h('button', { type: 'button', key: item.id, disabled: busy, onClick: () => run(null, item) }, `${item.title} · ${item.symbol ?? '通用参考'}`))),
       h('form', { onSubmit: run },
+        h('h3', null, t('panel.advanced.newRule', '整理知识')),
+        h('p', null, t('panel.advanced.ruleHint', '先预览规则和适用条件，确认后才会加入共享库。')),
         h('textarea', { 'aria-label': '输入知识', placeholder: '输入知识或粘贴原文…', rows: 6, maxLength: 20000, value: source, disabled: busy,
           style: { width: '100%', boxSizing: 'border-box', resize: 'vertical' },
           onChange: event => { setSource(event.target.value); setResult(null) } }),
         h('button', { type: 'submit', className: 'lbt-btn', disabled: busy || !source.trim() }, busy ? '正在处理…' : '处理知识')),
+      result && h('div', { className: 'lbt-knowledge-result', role: 'status' },
+        result.candidate?.title && h('strong', null, result.candidate.title),
+        result.candidate?.symbol && h('p', null, `${result.candidate.symbol} · ${result.candidate.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
+        result.candidate && h('div', null,
+          h('h4', null, '策略说明与出处'),
+          h('p', { style: { whiteSpace: 'pre-wrap' } }, readableSource(result.candidate.source) || '未附策略说明。'),
+          h('h4', null, '使用时要核对的条件'),
+          readableConditions(result.candidate),
+          h('p', null, '这些是规则要求，不代表当前行情已满足。')),
+        h('p', null, result.message),
+        result.pendingId && h('button', { type: 'button', disabled: busy, onClick: dismiss }, '驳回候选'),
+        result.canAdd && h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add() }, '确认加入共享库'),
+        result.canAdd && (result.revisions ?? []).map(previous => h('div', { key: previous.id },
+          h('p', null, `将替换：${previous.title} v${previous.version} · ${previous.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
+          h('p', null, `原条件：${previous.conditions.map(rule => `${rule.key} = ${rule.equals ? '是' : '否'}（${rule.maxAgeMs / 1000} 秒）`).join('；')}`),
+          h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add(previous) }, '确认更新')))),
       h('section', { 'aria-label': '已有知识' },
         h('h4', null, '已有知识'),
         listError ? h('div', { role: 'alert' }, listError, h('button', { type: 'button', onClick: loadCards }, '重试')) : null,
@@ -908,28 +1638,26 @@ define('components/KnowledgeWorkspace', [], () => {
               card.state === 'published' && h('div', null,
                 h('button', { type: 'button', disabled: busy, onClick: () => { setSource(card.source); setRevisionId(card.id); setResult(null) } }, '载入输入框修订'),
                 h('button', { type: 'button', disabled: busy, onClick: () => withdraw(card) }, '撤回此版本')))))
-        })),
-      h('div', { className: 'lbt-knowledge-inbox', 'aria-label': 'Agent 待确认结果' },
-        h('button', { type: 'button', onClick: refresh, disabled: busy }, '刷新 Agent 结果'),
-        ...pending.map(item => h('button', { type: 'button', key: item.id, disabled: busy, onClick: () => run(null, item) }, `${item.title} · ${item.symbol ?? '通用参考'}`))),
-      result && h('div', { className: 'lbt-knowledge-result', role: 'status' },
-        result.candidate?.title && h('strong', null, result.candidate.title),
-        result.candidate?.symbol && h('p', null, `${result.candidate.symbol} · ${result.candidate.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
-        result.candidate && h('div', null,
-          h('h4', null, '策略说明与出处'),
-          h('p', { style: { whiteSpace: 'pre-wrap' } }, readableSource(result.candidate.source) || '未附策略说明。'),
-          h('h4', null, '使用时要核对的条件'),
-          readableConditions(result.candidate),
-          h('p', null, '这些是规则要求，不代表当前行情已满足。')),
-        h('p', null, result.message),
-        result.pendingId && h('button', { type: 'button', disabled: busy, onClick: dismiss }, '驳回候选'),
-        result.canAdd && h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add() }, '确认加入共享库'),
-        result.canAdd && (result.revisions ?? []).map(previous => h('div', { key: previous.id },
-          h('p', null, `将替换：${previous.title} v${previous.version} · ${previous.effect === 'deny' ? '不建议提案' : '条件满足时建议提案'}`),
-          h('p', null, `原条件：${previous.conditions.map(rule => `${rule.key} = ${rule.equals ? '是' : '否'}（${rule.maxAgeMs / 1000} 秒）`).join('；')}`),
-          h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => add(previous) }, '确认更新')))))
+        })))
   }
   return { KnowledgeWorkspace }
+})
+
+    // ===== ui/components/ManagedItem.js ==================================
+// Main actions are separate from the disclosure: no buttons inside summary.
+define('components/ManagedItem', ['core/locale', 'components/ActionList', 'components/primitives'], ({ t }, { Line }, { Badge }) => {
+  function ManagedItem({ symbol, title, id, description, enabled, primary, facts, children }) {
+    return h('article', { className: 'lbx-item lba-managed', 'aria-label': `${title} · ${id}` },
+      h('div', { className: 'lbx-row lbx-plain' },
+        h(Line, { symbol, title, description, end: h(Badge, { tone: enabled ? 'ok' : 'neutral' },
+          enabled ? t('panel.advanced.on', '已启用') : t('panel.advanced.off', '已停用')) }),
+        h('div', { className: 'lbt-row-actions' }, primary)),
+      h('details', { className: 'lbx-manual' },
+        h('summary', null, t('panel.advanced.manage', '详细信息与管理'), h('span', { className: 'lbt-mono' }, id)),
+        h('dl', { className: 'lbx-values' }, facts.map(([key, value]) => h('div', { key }, h('dt', null, key), h('dd', null, value)))),
+        h('div', { className: 'lbt-row-actions' }, children)))
+  }
+  return { ManagedItem }
 })
 
     // ===== ui/components/modal.js ========================================
@@ -1037,6 +1765,130 @@ define('components/ModeSwitch', ['core/locale'], (locale) => {
   }
 
   return { ModeSwitch, modeChoices }
+})
+
+    // ===== ui/components/PaperTrial.js ===================================
+define('components/PaperTrial', ['core/locale'], ({ t }) => {
+  function reason(code) {
+    switch (code) {
+      case 'READY': return t('panel.trial.ready','新评分在单独留出的样本上误差更低，可以试用。')
+      case 'LEDGER': return t('panel.trial.ledger','账本暂时无法核对，不建议更改评分。')
+      case 'SAMPLE_IDENTITY': return t('panel.trial.invalid','样本编号或时间异常，暂不调整。')
+      case 'NOT_ENOUGH_SAMPLES': case 'HOLDOUT_TOO_SMALL': return t('panel.trial.wait','先积累至少 29 个有效回合。目前无需操作。')
+      case 'OVERLAP': case 'HOLDOUT_EXHAUSTED': return t('panel.trial.later','需要更多独立的新结果，暂不调整。')
+      default: return t('panel.trial.hold','没有达到试用条件，保留当前评分。')
+    }
+  }
+  function metrics(title, row) {
+    if (!row || !row.n) return null
+    return h('p',null,title,' · ',row.n,t('panel.trial.count',' 个回合，误差 '),row.before,' → ',row.after)
+  }
+  function changes(a,b) {
+    if (!a || !b) return null
+    return h('ul',null,...[['span',t('panel.trial.span','证据对评分的影响范围')],['second',t('panel.trial.second','第二条证据的权重')],['third',t('panel.trial.third','第三条证据的权重')]]
+      .filter(([key])=>a[key]!==b[key]).map(([key,label])=>h('li',{key},label,' · ',a[key],' → ',b[key])))
+  }
+  function PaperTrial({ request, busy, receipt, onDraft }) {
+    const [view,setView] = React.useState(null)
+    const [pending,setPending] = React.useState(null)
+    const [notice,setNotice] = React.useState(null)
+    const [expired,setExpired] = React.useState(false)
+    const flight = React.useRef(false)
+    React.useEffect(()=>{
+      if (!view?.token) return
+      const timer = setTimeout(()=>{ setPending(null); setExpired(true) }, Math.max(0,view.expiresAt-Date.now()))
+      return ()=>clearTimeout(timer)
+    },[view])
+    const button = (label,click) => h('button',{ type:'button',className:'lbw-btn',disabled:busy,onClick:click },label)
+    async function run(change, preview=false) {
+      if (busy || flight.current || (change && (!view?.token || expired || pending!==change))) return
+      if (change && Date.now() >= view.expiresAt) { setPending(null); setExpired(true); return }
+      flight.current = true
+      setPending(null); setView(null); setNotice(null); setExpired(false)
+      try {
+        const row = await request(change ? {action:'paper-trial-confirm', change, token:view.token, confirm:change==='apply'?'APPLY_PAPER_TRIAL':'REVERT_PAPER_TRIAL'} : {action:preview?'paper-trial-preview':'paper-trial-read'},view?.generation)
+        if (!change) setView(row)
+      } catch {
+        if (!change) setNotice(t('panel.trial.failed','暂时无法读取，请检查本地模拟模式和插件版本。'))
+      } finally { flight.current=false }
+    }
+    async function explain() {
+      try { await onDraft({whenDraftExists:'keep',prompt:t('panel.trial.prompt','请只读核对 lb_status，再用 lb_observe 的 trial 和 evaluation 解释本地模拟评分、样本局限与费用。不要批准、回滚、授权或下单。')}) }
+      catch { setNotice(t('panel.home.failed','无法打开对话，请从侧边栏进入会话。')) }
+    }
+    const result = !receipt ? null : receipt.failed ? (receipt.invalid ? t('panel.trial.invalidated','本次确认已失效，请重新查看版本。') : t('panel.trial.uncertain','未确认变更结果。请重新查看版本，不要重复提交。')) :
+      (receipt.change==='apply' ? t('panel.trial.applied','已开始试用。重新查看结果后可选择回滚。') : t('panel.trial.reverted','已恢复上一套评分。')) + t('panel.trial.version','复盘版本：') + receipt.generation
+    const undo = pending==='revert'
+    return h('details',{className:'lbw-tools lbw-trial',onToggle:e=>{ if(!e.currentTarget.open) setPending(null) }},
+      h('summary',null,t('panel.trial.title','复盘评分试用 · 本地模拟')),
+      h('p',null,t('panel.trial.hint','比较哪种评分更接近实际结果。只用于复盘，不改变交易规则或权限，不预测收益。')),
+      !pending && h('div',{className:'lbw-actions'},button(view || notice || receipt ? t('panel.trial.reload','重新查看版本和结果') : t('panel.trial.read','查看评分结果'),()=>run()),
+        onDraft && button(t('panel.trial.explain','请 Agent 解释（草稿）'),explain)),
+      h('p',{role:'status'},busy ? t('panel.trial.busy','处理中…') : [result,notice].filter(Boolean).join(' ')),
+      view && h('div',null,
+        h('strong',null,t('panel.trial.version','复盘版本：'),view.generation,view.last==='revert' ? t('panel.trial.restored','（已回滚）') : ''),
+        view.readOnly && h('p',null,t('panel.trial.readOnly','当前会话只能查看评分，不能确认试用或回滚。')),
+        h('p',null,view.readOnly && view.code==='READY' ? t('panel.trial.better','新评分在留出的历史样本上误差更低。') : reason(view.code)),
+        view.samples!=null && h('p',null,t('panel.trial.used','有效回合：'),view.samples,t('panel.trial.excluded',' · 排除：'),view.excluded,t('panel.trial.older',' · 超出窗口：'),view.older),
+        h('p',{className:'lbt-muted'},t('panel.trial.filter','仅取最近 500 个有证据、一次买入再一次卖清的本地模拟回合，扣除费用后判断盈亏。误差越低越好。')),
+        metrics(t('panel.trial.new','上次调整后新开始的回合 · 调整前 → 调整后'),view.followUp),
+        view.followUp?.n===0 && h('p',null,t('panel.trial.none','调整后暂无新的完整回合。')),
+        metrics(t('panel.trial.validation','历史验证 · 当前 → 候选'),view.validation),
+        view.readOnly===false && (view.canApply || view.canRevert) && button(t('panel.trial.preview','预览可用变更'),()=>run(null,true)),
+        expired ? h('p',{role:'status'},t('panel.trial.expired','本次预览已过期，请重新查看。')) : view.token && (pending ?
+          h('section',{className:'lbw-box'},h('strong',null,undo ? t('panel.trial.undoAsk','恢复上一次调整前的评分？') : t('panel.trial.ask','仅在本地复盘中试用新评分？')),
+            changes(view.parameters,undo?view.previous:view.candidate),
+            h('p',null,t('panel.trial.consent','确认后会保存新版本。回滚不会清除已用过的验证记录。')),
+            h('div',{className:'lbw-actions'},button(t('panel.trial.cancel','取消'),()=>setPending(null)),button(undo?t('panel.trial.undoYes','确认回滚'):t('panel.trial.yes','确认试用'),()=>run(pending)))) :
+          h('div',{className:'lbw-actions'},view.canApply && button(t('panel.trial.compare','查看试用变更'),()=>setPending('apply')),view.canRevert && button(t('panel.trial.undo','查看回滚变更'),()=>setPending('revert'))))))
+  }
+  return { PaperTrial }
+})
+
+    // ===== ui/components/PeriodReport.js =================================
+define('components/PeriodReport', ['core/locale', 'core/format'], ({ t }, { num }) => {
+  function PeriodReport({ data, stale }) {
+    const [period, select] = React.useState('day')
+    if (data.mode !== 'paper') return null
+    const report = data.paperReport
+    const row = report?.[period]
+    const title = t('panel.period.title', '本地模拟复盘')
+    const unavailable = stale || !report?.available || !row
+    const label = id => data.pipelines?.find(x => x.id === id)?.name || id || t('panel.period.none', '未归属')
+    const amount = n => Number.isFinite(n) ? num(n, 2) : '—'
+    const metric = (name, value) => h('span', null, name, ' ', h('strong', null, value))
+    const realized = t('panel.period.realized', '已实现盈亏')
+    const fees = t('panel.period.fees', '交易费用')
+    const totals = (x, i) => h('div', { key: i },
+      h('h3', null, x.pipeline !== undefined ? label(x.pipeline) + ' · ' : '', x.currency),
+      h('div', { className: 'lbw-actions' },
+        h('span', {className:x.pipeline === undefined ? 'lbw-realized' : undefined}, realized, ' ', h('strong',null,amount(x.realized))),
+        metric(fees, amount(x.fees)),metric(t('panel.period.count', '有成交的订单'), x.fills)))
+    const button = (key, text) => h('button', { type:'button', className:'lbw-btn', 'aria-pressed': period === key, onClick: () => select(key) }, period === key ? '✓ ' + text : text)
+    const detail = (x, i) => h('li',{key:x.id || i},
+      h('strong',null,x.symbol || '—', ' · ', x.side === 'Buy' ? t('panel.period.buy','买入') : t('panel.period.sell','卖出'), ' ', x.quantity,
+        x.partial ? t('panel.period.part','（部分成交）') : ''),
+      h('div', {className:'lbw-actions'}, x.currency, metric(realized,amount(x.realized)), metric(fees,amount(x.fees))),
+      h('small',null,x.id || '—', ' · ', new Date(x.last).toLocaleString(undefined,{timeZone:'Asia/Shanghai'})))
+    return h('section', { className:'lbw-box lbw-period' },
+      h('div', { className:'lbw-line' }, h('h2', null, title), !unavailable && h('div', { className:'lbw-actions' },
+        button('day', t('panel.period.today','今日')), button('week', t('panel.period.week','本周')))),
+      unavailable ? h('p', { role:'status' }, stale ? t('panel.period.stale','账户更新失败，刷新后再查看报告。') : t('panel.period.unavailable','本地模拟账本暂不可用，请检查账本状态。')) :
+        h(React.Fragment, null,
+          h('p', null, h('span', {role:'status'}, row.start === row.end ? row.end : row.start + ' — ' + row.end), ' · ', t('panel.period.zone','北京时间'), ' ', new Date(report.asOf).toLocaleTimeString(undefined,{ timeZone:'Asia/Shanghai' })),
+          row.warnings.length ? h('div', { className:'lbw-task lbw-warning' },h('div', { className:'lbw-copy' },h('strong',null,t('panel.period.partial','记录可能不完整')), ...row.warnings.map((line,i) => h('p',{ key:i },line)))) : null,
+          row.byCurrency.length ? row.byCurrency.map(totals) : h('p', null, t('panel.period.empty','这段时间没有可计入的成交记录，不代表收益为零。')),
+          h('p', null, t('panel.period.explain','成交数和费用统计有成交的订单。已实现盈亏只算已平仓的部分，不含持仓浮动和分红。仅买入时可能显示 0，费用无需再扣。')),
+          row.details?.length ? h('details',{className:'lbw-tools',key:'orders:'+period},
+            h('summary',null,t('panel.period.orders','核对本期成交明细')),
+            h('p',null,t('panel.period.last','每单汇总已成交数量，按最后成交时间排序。')),
+            row.omitted > 0 && h('p',null,t('panel.period.more','以下只列最近 50 单，合计还包括更早的订单数：'),row.omitted),
+            h('ul',null,row.details.map(detail))) : null,
+          h('details', { key:period, className:'lbw-tools' }, h('summary',null,t('panel.period.details','按计划查看与统计说明')),
+            h('p',null,t('panel.period.owner','成交和费用计入下单计划，盈亏计入持仓所属计划。所以有的计划本期没下单，也会有盈亏。')),
+            ...row.byPipeline.map(totals))))
+  }
+  return { PeriodReport }
 })
 
     // ===== ui/components/PilotDraftForm.js ===============================
@@ -1686,11 +2538,203 @@ define('components/primitives', [], () => {
   return { Card, Section, fieldId, Field, Badge, Empty, Stat, Meter, Inline }
 })
 
+    // ===== ui/components/ResearchDrafts.js ===============================
+// Operator review of bounded research data, separate from the trading lifecycle.
+define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
+  // Render only a scoped, manually fetched snapshot. Never echo worker errors.
+  function scheduleMessage({ state, code }) {
+    if (state === 'denied') {
+      switch (code) {
+        case 'RESEARCH_CREDENTIAL_UNAVAILABLE':
+          return t('panel.research.credential', '研究模型凭证不可用。请检查该管线的专用密钥，不要填写券商凭证。')
+        case 'RESEARCH_DEADLINE': case 'RESEARCH_EXPIRY_INVALID':
+          return t('panel.research.timeout', '研究已超时。请核对草稿记录。')
+        case 'RESEARCH_STOPPED':
+          return t('panel.research.stopped', '任务已停止。请核对账户模式、研究服务和凭证是否变更。')
+        case 'RESEARCH_GRANT_UNAVAILABLE': case 'RESEARCH_SCOPE_CHANGED': case 'RESEARCH_SCOPE_UNAVAILABLE':
+        case 'RESEARCH_SOURCE_UNAVAILABLE': case 'RESEARCH_SYMBOL_UNAVAILABLE':
+          return t('panel.research.scope', '研究范围或授权不可用。请核对团队、标的和共享知识。')
+        case 'RESEARCH_RUN_EXISTS':
+          return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
+        default: return t('panel.research.denied', '研究未通过校验。请核对任务配置和草稿记录。')
+      }
+    }
+    switch (state) {
+      case 'armed': return t('panel.research.armed', '等待定时触发。')
+      case 'claiming': case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
+      case 'draft-recorded': return t('panel.research.recorded', '草稿已写入，不代表已批准交易。')
+      case 'stale': return t('panel.research.stale', '触发时间已过，不会补跑。请核对已有草稿。')
+      case 'duplicate': return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
+      case 'worker-unavailable': case 'setup-failed': case 'runtime-invalid':
+        return t('panel.research.unavailable', '研究服务未就绪。请检查运行配置和服务状态。')
+      case 'credential-changed': case 'credential-unavailable':
+        return t('panel.research.credential', '研究模型凭证不可用。请检查该管线的专用密钥，不要填写券商凭证。')
+      case 'cancelled': case 'mode-mismatch':
+        return t('panel.research.stopped', '任务已停止。请核对账户模式、研究服务和凭证是否变更。')
+      default: return t('panel.research.unknown', '任务结果未确认。请重新读取核对，不要重复触发。')
+    }
+  }
+
+  function ScheduleStatus({ schedule }) {
+    const ms = schedule?.slotMs
+    const valid = Number.isSafeInteger(ms) && ms >= 0 && ms <= 8640000000000000
+    const date = valid ? new Date(ms) : null
+    return h('p', { className: 'lbt-muted', role: 'status' },
+      h('strong', null, t('panel.research.schedule', '一次性研究 · 上次读取')), ' · ',
+      date ? h('time', { dateTime: date.toISOString() }, t('panel.research.slot', '计划触发时间：'), date.toLocaleString()) : null, ' ',
+      schedule === undefined ? t('panel.research.absent', '当前模式和管线没有可显示的计划。') : scheduleMessage(valid ? schedule : {}))
+  }
+
+  function ResearchFeedback({ data }) {
+    if (data === undefined || data === null) return h('p', { className: 'lbt-muted', role: 'status' },
+      data === null ? t('panel.research.historyEmpty', '当前模拟模式、计划和规则版本下暂无获授权的研究记录。') : t('panel.research.historyMissing', '本次未返回研究复盘，请检查插件版本。'))
+    const votes = [
+      ['noTrade', t('panel.research.noTrade', '建议不交易')],
+      ['insufficientData', t('panel.research.insufficientData', '资料不足')],
+      ['unclassified', t('panel.research.unclassified', '草稿未记录判断')],
+    ]
+    const runs = [
+      ['failed', t('panel.research.failed', '研究失败')],
+      ['timeout', t('panel.research.timeoutCount', '已超时')],
+      ['stopped', t('panel.research.stoppedCount', '已停止')],
+      ['unknown', t('panel.research.unresolved', '结果未确认')],
+      ['awaiting', t('panel.research.awaiting', '等待结果')],
+    ]
+    const rows = [...votes, ...runs]
+    const valid = rows.every(([key]) => Number.isSafeInteger(data?.[key]) && data[key] >= 0) &&
+      data.total > 0 && data.total <= 100 && rows.reduce((n, [key]) => n + data[key], 0) === data.total &&
+      typeof data.more === 'boolean' && (!data.more || data.total === 100)
+    if (!valid) return h('p', { className: 'lbt-muted' }, t('panel.research.historyInvalid', '研究复盘数据不完整，请重新读取。'))
+    const counts = group => group.filter(([key]) => data[key] > 0).map(([key, title]) => title + ' ' + data[key]).join(' · ')
+    const decisions = counts(votes), statuses = counts(runs)
+    return h('div', { 'aria-live': 'polite' },
+      h('p', null, h('strong', null, t('panel.research.history', '研究复盘')), ' · ', data.total, t('panel.research.historyUnit', ' 轮')),
+      decisions ? h('p', null, t('panel.research.historyVotes', 'Agent 判断'), ' · ', decisions) : null,
+      statuses ? h('p', null, t('panel.research.historyRuns', '任务状态'), ' · ', statuses) : null,
+      data.failed ? h('p', { className: 'lbt-muted' }, t('panel.research.historyNote', '任务失败不代表建议不交易。')) : null,
+      data.unknown ? h('p', { className: 'lbt-banner', role: 'status' }, t('panel.research.checkHistory', '请重新读取核对未确认结果，不要重复触发任务。')) : null,
+      h('p', { className: 'lbt-muted' }, data.more ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
+  }
+
+  function ResearchDrafts({ pipeline, mode, disabled, onAction, receipt }) {
+    const [listing, setListing] = React.useState(null)
+    const [busy, setBusy] = React.useState(null)
+    const [readError, setReadError] = React.useState(null)
+    const notice = readError || receipt
+    const pending = React.useRef(false)
+    const mounted = React.useRef(true)
+    React.useEffect(() => {
+      mounted.current = true
+      return () => { mounted.current = false }
+    }, [])
+    const account = mode === 'paper' ? '插件模拟盘' : '长桥模拟盘'
+
+    async function act(row, review) {
+      if (disabled || pending.current) return
+      const verb = review === 'acknowledge' ? '标为已阅' : '忽略'
+      if (row && (!listing?.drafts.some(item => item.runId === row.runId) || !window.confirm(
+        `将${account} ${pipeline} 的 ${row.symbol} 研究草稿（轮次 ${row.runId}）${verb}？仅更新草稿状态，不授权、不创建交易提案、不下单。`,
+      ))) return
+      pending.current = true
+      setBusy(row ? '正在更新…' : '正在读取…')
+      setReadError(null)
+      try {
+        const body = await onAction(row ? 'research-draft-review' : 'research-draft-list', mode, pipeline, row, review)
+        if (!mounted.current) return
+        if (row) {
+          setListing({ ...listing, drafts: listing.drafts.filter(item => item.runId !== row.runId) })
+        } else {
+          if (body?.mode !== mode || body.pipeline !== pipeline || !Array.isArray(body.drafts)) throw new Error('返回范围不匹配。')
+          setListing(body)
+        }
+      } catch (error) {
+        if (!mounted.current) return
+        setListing(null)
+        if (!row) setReadError({ error: true, text: error?.code === 'BROWSER_OPERATOR_REQUIRED'
+          ? t('panel.research.restricted', '当前会话不能查看私人草稿。请在 Agent 页查看团队运行状态，无需更改交易权限。')
+          : t('panel.research.readFailed', '无法读取待审草稿和计划。请刷新后核对账户模式和管线权限。') })
+      } finally {
+        pending.current = false
+        if (mounted.current) setBusy(null)
+      }
+    }
+
+    return h('section', { className: 'lbt-collab', 'aria-label': '研究草稿', 'aria-busy': Boolean(busy) },
+      h('header', { className: 'lbt-pilot-head' },
+        h('div', null, h('h4', null, '研究草稿'),
+          h('p', null, `${account} · ${pipeline}。仅更新草稿状态，不授权、不创建交易提案、不下单。`)),
+        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.readHistory', '查看草稿与复盘')))),
+      listing ? h(ScheduleStatus, { schedule: listing.schedule })
+        : !notice && !busy ? h('p', { className: 'lbt-muted' }, t('panel.research.hintHistory', '查看一次性计划、研究结果和待审草稿。只读取记录，不会启动任务。')) : null,
+      listing ? h(ResearchFeedback, { data: listing.feedback }) : null,
+      notice ? h('p', { className: notice.error ? 'lbt-banner lbt-error' : 'lbt-operator-receipt', role: notice.error ? 'alert' : 'status' }, notice.text) : null,
+      listing && !listing.drafts.length && !listing.more ? h('p', { className: 'lbt-muted', role: 'status' }, '当前没有待审研究草稿。') : null,
+      listing?.more ? h('p', { className: 'lbt-muted', role: 'status' }, '本次最多显示 50 条。处理后可重新读取剩余草稿。') : null,
+      listing?.drafts.length ? h('ul', { className: 'lbt-collab-roles lbt-research-drafts' }, ...listing.drafts.map(row =>
+        h('li', { className: 'lbt-collab-role', key: row.runId },
+          h('strong', null, row.symbol), ' · 草稿置信度 ', `${Math.round(row.confidence * 100)}%`,
+          h('p', { className: 'lbt-collab-output' }, row.thesis),
+          h('p', { className: 'lbt-muted' }, '轮次 ', h('code', null, row.runId)),
+          h('div', { className: 'lbt-pilot-actions' }, ...[['acknowledge', '标为已阅'], ['dismiss', '忽略']].map(([value, label]) =>
+            h('button', { key: value, type: 'button', className: 'lbt-btn', disabled: disabled || busy,
+              'aria-label': `${label} ${row.symbol} 研究草稿 ${row.runId}`, onClick: () => act(row, value) }, label)))))) : null)
+  }
+  return { ResearchDrafts }
+})
+
+    // ===== ui/components/ReviewInbox.js ==================================
+// Request counts are operator-only, read on demand. No request IDs or trading authority enter the dashboard.
+define('components/ReviewInbox', ['core/locale'], ({t}) => {
+  async function readCounts(p, pipeline) {
+    const {data, operator} = p
+    const checks = []
+    const add = (topic,title,get,rows='pending',filter=()=>true) => checks.push(async () => {
+      try {
+        const result = await get()
+        if (!Array.isArray(result?.[rows]) || (topic === 'research' && (result.mode !== data.mode || result.pipeline !== pipeline))) throw new Error('scope')
+        return {topic,title,count:result[rows].filter(filter).length,more:result.more === true}
+      } catch { return {topic,title,count:null} }
+    })
+    if (data.mode === 'broker-paper' && data.agentPaperPairingAvailable) {
+      add('pairing',t('panel.desk.pairs','配对申请 · 全部'),()=>operator.onAgentPaperPairing('agent-paper-pairing-list'))
+      if (data.brokerPaperPipelines?.some(row => row.id === pipeline)) {
+        add('pairing',t('panel.desk.single','逐笔操作'),()=>operator.onAgentPaperPairing('agent-paper-request-list'),'pending',row=>row.pipelineId===pipeline)
+        add('pairing',t('panel.desk.management','管理申请'),()=>operator.onAgentPaperPairing('agent-paper-management-list',{pipeline}),'pending',row=>row.pipelineId===pipeline)
+      }
+    }
+    if (pipeline && data.researchDraftPipelines?.includes(pipeline)) add('research',t('panel.research.pendingCount', '待审草稿'),()=>operator.onResearchDraftAction('research-draft-list',data.mode,pipeline),'drafts')
+    if (data.mode !== 'live' && (data.teamPaperOperator || data.modeOptions?.some(x=>x.mode==='live' && x.code==='PAPER_ONLY'))) add('knowledge',t('panel.desk.rules','共享知识 · 全部'),()=>operator.onKnowledgeAction('knowledge-shared-inbox'))
+    return Promise.all(checks.map(read => read()))
+  }
+  function ReviewInbox({p}) {
+    const {data} = p
+    const ids = [...new Set([...(data.researchDraftPipelines||[]), ...(data.agentPaperPairingAvailable ? data.brokerPaperPipelines.map(x=>x.id) : [])])]
+    const [chosen,set] = React.useState('')
+    const [result,show] = React.useState(null)
+    const id = ids.includes(chosen) ? chosen : ids[0] || ''
+    const signature = JSON.stringify([data.mode,id,ids,!!data.agentPaperPairingAvailable])
+    const current = result?.key === signature ? result : null
+    if (data.mode==='live' || p.stale) return null
+    return h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.private','需要本人查看的申请')),
+      h('p',null,t('panel.desk.privateHint','选择计划，读取当前待办。只查看，不授权、不触发任务。')),
+      h('div',{className:'lbw-actions'},ids.length ? h('select',{className:'lbt-sel',value:id,disabled:current?.busy,'aria-label':t('panel.operator.plan','选择要管理授权的计划'),onChange:e=>{set(e.target.value);show(null)}},...ids.map(key=>h('option',{key,value:key},[data.pipelines?.find(x=>x.id===key)?.name,key].filter(Boolean).join(' · ')))) : null,
+        h('button',{type:'button',className:'lbw-btn',disabled:current?.busy,onClick:async()=>{
+          show({key:signature,busy:true})
+          const rows = await readCounts(p,id)
+          show({key:signature,rows,time:new Date().toLocaleTimeString()})
+        }},current?.busy?t('panel.advanced.loading','正在读取…'):t('panel.desk.read','读取申请和草稿'))),
+      current?.rows ? h('div',{'aria-live':'polite'},h('small',null,current.time,' · ',t('panel.desk.snapshot','本次读取结果，进入详情后请重新核对。')),
+        !current.rows.length ? h('p',null,t('panel.home.unavailable','当前账户未开放此功能。')) : null,
+        ...current.rows.map(row=>h('button',{type:'button',key:row.title,className:'lbw-row',onClick:()=>p.onOpen(row.topic,null,false,id)},h('span',null,row.title),row.count==null?t('panel.desk.unread','未能读取'):row.count+(row.more?'+':''),row.topic==='research'?' · '+t('panel.research.historyLink', '查看研究复盘'):null,' ›'))) : null)
+  }
+  return {ReviewInbox,readCounts}
+})
+
     // ===== ui/components/styles.js =======================================
 // styles — 把分块的样式表拼成一份，注入一次。
 // 每个 styles/*.js 只导出字符串，不做别的事：改配色改 base，改卡片改 cards。
-define('components/styles', ['styles/base', 'styles/cards', 'styles/forms', 'styles/dashboard', 'styles/responsive', 'styles/knowledge'], (base, cards, forms, dashboard, responsive, knowledge) => {
-  const CSS = [base.css, cards.css, forms.css, dashboard.css, responsive.css, knowledge.css].join('\n')
+define('components/styles', ['styles/base', 'styles/cards', 'styles/forms', 'styles/dashboard', 'styles/responsive', 'styles/knowledge', 'styles/home', 'styles/options', 'styles/advanced', 'styles/workbench', 'styles/planner'], (base, cards, forms, dashboard, responsive, knowledge, home, options, advanced, workbench, planner) => {
+  const CSS = [base.css, cards.css, forms.css, dashboard.css, responsive.css, knowledge.css, home.css, options.css, advanced.css, workbench.css, planner.css].join('\n')
 
   function Style() {
     return h('style', { 'data-plugin': 'longbridge-trader', dangerouslySetInnerHTML: { __html: CSS } })
@@ -1938,10 +2982,11 @@ define('layout/footer', ['core/format', 'core/constants'], (format, constants) =
 
     // ===== ui/layout/tabs.js =============================================
 // tabs — 交易面板的视图切换条。键盘左右/Home/End 在 tablist 内移动。
-define('layout/tabs', ['core/locale', 'core/constants'], (locale, constants) => {
+define('layout/tabs', ['core/locale', 'core/constants', 'components/ActionList'], (locale, constants, { mark }) => {
   const { t } = locale
   const { VIEWS } = constants
 
+  const icons = { trade: 'more', workspace: 'orders' }
   function ViewTabs({ view, onSelect, onKeyDown }) {
     return h('nav', {
       className: 'lbt-viewtabs',
@@ -1960,7 +3005,7 @@ define('layout/tabs', ['core/locale', 'core/constants'], (locale, constants) => 
         tabIndex: view === id ? 0 : -1,
         className: `lbt-viewtab${view === id ? ' lbt-viewtab-on' : ''}`,
         onClick: () => onSelect(id),
-      }, t(key, fallback))))
+      }, mark(icons[id] || id), h('span', null, id === 'pipelines' ? t('panel.home.pipelines', '交易计划') : t(key, fallback)))))
   }
 
   /** 视图容器：把 role=tabpanel 和 aria 关系收在一处，视图内容由调用方给。 */
@@ -1977,20 +3022,20 @@ define('layout/tabs', ['core/locale', 'core/constants'], (locale, constants) => 
 })
 
     // ===== ui/layout/topbar.js ===========================================
-// topbar — 标题与刷新工具在上，交易账户与说明在下。
-define('layout/topbar', ['core/locale'], (locale) => {
-  const { t } = locale
-
-  function TopBar({ source, actions, modeSwitch, environment }) {
-    return h('header', { className: 'lbt-topbar' },
-      h('div', { className: 'lbt-topbar-main' },
-        h('div', { className: 'lbt-title-block' },
-          h('h1', { className: 'lbt-title' }, t('panel.title', '长桥交易')),
-          source ? h('p', { className: 'lbt-topbar-source' }, `${t('panel.quote.source', '行情来源')} · ${source}`) : null),
-        h('div', { className: 'lbt-topbar-actions' }, actions)),
-      h('div', { className: 'lbt-topbar-mode' }, modeSwitch, environment))
+// Keep the account and its permissions visible, but put switching behind a disclosure.
+define('layout/topbar', ['core/locale'], ({ t }) => {
+  function TopBar({ titleRef, mode, live, source, actions, modeSwitch, environment }) {
+    return h('header', { className: 'lba-header' },
+      h('div', { className: 'lba-line' },
+        h('h1', { className: 'lbh-heading', ref: titleRef, tabIndex: -1 }, t('panel.home.advanced', '高级面板'),
+          h('span', { className: 'lbh-mode', 'data-live': live }, mode)),
+        actions ? h('div', { className: 'lbt-topbar-actions' }, actions) : null),
+      modeSwitch ? h('div', { className: 'lba-context' }, environment,
+        h('details', { className: 'lba-switch' },
+          h('summary', null, t('panel.advanced.switch', '切换账户')),
+          modeSwitch,
+          source ? h('p', { className: 'lbt-topbar-source' }, `${t('panel.quote.source', '行情来源')} · ${source}`) : null)) : null)
   }
-
   return { TopBar }
 })
 
@@ -2068,7 +3113,8 @@ define('views/overview', [
   'views/overview/learning',
   'views/overview/guard',
   'views/overview/rebalance',
-], (locale, primitives, summary, pools, pipelines, limits, performance, learning, guard, rebalance) => {
+  'components/ActionList',
+], (locale, primitives, summary, pools, pipelines, limits, performance, learning, guard, rebalance, { Expander }) => {
   const { t } = locale
   const { Card } = primitives
   const { SummaryStats, AttentionStrip } = summary
@@ -2080,28 +3126,28 @@ define('views/overview', [
   const { GuardCard } = guard
   const { RebalanceCard } = rebalance
 
-  function OverviewView({ p, onManagePipelines, onWorkspace }) {
-    const { reconcile } = p.data
+  function OverviewView({ p, topic, onManagePipelines, onWorkspace }) {
+    const { reconcile, exposure, pools: budget } = p.data
+    if (topic === 'diagnostics') return h('div', { className: 'lbt-overview' },
+      exposure?.gate?.any ? h('section',null,h('div',{className:'lbt-banner lbt-warn'},exposure.label || t('panel.advanced.over','已超过预算，请先核对持仓与订单。')),h(PoolsCard,{p}),h(PipelinesCard,{p,onManage:onManagePipelines})) : null,
+      h(GuardCard, { p }), h(LimitsCard, { p }))
     return h('div', { className: 'lbt-overview' },
-      h(SummaryStats, { p }),
-      h(AttentionStrip, { p }),
-      h(Card, {
-        title: t('panel.view.workspace', '工作区'),
-        actions: h('button', { type: 'button', className: 'lbt-btn', onClick: onWorkspace }, t('panel.workspace.open', '进入工作区')),
-      },
-        h('p', { className: 'lbt-muted' }, '在工作区查看当前账户的持仓、委托与票据，并处理可执行的操作。'),
-        reconcile?.label ? h('p', { className: reconcile.unknown ? 'lbt-warn' : 'lbt-muted' }, reconcile.label) : null),
-      h('div', { className: 'lbt-columns' },
-        h('div', { className: 'lbt-col lbt-col-main' },
-          h(PoolsCard, { p }),
-          h(PipelinesCard, { p, onManage: onManagePipelines })),
-        h('div', { className: 'lbt-col lbt-col-side' },
-          h(LimitsCard, { p }),
-          h(PerformanceCard, { p }),
-          h(LearningCard, { p }))),
-      h('div', { className: 'lbt-columns lbt-columns-even' },
-        h(GuardCard, { p }),
-        h(RebalanceCard, { p })))
+      h('div', { className: 'lbx-item lba-snapshot' },
+        h(SummaryStats, { p }),
+        h('div', { className: 'lba-line' }, h(AttentionStrip, { p }),
+          h('button', { type: 'button', className: 'lbh-button lbh-primary', onClick: onWorkspace }, t('panel.workspace.open', '进入工作区'))),
+        reconcile?.unknown ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, reconcile.label || t('panel.advanced.unknown', '有订单结果尚未确认，请先核对，不要重复提交。'))
+          : reconcile?.label ? h('div', { className: 'lbt-muted' }, reconcile.label) : null,
+        exposure?.gate?.any ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, exposure.label || t('panel.advanced.over', '已超过预算，请先核对持仓与订单。')) : null,
+        budget?.base?.some(row => row.missing?.length) ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, t('panel.advanced.fx', '部分汇率缺失，请展开预算查看详情。')) : null),
+      h(GuardCard, { p }),
+      h('div', { className: 'lba-group' },
+        h('h2', null, t('panel.advanced.reports', '账户明细')),
+        h(Expander, { symbol: 'split', title: t('panel.advanced.budget', '预算与交易计划'), description: t('panel.advanced.budgetHint', '查看资金分配、计划用量和持仓偏差') },
+          h(PoolsCard, { p }), h(PipelinesCard, { p, onManage: onManagePipelines }), h(RebalanceCard, { p })),
+        h(Expander, { symbol: 'pairing', title: t('panel.advanced.safety', '交易限制'), description: t('panel.advanced.safetyHint', '查看当前账户适用的限制和交易时段') }, h(LimitsCard, { p })),
+        h(Expander, { symbol: 'limits', title: t('panel.advanced.results', '历史表现'), description: t('panel.advanced.resultsHint', '查看成交、盈亏和 Agent 学习记录') },
+          h(PerformanceCard, { p }), h(LearningCard, { p }))))
   }
 
   return { OverviewView }
@@ -2659,8 +3705,7 @@ define('views/overview/summary', ['core/locale', 'core/format', 'core/constants'
 
   /** 关注条：把「需要你处理」的计数摊在首屏，不用滚到页面底部找。 */
   function AttentionStrip({ p }) {
-    const { pendingTickets, restingCount, guardCount, data, quota, quotaFull } = p
-    const remaining = quotaFull ? 0 : Math.max(0, (quota.strict?.limit || 0) - (quota.strict?.count || 0))
+    const { pendingTickets, restingCount, guardCount, data } = p
     // 券商模式看券商今日委托，本地模式看本地挂单：两者不是同一个数。
     const orderSource = data.orders?.source || 'local'
     const orderOpen = data.orders?.counts?.open ?? restingCount
@@ -2673,18 +3718,7 @@ define('views/overview/summary', ['core/locale', 'core/format', 'core/constants'
         tone: orderOpen ? 'neutral' : 'ok',
       },
       { key: 'guard', label: '巡检触发', value: guardCount, tone: guardCount ? 'warn' : 'ok' },
-      {
-        key: 'quota',
-        label: '今日剩余笔数',
-        value: quota.strict?.limit ? `${remaining} 笔` : '∞',
-        tone: quotaFull ? 'danger' : remaining <= 1 ? 'warn' : 'ok',
-      },
-      {
-        key: 'pipelines',
-        label: '启用管线',
-        value: `${(data.pipelines || []).filter((row) => row.enabled).length}/${(data.pipelines || []).length}`,
-        tone: 'neutral',
-      },
+
     ]
     return h('ul', { className: 'lbt-attention', 'aria-label': '需要关注的计数' },
       items.map((item) =>
@@ -2717,13 +3751,13 @@ define('views/overview/tickets', ['core/locale', 'core/format', 'core/constants'
 
   function TicketsCard({ p }) {
     const { data, pendingTickets } = p
-    const sorted = [...(data.tickets || [])]
+    const sorted = (data.tickets || []).filter(x=>!p.focusedId || x.id === p.focusedId)
       .sort((a, b) => (TICKET_ORDER[a.status] ?? 9) - (TICKET_ORDER[b.status] ?? 9))
     const shown = sorted.slice(0, 12)
 
     return h(Card, {
       title: '最近票据',
-      hint: `${pendingTickets.length} 张待处理 · 提案 → 审核 → 执行，页面只读`,
+      hint: `${p.focusedId ? Number(!!p.focusedTicket) : pendingTickets.length} · ${t('panel.operator.pending', '待处理票据优先显示，本表仅供查看。')}`,
       actions: sorted.length > shown.length
         ? h('span', { className: 'lbt-muted lbt-sm' }, `共 ${sorted.length} 张，显示最近 ${shown.length} 张`)
         : null,
@@ -2748,7 +3782,7 @@ define('views/overview/tickets', ['core/locale', 'core/format', 'core/constants'
             STATUS_LABEL[ticket.status] || ticket.status)),
           h('td', { className: 'lbt-mono' }, ticket.confirmCode || '—'),
           h('td', null, timeText(ticket.expiresAt)))),
-      empty: '还没有票据：Agent 用 lb_propose 提一笔才会出现',
+      empty: t('panel.operator.empty', '暂无票据。创建提案后可在这里查看进度。'),
       maxHeight: 360,
     }))
   }
@@ -2758,12 +3792,11 @@ define('views/overview/tickets', ['core/locale', 'core/format', 'core/constants'
 
     // ===== ui/pages/CrewsManage.js =======================================
 // CrewsManage — pages/CrewsManage
-define('pages/CrewsManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/table'], (locale, format, constants, primitives, table) => {
+define('pages/CrewsManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/ManagedItem'], (locale, format, constants, primitives, { ManagedItem }) => {
 const { t } = locale
 const { money, num, timeText, pnlTone } = format
 const { CREW_ROLE_LABEL } = constants
-const { Card, Badge } = primitives
-const { Table } = table
+const { Badge } = primitives
   const blockerLabels = {
     SPEC_REMOVED: '未加载试点配置', CONFIG_DRIFT: '配置摘要已变化', PILOT_EXPIRED: '试点已到期',
     PIPELINE_DRIFT: '管线与试点配置不一致', MODE_NOT_LOCAL_PAPER: '当前不是插件模拟盘',
@@ -2778,7 +3811,7 @@ const { Table } = table
   const paperField = (label, control, { full, hint } = {}) => h('label', { className: `lbt-field${full ? ' lbt-field-full' : ''}` },
     h('span', { className: 'lbt-field-label' }, label), control, hint ? h('small', null, hint) : null)
 
-  function PaperOperator({ row, busy, onAction, latest }) {
+  function PaperOperator({ row, focusedId, busy, onAction, latest }) {
     const request = React.useRef(null)
     const binding = { digest: row.digest, fence: row.cycle.fence }
     const submit = async (event) => {
@@ -2793,11 +3826,12 @@ const { Table } = table
       })
       if (result?.ticketId) request.current = null
     }
-    const tickets = row.operatorTickets || []
+    const tickets = (row.operatorTickets || []).filter(x=>!focusedId || focusedId === x.id)
     return h('section', { className: 'lbt-operator', 'aria-label': '人工票据' },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h3', null, '人工票据 · 仅本地模拟盘'), h('p', null, '提交提案后，再单独审核和执行。不会向券商下单。')),
         h(Badge, { tone: 'ok' }, '无需输入凭证')),
+      focusedId ? null : h('details', { className: 'lbx-manual' },h('summary',null,t('panel.desk.manual','手动填写模拟市价建议')),
       h('form', { className: 'lbt-operator-form', onSubmit: submit, onChange: () => { request.current = null } },
         paperField('白名单标的', h('select', { className: 'lbt-sel', name: 'symbol', disabled: busy, required: true }, ...row.spec.symbols.map(symbol => h('option', { key: symbol, value: symbol }, symbol)))),
         paperField('方向', h('select', { className: 'lbt-sel', name: 'side', disabled: busy }, h('option', { value: 'buy' }, '买入'), h('option', { value: 'sell' }, '卖出减仓'))),
@@ -2805,7 +3839,7 @@ const { Table } = table
         paperField('置信度（0–1）', h('input', { className: 'lbt-input', name: 'confidence', type: 'number', min: '0.01', max: 1, step: '0.01', placeholder: '例如 0.70', disabled: busy, required: true })),
         paperField('证据编号', h('input', { className: 'lbt-input', name: 'evidence', type: 'text', placeholder: '例如 E000001', disabled: busy, required: row.spec.minEvidence > 0 }), { full: true, hint: '多个编号用逗号分隔' }),
         paperField('提案理由', h('textarea', { className: 'lbt-textarea', name: 'thesis', minLength: row.spec.minThesisChars, maxLength: 1200, rows: 3, disabled: busy, required: true }), { full: true, hint: `至少 ${row.spec.minThesisChars} 字` }),
-        h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', { type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy }, '建立本地模拟市价提案'))),
+        h('div', { className: 'lbt-operator-submit lbt-field-full' }, h('button', { type: 'submit', className: 'lbt-btn lbt-btn-primary', disabled: busy }, '建立本地模拟市价提案')))),
       latest?.result?.ticketId ? h('p', { className: 'lbt-operator-receipt', role: 'status' },
         `${latest.result.ticketId} · ${ticketReceiptLabels[latest.result.status] || '已收到操作回执'}`) : null,
       h('div', { className: 'lbt-operator-tickets' },
@@ -2835,82 +3869,70 @@ const { Table } = table
     })
   }
 
-  function CrewsManage({ data, busy, error, brief, onOpenTeam, onPrompt, onRotate, onClose, onRemove, onDetail, onWorkspace }) {
+  function CrewsManage({ data, busy, error, brief, onHideBrief, onOpenTeam, onPrompt, onRotate, onClose, onRemove, onDetail, onWorkspace }) {
     const crews = data.crews || []
-    const pipelines = data.pipelines || []
-    const covered = new Set(crews.map((crew) => crew.pipeline))
-    const openable = pipelines.filter((pipeline) => !covered.has(pipeline.id))
+    const covered = new Set(crews.map(crew => crew.pipeline))
+    const openable = (data.pipelines || []).filter(plan => !covered.has(plan.id))
     const [pick, setPick] = React.useState('')
-    const target = pick || (openable[0] ? openable[0].id : '')
+    const target = openable.some(plan => plan.id === pick) ? pick : !pick ? openable[0]?.id || '' : ''
     const workspaceCrewIds = new Set(workspaceTeams(data).map(({ crew }) => crew.id))
+    const action = (text, onClick, blocked = false, danger = false) => h('button', {
+      type: 'button', className: danger ? 'lbt-btn lbt-btn-danger-ghost' : 'lbt-btn', disabled: busy || blocked, onClick,
+    }, text)
     return h('div', { className: 'lbt-manage' },
+      h('header', { className: 'lba-line' }, h('div', null,
+        h('h2', null, t('panel.view.crews', '团队管理'), ' · ', crews.length, ' / 12'),
+        h('p', null, t('panel.advanced.teamHint', '每个交易计划可配一个团队。已关闭的团队仍占用名额。')))),
+      openable.length ? h('div', { className: 'lbx-item lba-create' },
+        h('label', { className: 'lbt-inline-form' }, t('panel.home.pipelines', '交易计划'),
+          h('select', { className: 'lbt-sel', value: target, disabled: busy, onChange: event => setPick(event.target.value) },
+            !target ? h('option', { value: '', disabled: true }, t('panel.advanced.choose', '选择交易计划')) : null,
+            ...openable.map(plan => h('option', { key: plan.id, value: plan.id }, [plan.name, plan.id].filter(Boolean).join(' · '))))),
+        h('button', { type: 'button', className: 'lbh-button lbh-primary', disabled: busy || !target, onClick: () => onOpenTeam(target) }, t('panel.crew.open', '开团队'))) : null,
       error ? h('p', { className: 'lbt-banner lbt-error', role: 'alert' }, error) : null,
-      h(Card, {
-        title: '团队管理',
-        hint: `${crews.length} 个团队 · 一条管线一个团队 · 上限 12（已关闭的也占位）`,
+      brief ? h('section', { className: 'lbt-banner lbt-warn' },
+        h('div', { className: 'lba-line' }, h('strong', { role: 'status' }, t('panel.advanced.private', '已获取团队提示词，含凭证，请勿分享或粘贴到聊天。')),
+          action(t('panel.advanced.clear', '清除显示'), onHideBrief)),
+        h('details', { className: 'lba-secret' }, h('summary', null, t('panel.advanced.show', '显示敏感内容')),
+          h('textarea', { className: 'lbt-textarea lbt-brief', readOnly: true, rows: 12, value: brief, 'aria-label': t('panel.advanced.show', '显示敏感内容') }))) : null,
+      !crews.length ? h('p', { className: 'lba-empty' }, openable.length ? t('panel.advanced.newTeam', '选择一个交易计划，为它创建团队。') : t('panel.advanced.needPlan', '请先在「交易计划」中新建计划，再为它创建团队。')) : null,
+      crews.map(crew => h(ManagedItem, {
+        key: crew.id, symbol: 'crews', id: crew.id, title: crew.name || crew.id, enabled: crew.enabled,
+        description: [crew.pipelineMissing ? t('panel.advanced.removed', '计划已删除') : crew.pipelineName, crew.pipeline].filter(Boolean).join(' · '),
+        primary: h(React.Fragment, null,
+          workspaceCrewIds.has(crew.id) ? action(t('panel.view.workspace', '工作区'), () => onWorkspace(crew.pipeline)) : null,
+          action(t('panel.advanced.detail', '详情'), () => onDetail(crew.id))),
+        facts: [
+          [t('panel.advanced.roles', '分工'), (crew.roles || []).map(id => CREW_ROLE_LABEL[id] || id).join(' / ') || '—'],
+          [t('panel.advanced.pnl', '已实现盈亏'), crew.stats?.fills ? h('span', { className: pnlTone(crew.stats.realized) }, num(crew.stats.realized, 0)) : '—'],
+          [t('panel.advanced.records', '成交 / 平仓次数'), [crew.stats?.fills ?? 0, crew.stats?.closes ?? 0].join(' / ')],
+          [t('panel.advanced.updated', '最近更新'), timeText(crew.updatedAt)],
+        ],
       },
-        h('div', { className: 'lbt-inline-form' },
-          h('span', { className: 'lbt-field-label' }, '给管线开团队：'),
-          h('select', {
-            className: 'lbt-sel',
-            value: target,
-            'aria-label': '给哪条管线开团队',
-            disabled: busy || !openable.length,
-            onChange: (event) => setPick(event.target.value),
-          }, openable.length
-            ? openable.map((pipeline) => h('option', { key: pipeline.id, value: pipeline.id }, `${pipeline.id} ${pipeline.name}`))
-            : h('option', { value: '' }, '每条管线都有团队了')),
-          h('button', {
-            type: 'button',
-            className: 'lbt-btn lbt-btn-primary lbt-btn-sm',
-            disabled: busy || !target,
-            onClick: () => onOpenTeam(target),
-          }, busy ? t('panel.action.creating', '开通中…') : t('panel.crew.open', '开团队'))),
-        h('p', { className: 'lbt-muted' },
-          '团队凭证仅供管线使用。本地人工票据无需复制凭证，不要把团队提示词贴进聊天。'),
-        h(Table, {
-          head: [
-            { label: '团队' }, { label: '名称' }, { label: '管线' }, { label: '角色' },
-            { label: '战绩', num: true }, { label: '状态' }, { label: '更新' }, { label: '操作' },
-          ],
-          rows: crews.map((crew) =>
-            h('tr', { key: crew.id, className: crew.enabled ? undefined : 'lbt-muted' },
-              h('td', { className: 'lbt-mono' }, crew.id),
-              h('td', null, crew.name),
-              h('td', null, crew.pipelineMissing
-                ? `${crew.pipeline}（管线已删除）`
-                : `${crew.pipeline} ${crew.pipelineName || ''}`.trim()),
-              h('td', null, (crew.roles || []).map((id) => CREW_ROLE_LABEL[id] || id).join(' / ') || '—'),
-              h('td', { className: `lbt-num ${pnlTone(crew.stats?.realized)}` },
-                crew.stats && crew.stats.fills
-                  ? `${crew.stats.closes} 平 · ${num(crew.stats.realized, 0)}`
-                  : h('span', { className: 'lbt-muted' }, '—')),
-              h('td', null, h(Badge, { tone: crew.enabled ? 'ok' : 'neutral' }, crew.enabled ? '启用' : '已关闭')),
-              h('td', null, timeText(crew.updatedAt)),
-              h('td', null,
-                h('div', { className: 'lbt-row-actions' },
-                  workspaceCrewIds.has(crew.id) ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', onClick: () => onWorkspace(crew.pipeline) }, t('panel.view.workspace', '工作区')) : null,
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onDetail(crew.id) }, '详情'),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onPrompt(crew.id) }, t('panel.crew.prompt', '看提示词')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy || crew.pipelineMissing, onClick: () => onRotate(crew.id) }, t('panel.crew.rotate', '轮换凭证')),
-                  crew.enabled
-                    ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onClose(crew.id) }, t('panel.crew.close', '关闭'))
-                    : h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy || crew.pipelineMissing, onClick: () => onOpenTeam(crew.pipeline) }, t('panel.crew.reopen', '重新打开')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm lbt-btn-danger', disabled: busy, onClick: () => onRemove(crew) }, t('panel.crew.delete', '删除')))))),
-          empty: '还没有团队：选一条管线开一个。',
-        }),
-        brief ? h('textarea', { className: 'lbt-textarea lbt-brief', readOnly: true, rows: 12, value: brief, 'aria-label': '团队提示词（含凭证，请勿分享）' }) : null))
+      action(t('panel.crew.prompt', '看提示词'), () => onPrompt(crew.id)),
+      action(t('panel.crew.rotate', '轮换凭证'), () => onRotate(crew.id), crew.pipelineMissing),
+      crew.enabled ? action(t('panel.crew.close', '关闭'), () => onClose(crew.id))
+        : action(t('panel.crew.reopen', '重新打开'), () => onOpenTeam(crew.pipeline), crew.pipelineMissing),
+      action(t('panel.crew.delete', '删除'), () => onRemove(crew), false, true))))
   }
 
-  function LocalPilotWorkspace({ data, busy, error, selectedPipeline, onPilotActivate, onPilotPause, teamContext, onCycle, teamReport, onPortfolioApprove, onTeamReport }) {
+  function LocalPilotWorkspace({ data, focusedId, blocked, busy, error, selectedPipeline, onPilotActivate, onPilotPause, teamContext, onCycle, teamReport, onPortfolioApprove, onTeamReport }) {
     const allPilots = data.teamPilots || []
-    const pilots = selectedPipeline ? allPilots.filter(row => row.pipeline === selectedPipeline) : allPilots
+    const pilots = focusedId && !selectedPipeline ? [] : selectedPipeline ? allPilots.filter(row => row.pipeline === selectedPipeline) : allPilots
     if (data.mode !== 'paper' || !allPilots.length || (!pilots.length && !data.teamPortfolio?.policy)) return null
+    if (focusedId) {
+      const row = pilots.find(item => item.pipeline === selectedPipeline)
+      const report = teamReport?.pipeline === selectedPipeline && teamReport?.fence === row?.cycle?.fence ? teamReport : null
+      return h('section',{className:'lbt-pilots'},
+        error ? h('p',{role:'alert'},error) : null,
+        row?.cycle && row.status === 'active' && data.teamPaperOperator && row.operatorTickets?.some(x=>x.id===focusedId) ?
+          h(PaperOperator,{key:row.cycle.fence,row,focusedId,busy:busy || blocked,onAction:onTeamReport,latest:report}) : null)
+    }
     const pipelines = data.pipelines || []
     const labelFor = (id) => pipelines.find(item => item.id === id)?.name
-    return h('section', { className: 'lbt-pilots', 'aria-label': 'v2 本地模拟盘试点' },
+    return h('section', { className: 'lbt-pilots', 'aria-label': '本地模拟任务' },
           h('header', { className: 'lbt-pilot-head' },
-            h('div', null, h('h3', null, 'v2 本地模拟盘试点'), h('p', null, '订单只写入本地账本，不发送给券商。由操作员开启轮次、审核和执行票据。')),
+            h('div', null, h('h3', null, '本地模拟任务'), h('p', null, '订单只写入本地账本，不发送给券商。由操作员开启轮次、审核和执行票据。')),
             h(Badge, { tone: 'neutral' }, '仅人工 · 无自动调度')),
           error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, error) : null,
           data.teamPortfolio?.policy ? h('details', { className: 'lbt-pilot-details' },
@@ -2966,7 +3988,7 @@ const { Table } = table
                   row.status !== 'paused' ? h('button', { type: 'button', className: 'lbt-btn lbt-btn-danger-ghost', disabled: busy, onClick: () => onPilotPause(row) }, '暂停试点') : null)),
               blockers.length ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' }, blockers.map(code => blockerLabels[code] || code).join('；')) : null,
               data.teamPaperOperator && active && running && requiresCycle ?
-                h(PaperOperator, { key: cycle.fence, row, busy, onAction: onTeamReport, latest: paperReport?.fence === cycle.fence ? paperReport : null }) : null,
+                h(PaperOperator, { key: cycle.fence, row, focusedId, busy: busy || blocked, onAction: onTeamReport, latest: paperReport?.fence === cycle.fence ? paperReport : null }) : null,
               h('details', { className: 'lbt-pilot-details' },
                 h('summary', null, '学习、实验与账本'),
                 h('p', { className: 'lbt-muted' }, `配置摘要 ${String(row.digest || '').slice(0, 12) || '—'}${spec ? ` · 每轮 ${spec.maxOrdersPerCycle ?? '—'} 笔 · 每日 ${spec.maxOrdersPerDay ?? '—'} 笔` : ''}${cycle?.slot ? ` · 轮次 ${cycle.slot}` : ''}`),
@@ -3020,92 +4042,139 @@ const { Table } = table
   return { CrewsManage, LocalPilotWorkspace, workspaceTeams }
 })
 
+    // ===== ui/pages/Home.js ==============================================
+// Default surface. Never put raw errors, order details, credentials or confirmation codes in chat.
+define('pages/Home', ['core/locale', 'core/format'], ({ t }, { num }) => {
+  const topics = {
+    account: '账户', orders: '订单', proposals: '交易建议', pairing: 'Agent 授权', research: '研究结果',
+    pilots: '模拟任务', pipelines: '交易计划', crews: '团队', knowledge: '知识库', settings: '设置', diagnostics: '运行检查',
+  }
+  const label = topic => t(`panel.home.${topic}`, topics[topic])
+  const destinations = { account: 'workspace', diagnostics: 'trade', pipelines: 'pipelines', crews: 'crews', knowledge: 'knowledge', settings: 'settings' }
+  const destination = topic => Object.hasOwn(topics, topic) ? destinations[topic] || 'workspace' : null
+  const paths = {
+    refresh: 'M20 11a8 8 0 1 0-2 6M20 4v7h-7',
+    chat: 'M4 20l1.1-4A8.4 8.4 0 0 1 3 10.5C3 6.4 7 3 12 3s9 3.4 9 7.5S17 18 12 18a11 11 0 0 1-3.5-.6L4 20ZM8 9h8m-8 3.5h5',
+    alert: 'M12 8v5m0 3v.3M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
+    next: 'M9 5l7 7-7 7', back: 'M20 12H4m7-7-7 7 7 7',
+    wallet: 'M20 8V6a2 2 0 0 0-2-2H6a3 3 0 0 0 0 6h15v10H6a3 3 0 0 1-3-3V7m18 7h-5v2h5',
+    menu: 'M4 12h.3M12 12h.3M20 12h.3', down: 'M5 9l7 7 7-7',
+  }
+  const icon = name => h('svg', { width: 20, height: 20, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: paths[name] }))
+  const button = (className, props, ...children) => h('button', { type: 'button', className: `lbh-button ${className}`, ...props }, ...children)
+  function requestFor(data) {
+    const r = data.agentPanelRequest
+    return r && r.mode === data.mode && typeof r.id === 'string' && r.id && typeof r.topic === 'string' && destination(r.topic)
+      && Number.isSafeInteger(r.expiresAt) && r.expiresAt > Date.now() ? r : null
+  }
+  function modeName(data) {
+    if (data.mode === 'paper') return t('panel.home.local', '本地模拟')
+    if (data.mode === 'broker-paper') return data.brokerPaperReadOnly ? t('panel.home.read', '长桥模拟 · 只读') : t('panel.home.broker', '长桥模拟')
+    if (data.mode === 'live') return t('panel.home.live', '实盘 · 真实资金')
+    return t('panel.home.unknown', '账户模式未知')
+  }
+  function accountSummary(data) {
+    const { cash = [], totals = [], positions = [], note } = data.account
+    const amount = row => row.amount ?? row.cash
+    const valid = row => typeof row?.currency === 'string' && /^[A-Z]{3}$/.test(row.currency)
+    const money = cash.filter(row => valid(row) && Number.isFinite(amount(row))).map(row => ({ currency: row.currency, amount: amount(row) }))
+    const priced = positions.length > 0 && !note && !data.exposure?.unpriced?.length &&
+      positions.every(row => valid(row) && Number.isFinite(row.lastPrice) && row.lastPrice > 0 && Number.isFinite(row.unrealizedPnl))
+    const gain = []
+    if (priced) {
+      for (const currency of new Set(positions.map(row => row.currency))) {
+        const value = totals.find(row => row?.currency === currency)?.unrealizedPnl
+        if (!Number.isFinite(value)) { gain.length = 0; break }
+        gain.push({ currency, value })
+      }
+    }
+    return { money, gain, missingPrice: data.mode === 'paper' && positions.length > 0 && !priced }
+  }
+  function Account({ data }) {
+    const { money, gain, missingPrice } = accountSummary(data)
+    const metric = (title, rows, value, signed) => h('div', { className: 'lbh-metric' },
+      h('dt', null, title), rows.length ? rows.map((row, i) => h('dd', { key: i },
+        h('span', null, row.currency), ' ', value(row) > 0 && signed ? '+' : '', num(value(row)))) : h('dd', null, '—'))
+    return h('section', { className: 'lbh-card lbh-account' },
+      h('h2', null, icon('wallet'), t('panel.home.balance', '账户概况')),
+      h('dl', null, metric(t('panel.home.cash', '现金余额'), money, row => row.amount),
+        gain.length ? metric(t('panel.home.gain', '持有期间盈亏'), gain, row => row.value, true) : null),
+      missingPrice ? h('p', null, t('panel.home.noprice', '暂时查不到最新价格，不显示盈亏。')) : null)
+  }
+  function loadError(error) {
+    if (error?.code === 'AUTH_UNAVAILABLE') return t('panel.home.authDown', '暂时无法验证面板身份。请完全退出并重新打开 DSH，再试一次。')
+    if (error?.status === 401 || error?.status === 403) return t('panel.home.denied', '当前页面无权读取账户。请从 DSH 内重新打开长桥助手。')
+    if (error?.code === 'REQUEST_TIMEOUT') return t('panel.home.timeout', '读取账户超时，请检查连接后重试。')
+    return t('panel.home.error', '读取账户失败，请稍后刷新。')
+  }
+  function Home({ data, loading, reason, onRefresh, onChat }) {
+    const [failed, setFailed] = React.useState(false)
+    const talk = button('', { onClick: async () => { try { await onChat() } catch { setFailed(true) } } }, t('panel.home.chat', '和 Agent 对话'))
+    const failure = failed ? h('p', { role: 'alert' }, t('panel.home.failed', '无法打开对话，请从侧边栏进入会话。')) : null
+    const title = h('h1', null, t('panel.home.title', '长桥助手'))
+    if (!data) return h('div', { className: 'lbh' }, title,
+      h('section', { className: 'lbh-card lbh-account' },
+        loading ? h('p', { role: 'status' }, t('panel.home.loading', '正在读取账户…'))
+          : h('p', { role: 'alert' }, reason || loadError()),
+        h('div', { className: 'lbh-actions' }, button('lbh-primary', { disabled: loading, onClick: onRefresh }, t('panel.home.retry', '重新读取')), talk), failure))
+    return null
+  }
+  const Back = ({ onClick, disabled, text }) => button('lbh-back', { onClick, disabled }, icon('back'), text || t('panel.home.back', '返回首页'))
+  function checkAccountDraft() {
+    return { whenDraftExists: 'keep', prompt: t('panel.home.prompt', '请先用 lb_status 确认长桥当前账户和权限，只读检查余额、订单和风险提醒。用日常语言说说哪些事需要我决定。不要下单、修改设置或重试结果不明的操作。') }
+  }
+  return { Home, Account, Back, requestFor, destination, label, modeName, accountSummary, checkAccountDraft, loadError }
+})
+
     // ===== ui/pages/PipelinesManage.js ===================================
-// PipelinesManage — pages/PipelinesManage
-define('pages/PipelinesManage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/table'], (locale, format, constants, primitives, table) => {
-const { t, EN_PANEL } = locale
-const { money, num, percent, pct, parseSymbols, timeText, pnlTone } = format
-const { POOL_LABEL, CAP_FIELDS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS } = constants
-const { Card, Field, Badge, Empty, Stat, Meter } = primitives
-const { Table } = table
+define('pages/PipelinesManage', ['core/locale', 'core/format', 'components/ManagedItem'], ({ t }, { money, num, pnlTone }, { ManagedItem }) => {
   function PipelinesManage({ data, busy, error, onOpen, onCreate, onToggle, onRemove }) {
     const rows = data.pipelines || []
-    return h('div', { className: 'lbt-manage', role: 'tabpanel', id: 'lbt-panel-pipelines', 'aria-labelledby': 'lbt-tab-pipelines' },
-      h(Card, {
-        title: '管线管理',
-        hint: `${rows.length} 条 · 一条管线 = 一笔钱 + 一个方向 + 它自己的团队`,
-        actions: h('button', {
-          type: 'button',
-          className: 'lbt-btn lbt-btn-primary lbt-btn-sm',
-          disabled: busy,
-          onClick: onCreate,
-        }, t('panel.action.create', '+ 新建管线')),
-      },
-        h('p', { className: 'lbt-muted' },
-          '新建只要方向（一句话）+ 金额 + 币种；资产类别、风险等级、白名单、上限由这条线自己的团队填。删除前先清仓、删团队。'),
-        h(Table, {
-          head: [
-            { label: '编号' }, { label: '名称' }, { label: '池' }, { label: '方向' }, { label: '资金' },
-            { label: '额度使用', num: true }, { label: '已实现', num: true }, { label: '白名单' },
-            { label: '今日', num: true }, { label: '团队' }, { label: '状态' }, { label: '操作' },
+    return h('div', { className: 'lbt-manage' },
+      h('header', { className: 'lba-line' },
+        h('div', null, h('h2', null, t('panel.advanced.plans', '交易计划管理'), ` · ${rows.length}`),
+          h('p', null, t('panel.advanced.plansHint', '一条管线就是一个交易计划，有自己的预算、方向和团队。'))),
+        h('button', { type: 'button', className: 'lbh-button lbh-primary', disabled: busy, onClick: onCreate }, t('panel.action.create', '+ 新建管线'))),
+      error ? h('p', { className: 'lbt-banner lbt-error', role: 'alert' }, error) : null,
+      !rows.length ? h('p', { className: 'lba-empty' }, t('panel.advanced.emptyPlans', '还没有计划。新建时只需填写方向、金额和币种。')) : null,
+      rows.map(row => {
+        const capital = row.capitalText || (row.capital ? `${num(row.capital.amount, 0)} ${row.capital.currency}` : null)
+        const stats = row.stats
+        return h(ManagedItem, {
+          key: row.id, id: row.id, symbol: 'pipelines', title: row.name || row.id, enabled: row.enabled,
+          description: [capital, row.poolLabel || row.pool, row.direction].filter(Boolean).join(' · '),
+          primary: h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => onOpen(row.id) }, t('panel.pipeline.view', '查看')),
+          facts: [
+            [t('panel.home.crews', '团队'), row.crew ? `${row.crew.id} · ${row.crew.enabled ? t('panel.advanced.on', '已启用') : t('panel.advanced.off', '已停用')}` : t('panel.advanced.noTeam', '未创建团队')],
+            [t('panel.advanced.used', '已用金额 / 上限'), `${num(row.exposure?.marketValue, 0)} / ${num(row.caps?.maxNotional, 0)} ${row.currency || ''}`],
+            [t('panel.advanced.today', '今日订单 / 上限'), `${row.daily?.count ?? 0} / ${row.caps?.maxDailyOrders ?? '—'}`],
+            [t('panel.advanced.allowed', '允许交易的标的数'), row.symbols?.length || t('panel.advanced.pending', '待团队填写')],
+            [t('panel.advanced.pnl', '已实现盈亏'), stats?.fills ? h('span', { className: pnlTone(stats.realized) }, money(row.currency, stats.realized)) : '—'],
+            [t('panel.advanced.records', '成交 / 平仓次数'), `${stats?.fills ?? 0} / ${stats?.closes ?? 0}`],
           ],
-          rows: rows.map((row) =>
-            h('tr', { key: row.id, className: row.enabled ? undefined : 'lbt-muted' },
-              h('td', { className: 'lbt-mono' }, row.id),
-              h('td', null, row.name),
-              h('td', null, row.poolLabel || row.pool),
-              h('td', null, row.direction || '—'),
-              h('td', { className: 'lbt-num' },
-                row.capitalText || (row.capital ? `${num(row.capital.amount, 0)} ${row.capital.currency}` : '—')),
-              h('td', { className: 'lbt-num' },
-                h('div', { className: 'lbt-cell-meter' },
-                  h('span', null, num(row.exposure?.marketValue, 0)),
-                  h(Meter, { value: row.exposure?.marketValue || 0, max: row.caps?.maxNotional || 0, label: `${row.id} 额度使用` })),
-                h('div', { className: 'lbt-muted' }, `上限 ${num(row.caps?.maxNotional, 0)}`)),
-              h('td', { className: `lbt-num ${pnlTone(row.stats?.realized)}` },
-                row.stats && row.stats.fills
-                  ? h('div', null,
-                      h('div', null, money(row.currency, row.stats.realized)),
-                      h('div', { className: 'lbt-muted' }, `${row.stats.fills} 笔 · ${row.stats.closes} 平`))
-                  : h('span', { className: 'lbt-muted' }, '—')),
-              h('td', null, (row.symbols || []).length
-                ? `${(row.symbols || []).length} 个`
-                : h('span', { className: 'lbt-muted' }, '待团队填写')),
-              h('td', { className: 'lbt-num' }, `${row.daily?.count ?? 0}/${row.caps?.maxDailyOrders ?? '?'}`),
-              h('td', null, row.crew
-                ? `${row.crew.id} ${row.crew.enabled ? '启用' : '停用'}`
-                : h('span', { className: 'lbt-muted' }, '未开团队')),
-              h('td', null, row.enabled ? '启用' : '停用'),
-              h('td', null,
-                h('div', { className: 'lbt-row-actions' },
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onOpen(row.id) }, t('panel.pipeline.view', '查看')),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', disabled: busy, onClick: () => onToggle(row.id, !row.enabled) }, row.enabled ? '停用' : '启用'),
-                  h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm lbt-btn-danger', disabled: busy, onClick: () => onRemove(row) }, t('panel.action.delete', '删除')))))),
-          empty: '还没有管线：点右上角「+ 新建管线」（只要方向 + 金额）。',
-        })),
-      error ? h('p', { className: 'lbt-error', role: 'alert' }, error) : null)
+        },
+        h('button', { type: 'button', className: 'lbt-btn', disabled: busy, onClick: () => onToggle(row.id, !row.enabled) }, row.enabled ? t('panel.advanced.disable', '停用') : t('panel.advanced.enable', '启用')),
+        h('button', { type: 'button', className: 'lbt-btn lbt-btn-danger-ghost', disabled: busy, onClick: () => onRemove(row) }, t('panel.action.delete', '删除')),
+        h('span', { className: 'lbt-muted' }, t('panel.advanced.removePlan', '删除前需清空持仓并删除团队。')))
+      }))
   }
-
-
   return { PipelinesManage }
 })
 
     // ===== ui/pages/SettingsPage.js ======================================
 // SettingsPage — pages/SettingsPage
-define('pages/SettingsPage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/table'], (locale, format, constants, primitives, table) => {
-const { t, EN_PANEL } = locale
-const { money, num, percent, pct, parseSymbols, timeText, dailyQuota, driftRatio } = format
-const { POOL_LABEL, CAP_FIELDS, KIND_LABEL, RISK_LABEL, CURRENCIES, DEFAULT_CAPS } = constants
-const { Card, Field, Badge, Empty, Stat, Meter } = primitives
-const { Table } = table
+define('pages/SettingsPage', ['core/locale', 'core/format', 'core/constants', 'components/primitives', 'components/ActionList'], ({ t }, format, { POOL_LABEL }, { Field }, { Expander, Line }) => {
+  const { num, percent, pct, parseSymbols, timeText, dailyQuota, driftRatio } = format
+  const entry = (label, value) => h('div', null, h('dt', null, label), h('dd', null, value))
   function ttlText(ms, fallbackMinutes) {
     const value = Number(ms)
-    if (!Number.isFinite(value) || value <= 0) return `${fallbackMinutes} 分钟`
-    if (value >= 60_000) return `${Math.round(value / 60_000)} 分钟`
-    return `${Math.round(value / 1000)} 秒`
+    const minutes = t('panel.options.minutes', '分钟')
+    if (!Number.isFinite(value) || value <= 0) return `${fallbackMinutes} ${minutes}`
+    if (value >= 60_000) return `${Math.round(value / 60_000)} ${minutes}`
+    return `${Math.round(value / 1000)} ${t('panel.options.seconds', '秒')}`
   }
 
-  function SettingsPage({ data, busy, error, onAllocate, onGoPipelines, onSaveCaps }) {
+  function SettingsPage({ data, modePicker, environment, refresh, reset, busy, stale, poolBusy, onAdvice, onAllocate, onGoPipelines, onSaveCaps }) {
     const pools = data.pools || {}
     const limits = data.limits || {}
     // Snapshots from older hosts only expose limits; prefer settings when present.
@@ -3133,6 +4202,20 @@ const { Table } = table
     const [longMax, setLongMax] = React.useState(directives.long?.maxNewPositions ?? '')
     const [notice, setNotice] = React.useState(null)
     const [orderDrafts, setOrderDrafts] = React.useState({})
+    const [receipt, setReceipt] = React.useState(null)
+    const [advice, setAdvice] = React.useState(null)
+    const impact = t('panel.options.sideEffects', '提交会暂停这项计划的团队模拟任务，即使修改失败也可能已暂停。保存成功后，相关的模拟交易 Agent 授权将失效。')
+    const saveLimit = async (row, current, next) => {
+      if (busy || stale || !Number.isSafeInteger(next) || next <= 0) return
+      const change = [row.id, t('panel.options.daily', '每日上限'), current || '—', '→', next].join(' ')
+      if (globalThis.confirm?.([change, impact, t('panel.options.confirm', '确定保存吗？')].join('\n')) !== true) return
+      setReceipt({ id: row.id, pending: true })
+      const result = await onSaveCaps(row.id, { ...row.caps, maxDailyOrders: next })
+      const ok = result?.pipeline?.id === row.id && Number(result.pipeline.caps?.maxDailyOrders) === next
+      if (ok) setOrderDrafts(prev => ({ ...prev, [row.id]: undefined }))
+      setReceipt({ id: row.id, ok, message: ok ? t('panel.options.saved', '每日上限已更新。') + ' ' + next
+        : result?.error || t('panel.options.verify', '尚未确认新的上限，请先刷新核对。') })
+    }
 
     React.useEffect(() => { setShortPct(currentShort) }, [currentShort])
     React.useEffect(() => {
@@ -3175,183 +4258,183 @@ const { Table } = table
       }
     }
 
-    const canSubmit = !busy && rationale.trim().length >= 8 && !stepBlocked && !dayBlocked
+    const canSubmit = !busy && !stale && confidence >= minConfidence && confidence <= 1 && rationale.trim().length >= 8 && !stepBlocked && !dayBlocked
 
-    return h('div', { className: 'lbt-manage', role: 'tabpanel', id: 'lbt-panel-settings', 'aria-labelledby': 'lbt-tab-settings' },
-      h(Card, {
-        title: '资金池分配',
-        hint: `今日已调 ${usedToday}/${perDay} 次 · 单次最多 ${stepPct} 个百分点 · 区间 ${minPct}%~${maxPct}%`,
-      },
-        h('div', { className: 'lbt-weights' },
-          ['short', 'long'].map((id) =>
-            h('div', { key: id, className: 'lbt-weight' },
-              h('span', null, POOL_LABEL[id]),
-              h('strong', null, pct(Number(weights[id]) || 0))))),
-        h('div', { className: 'lbt-form' },
-          h(Field, { label: `短线权重（${pct(shortPct / 100)}）`, hint: `长线自动 ${pct((100 - shortPct) / 100)}` },
-            h('input', {
-              className: 'lbt-input',
-              type: 'range',
-              min: minPct,
-              max: maxPct,
-              step: 1,
-              value: shortPct,
-              'aria-label': '短线池权重',
-              onChange: (event) => setShortPct(Number(event.target.value)),
-            })),
-          h(Field, { label: '这次调整的置信度', hint: `${t('panel.settings.confidenceHint', '低于该值的提案会被服务端拒绝')}（下限 ${pct(minConfidence)}）` },
-            h('input', {
-              className: 'lbt-input',
-              type: 'number',
-              min: minConfidence,
-              max: 1,
-              step: 0.05,
-              value: confidence,
-              onChange: (event) => setConfidence(Number(event.target.value)),
-            })),
-          h(Field, { label: '证据编号（可选）', hint: '如 E000001 E000004，用来支撑这次调钱；不填按证据下限算' },
-            h('input', {
-              className: 'lbt-input',
-              value: evidence,
-              placeholder: 'E000001 E000002',
-              onChange: (event) => setEvidence(event.target.value),
-            })),
-          h(Field, { label: '为什么这样调（至少 8 个字，必填）', full: true },
-            h('textarea', {
-              className: 'lbt-textarea',
-              rows: 2,
-              value: rationale,
-              'aria-label': '调整理由',
-              onChange: (event) => setRationale(event.target.value),
-            }))),
-        stepBlocked
-          ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' },
-              `这次要动 ${deltaPct} 个百分点，超过单次上限 ${stepPct} 点：分几次调，或者只改下面的池指令。`)
-          : dayBlocked
-            ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' },
-                `今天已经调过 ${usedToday} 次权重（上限 ${perDay} 次）：今天只能改池指令，明天再动权重。`)
-            : null,
-        h('p', { className: 'lbt-muted' },
-          '权重只影响今后的提案与池预算；已成交的持仓不会自动搬家，要换池得先平仓。真实账户没有被碰过——这是额度分配，不是交易。'),
-        h('hr', { className: 'lbt-hr' }),
-        h('h4', { className: 'lbt-subhead' }, '池指令（硬约束，不受每日调权重限制）'),
-        h('div', { className: 'lbt-form' },
-          ['short', 'long'].map((id) => {
-            const isShort = id === 'short'
-            const note = isShort ? shortNote : longNote
-            const focus = isShort ? shortFocus : longFocus
-            const maxPositions = isShort ? shortMax : longMax
-            return h(React.Fragment, { key: id },
-              h(Field, { label: `${POOL_LABEL[id]}策略指令`, full: true, hint: '≤200 字，会作为硬约束发给对应的交易 Agent' },
+    const plans = data.pipelines || []
+    return h('div', { className: 'lbx-settings' },
+      stale ? h('div', { role: 'alert', className: 'lbt-banner lbt-warn' }, t('panel.options.needsRefresh', '请先刷新并核对最新设置，再保存。')) : null,
+      h('section', null,
+        h('h2', null, t('panel.options.general', '账户与显示')),
+        h('div', { className: 'lbx-stack' },
+          h('div', { className: 'lbx-row lbx-plain' },
+            h(Line, { symbol: 'account', title: t('panel.mode.group', '交易模式'), description: environment, end: modePicker })),
+          h('div', { className: 'lbx-row lbx-plain' },
+            h(Line, { symbol: 'refresh', title: t('panel.options.sync', '数据刷新'),
+              description: data.source ? t('panel.quote.source', '行情来源') + ' · ' + data.source : null,
+              end: h('div', { className: 'lbt-topbar-actions' }, refresh) })))),
+      h('section', null, h('h2', null, t('panel.options.rules', '插件交易规则')),
+        h('p', { className: 'lbx-tip' }, t('panel.options.settingsInfo', '这里只改插件规则，不会下单，也不会改变账户的交易权限。')),
+        h(Expander, { symbol: 'limits', title: t('panel.options.caps', '每日交易次数'),
+          description: t('panel.options.capsHint', '按交易计划设置每天最多能下几笔订单') },
+          plans.length ? plans.map(row => {
+            const draft = orderDrafts[row.id]
+            const current = String(row.caps?.maxDailyOrders ?? '')
+            const value = draft ?? current
+            const valid = Number.isSafeInteger(Number(value)) && Number(value) > 0
+            const changed = value !== current && (!valid || Number(value) !== Number(current))
+            const reply = receipt?.id === row.id ? receipt : null
+            return h('div', { className: 'lbx-plan', key: row.id },
+              h('div', { className: 'lbx-text' }, h('strong', null, row.name || row.id),
+                h('span', null, [row.id, POOL_LABEL[row.pool] || row.pool, t('panel.options.used', '今日已用') + ' ' + (row.daily?.count ?? 0) + ' / ' + (current || '—')].filter(Boolean).join(' · ')),
+                h('details', { className: 'lbx-plan-info' },
+                  h('summary', null, t('panel.options.details', '其他限额和股票范围')),
+                  h('p', null, [row.currency, t('panel.options.single', '单笔上限') + ' ' + num(row.caps?.maxOrderNotional, 0),
+                    t('panel.options.total', '总额度') + ' ' + num(row.caps?.maxNotional, 0),
+                    row.symbols?.length ? row.symbols.join(' ') : t('panel.options.frozen', '未指定股票，暂停交易')].filter(Boolean).join(' · ')))),
+              h('div', { className: 'lbx-change' },
+                h('label', null, t('panel.options.daily', '每日上限'), h('input', {
+                  className: 'lbt-input', type: 'number', min: 1, step: 1, value, disabled: busy,
+                  'aria-label': row.id + ' ' + t('panel.options.daily', '每日上限'), 'aria-invalid': changed && !valid,
+                  onChange: event => { const next = event.target.value; setReceipt(null); setOrderDrafts(prev => ({ ...prev, [row.id]: next })) },
+                })),
+                h('button', { type: 'button', className: 'lbh-button', disabled: busy || stale || !changed || !valid,
+                  'aria-label': row.id + ' ' + t('panel.action.save', '保存'),
+                  onClick: () => saveLimit(row, current, Number(value)),
+                }, reply?.pending ? t('panel.action.saving', '保存中…') : t('panel.action.save', '保存'))),
+              changed && valid ? h('div', { className: 'lbt-banner lbt-warn lbx-full' }, current || '—', ' → ', value, ' · ', impact) : null,
+              reply && !reply.pending ? h('p', { className: reply.ok ? 'lbt-ok lbx-full' : 'lbt-error lbx-full', role: reply.ok ? 'status' : 'alert' }, reply.message) : null,
+              changed && !valid ? h('span', { className: 'lbt-error', role: 'status' }, t('panel.options.integer', '请输入大于 0 的整数。')) : null)
+          }) : h('p', null, t('panel.options.empty', '还没有交易计划。')),
+          h('div', { className: 'lbx-end' }, h('button', { type: 'button', className: 'lbh-button', disabled: busy, onClick: onGoPipelines }, t('panel.options.managePlans', '管理交易计划')))),
+        h(Expander, { symbol: 'split', title: t('panel.options.split', '资金池分配'),
+          description: t('panel.options.splitHint', '调整短线和长线预算，给 Agent 设定交易范围') },
+          deltaPct ? h('p', { role: 'status' }, t('panel.options.edit', '尚未保存的更改')) : null,
+          h('div', { className: 'lbx-balance', style: { '--lbx-split': shortPct + '%' } },
+            h('strong', null, t('panel.options.short', '短线'), ' ', pct(shortPct / 100)),
+            h('strong', null, t('panel.options.long', '长线'), ' ', pct((100 - shortPct) / 100))),
+          h('p', null, t('panel.options.impact', '只影响今后的交易建议和预算，不会移动已有持仓或下单。')),
+          onAdvice ? h('div', { className: 'lbx-advice' },
+            h('button', { type: 'button', className: 'lbh-button', disabled: busy || advice === 'pending', onClick: async () => {
+              setAdvice('pending')
+              try { await onAdvice(); setAdvice(null) } catch { setAdvice('error') }
+            } }, t('panel.options.ask', '请 Agent 帮我拟方案')),
+            h('p', null, t('panel.options.draft', '只生成草稿，由你发送。已有草稿会保留。')),
+            advice === 'error' ? h('p', { role: 'alert' }, t('panel.home.failed', '无法打开对话，请从侧边栏进入会话。')) : null) : null,
+          h('details', { className: 'lbx-manual', onChange: () => setNotice(null) },
+            h('summary', null, t('panel.options.manual', '手动调整预算和规则')),
+            h('div', { className: 'lbt-form' },
+              h(Field, { label: t('panel.options.weight', '短线预算占比'), full: true, hint: [
+                t('panel.options.current', '当前') + ' ' + currentShort + '%', t('panel.options.perDay', '今日已调') + ' ' + usedToday + '/' + perDay,
+                t('panel.options.step', '单次最多调整百分点') + ' ' + stepPct, t('panel.options.range', '范围') + ' ' + minPct + '%–' + maxPct + '%',
+              ].join(' · ') },
+                h('input', {
+                  className: 'lbt-input',
+                  type: 'range',
+                  min: minPct,
+                  max: maxPct,
+                  step: 1,
+                  value: shortPct,
+                  'aria-label': t('panel.options.weight', '短线预算占比'), 'aria-valuetext': shortPct + '%',
+                  onChange: (event) => setShortPct(Number(event.target.value)),
+                })),
+              h(Field, { label: t('panel.options.budget', '这次调整的置信度'), hint: `${t('panel.settings.confidenceHint', '低于该值的提案会被服务端拒绝')} · ${t('panel.options.low', '下限')} ${pct(minConfidence)}` },
+                h('input', {
+                  className: 'lbt-input',
+                  type: 'number',
+                  min: minConfidence,
+                  max: 1,
+                  step: 0.05,
+                  value: confidence,
+                  onChange: (event) => setConfidence(Number(event.target.value)),
+                })),
+              h(Field, { label: t('panel.options.evidence', '证据编号（可选）'), hint: t('panel.options.evidenceHelp', '用空格分隔。不填时按证据下限计算。') },
+                h('input', {
+                  className: 'lbt-input',
+                  value: evidence,
+                  placeholder: 'E000001 E000002',
+                  onChange: (event) => setEvidence(event.target.value),
+                })),
+              h(Field, { label: t('panel.options.why', '调整理由（至少 8 个字，必填）'), full: true },
                 h('textarea', {
                   className: 'lbt-textarea',
                   rows: 2,
-                  value: note,
-                  'aria-label': `${POOL_LABEL[id]}策略指令`,
-                  onChange: (event) => (isShort ? setShortNote : setLongNote)(event.target.value),
-                })),
-              h(Field, { label: `${POOL_LABEL[id]}重点标的`, hint: '空格分隔；非空即成为硬约束，名单外不许开新仓' },
-                h('input', {
-                  className: 'lbt-input',
-                  value: focus,
-                  placeholder: '700.HK 9988.HK',
-                  onChange: (event) => (isShort ? setShortFocus : setLongFocus)(event.target.value),
-                })),
-              h(Field, { label: `${POOL_LABEL[id]}最多新仓`, hint: '留空=不限，0~20' },
-                h('input', {
-                  className: 'lbt-input',
-                  type: 'number',
-                  min: 0,
-                  max: 20,
-                  value: maxPositions,
-                  onChange: (event) => (isShort ? setShortMax : setLongMax)(event.target.value),
-                })))
-          })),
-        error ? h('p', { className: 'lbt-error', role: 'alert' }, error) : null,
-        notice ? h('p', { className: notice.tone === 'ok' ? 'lbt-ok' : 'lbt-error', role: notice.tone === 'ok' ? 'status' : 'alert' }, notice.text) : null,
-        h('div', { className: 'lbt-modal-actions' },
-          h('button', { type: 'button', className: 'lbt-btn lbt-btn-primary', disabled: !canSubmit, onClick: submit },
-            busy ? t('panel.action.saving', '保存中…') : t('panel.settings.save', '保存分配')))),
-
-      h(Card, {
-        title: '账户闸门（只读）',
-        hint: '每日下单笔数/名义等来自插件配置，面板只读',
-      },
-        h('dl', { className: 'lbt-kv' },
-          h('dt', null, '今日下单（按币种）'),
-          quota.rows.map((row) => h('dd', { key: row.currency },
-            `${row.currency} ${row.count} / ${row.limit} 笔 · ${num(row.notional, 0)} / ${num(row.notionalLimit, 0)}`)),
-          h('dt', null, '单笔上限'), h('dd', null,
-            typeof settings.maxOrderNotional === 'object'
-              ? Object.entries(settings.maxOrderNotional).map(([code, value]) => `${code} ${num(value, 0)}`).join(' / ')
+                  value: rationale,
+                  'aria-label': t('panel.options.why', '调整理由（至少 8 个字，必填）'),
+                  onChange: (event) => setRationale(event.target.value),
+                }))),
+            stepBlocked
+              ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' },
+                  t('panel.options.over', '超过单次调整上限，请缩小调整幅度或恢复当前比例。'))
+              : dayBlocked
+                ? h('div', { className: 'lbt-banner lbt-warn', role: 'status' },
+                    t('panel.options.limitReached', '今天的调整次数已用完。恢复当前比例后，仍可修改 Agent 规则。'))
+                : null,
+            deltaPct ? h('button', { className: 'lbh-button', type: 'button', disabled: busy, onClick: () => setShortPct(currentShort) }, t('panel.options.restore', '恢复当前比例')) : null,
+            h('h3', null, t('panel.options.instructions', 'Agent 必须遵守的规则')),
+            h('div', { className: 'lbt-form' },
+              ['short', 'long'].map((id) => {
+                const isShort = id === 'short'
+                const term = isShort ? t('panel.options.short', '短线') : t('panel.options.long', '长线')
+                const note = isShort ? shortNote : longNote
+                const focus = isShort ? shortFocus : longFocus
+                const maxPositions = isShort ? shortMax : longMax
+                return h(React.Fragment, { key: id },
+                  h(Field, { label: term + ' · ' + t('panel.options.strategy', '策略指令'), full: true, hint: t('panel.options.noteHelp', '最多 200 字。对应的交易 Agent 必须遵守。') },
+                    h('textarea', {
+                      className: 'lbt-textarea',
+                      rows: 2,
+                      value: note,
+                      'aria-label': term + ' · ' + t('panel.options.strategy', '策略指令'),
+                      onChange: (event) => (isShort ? setShortNote : setLongNote)(event.target.value),
+                    })),
+                  h(Field, { label: term + ' · ' + t('panel.options.symbols', '可买入的股票'), hint: t('panel.options.symbolsHelp', '用空格分隔。填写后，只允许买入名单内的新股票。') },
+                    h('input', {
+                      className: 'lbt-input',
+                      value: focus,
+                      placeholder: '700.HK 9988.HK',
+                      onChange: (event) => (isShort ? setShortFocus : setLongFocus)(event.target.value),
+                    })),
+                  h(Field, { label: term + ' · ' + t('panel.options.positions', '最多新增持仓数'), hint: t('panel.options.positionsHelp', '可填 0–20，留空表示不限。') },
+                    h('input', {
+                      className: 'lbt-input',
+                      type: 'number',
+                      min: 0,
+                      max: 20,
+                      value: maxPositions,
+                      onChange: (event) => (isShort ? setShortMax : setLongMax)(event.target.value),
+                    })))
+              })),
+            notice ? h('p', { className: notice.tone === 'ok' ? 'lbt-ok' : 'lbt-error', role: notice.tone === 'ok' ? 'status' : 'alert' }, notice.text) : null,
+            h('div', { className: 'lbx-end' },
+              rationale.trim().length < 8 ? h('p', null, t('panel.options.reason', '请填写至少 8 个字的调整理由。')) : null,
+              h('button', { type: 'button', className: 'lbh-button lbh-primary', disabled: !canSubmit, onClick: submit },
+                poolBusy ? t('panel.action.saving', '保存中…') : t('panel.settings.save', '保存分配')))))),
+      h('section', null, h('h2', null, t('panel.options.info', '规则与状态 · 只读')),
+        h(Expander, { symbol: 'pairing', title: t('panel.options.safety', '账户保护'),
+          description: t('panel.options.safetyHint', '查看账户限额和风险保护规则') },
+          h('dl', { className: 'lbx-values' },
+            quota.rows.map(row => h('div', { key: row.currency }, h('dt', null, row.currency + ' · ' + t('panel.options.used', '今日已用')),
+              h('dd', null, row.count + ' / ' + row.limit + ' · ' + num(row.notional, 0) + ' / ' + num(row.notionalLimit, 0)))),
+            entry(t('panel.options.single', '单笔上限'), settings.maxOrderNotional && typeof settings.maxOrderNotional === 'object'
+              ? Object.entries(settings.maxOrderNotional).map(([code, value]) => code + ' ' + num(value, 0)).join(' / ')
               : num(settings.maxOrderNotional, 0)),
-          h('dt', null, '价格漂移'), h('dd', null, percent(driftRatio(settings.maxPriceDriftPct), false)),
-          h('dt', null, '置信度下限 / 目标'), h('dd', null, `${pct(minConfidence)} / ${pct(settings.targetConfidence)}`),
-          h('dt', null, '止损 / 止盈 / 持有'), h('dd', null,
-            `${pct(settings.stopLossPct)} / ${pct(settings.takeProfitPct)} / ${settings.maxHoldDays || '—'} 天`)),
-        h('p', { className: 'lbt-muted' },
-          '这些是插件配置（cordis.patch.yml），改配置要宿主重载插件才生效；面板不写配置文件，免得一次点击改掉整个账户的闸门。')),
-
-      h(Card, {
-        title: '运行策略（只读）',
-        hint: '常驻巡检、汇率、模拟盘成交约束都来自插件配置',
-      },
-        h('dl', { className: 'lbt-kv' },
-          h('dt', null, '常驻巡检'),
-          h('dd', null, data.watchdog?.label || (settings.watchdog?.enabled ? '已启用' : '未启用'),
-            data.watchdog?.lastRunAt ? h('span', { className: 'lbt-muted' }, ` · 上次 ${timeText(data.watchdog.lastRunAt)}`) : null),
-          h('dt', null, '券商侧巡检'), h('dd', null, '只报警：券商持仓的开仓时间与条件单不归插件管'),
-          h('dt', null, '汇率折算'), h('dd', null, data.fx?.label || '未配置，按内置表折算'),
-          h('dt', null, '缺汇率时'),
-          h('dd', null, (data.fx?.missing || []).length
-            ? `以下币种没有汇率，预算不计入：${(data.fx.missing || []).join('、')}`
-            : '所有持仓币种都有汇率'),
-          h('dt', null, '模拟盘成交'), h('dd', null, data.fillModel || '—'),
-          h('dt', null, '票据有效期'),
-          h('dd', null, `${ttlText(settings.proposalTtlMs, 10)} 提案 / ${ttlText(settings.approvalTtlMs, 5)} 审核后`),
-          h('dt', null, '业绩窗口'), h('dd', null, `${settings.perfWindowDays || 90} 天`)),
-        h('p', { className: 'lbt-muted' },
-          '常驻巡检在插件里跑（不依赖面板打开）；长桥模拟盘与实盘只报警，撤单与平仓仍要在券商那边做。')),
-
-      h(Card, {
-        title: '管线上限（每条线自己的交易次数）',
-        hint: '每日笔数在这里直接改；其余上限在管线详情里改',
-        actions: h('button', { type: 'button', className: 'lbt-btn lbt-btn-sm', onClick: onGoPipelines }, '去管线管理'),
-      },
-        h(Table, {
-          head: [{ label: '管线' }, { label: '池' }, { label: '今日/每日笔数' }, { label: '单笔', num: true }, { label: '总额度', num: true }, { label: '白名单' }, { label: '操作' }],
-          rows: (data.pipelines || []).map((row) => {
-            const draft = orderDrafts[row.id]
-            const value = draft === undefined ? String(row.caps?.maxDailyOrders ?? '') : draft
-            const dirty = draft !== undefined && String(draft) !== String(row.caps?.maxDailyOrders ?? '')
-            return h('tr', { key: row.id },
-              h('td', null, `${row.id} ${row.name}`),
-              h('td', null, POOL_LABEL[row.pool] || row.pool),
-              h('td', null,
-                h('span', { className: 'lbt-muted' }, `${row.daily?.count ?? 0} / `),
-                h('input', {
-                  className: 'lbt-input lbt-input-xs',
-                  type: 'number',
-                  min: 1,
-                  value,
-                  'aria-label': `${row.id} 每日笔数`,
-                  onChange: (event) => setOrderDrafts((prev) => ({ ...prev, [row.id]: event.target.value })),
-                })),
-              h('td', { className: 'lbt-num' }, num(row.caps?.maxOrderNotional, 0)),
-              h('td', { className: 'lbt-num' }, num(row.caps?.maxNotional, 0)),
-              h('td', null, (row.symbols || []).length ? `${row.symbols.slice(0, 3).join(' ')}${row.symbols.length > 3 ? ` +${row.symbols.length - 3}` : ''}` : '空白名单（冻结）'),
-              h('td', null,
-                h('button', {
-                  type: 'button',
-                  className: 'lbt-btn lbt-btn-sm',
-                  disabled: busy || !dirty || !(Number(value) > 0),
-                  onClick: () => onSaveCaps(row.id, { ...row.caps, maxDailyOrders: Number(value) }),
-                }, '保存')))
-          }),
-          empty: '还没有管线',
-        }),
-        h('p', { className: 'lbt-muted' },
-          '每日名义上限要满足「每日名义 ≤ 总额度 × 每日笔数」；调小笔数时如果这条线已经超了，保存会被拒并说明原因。')))
+            entry(t('panel.options.drift', '允许的价格偏差'), percent(driftRatio(settings.maxPriceDriftPct), false)),
+            entry(t('panel.options.confidence', '置信度下限 / 目标'), pct(minConfidence) + ' / ' + pct(settings.targetConfidence)),
+            entry(t('panel.options.stops', '止损 / 止盈 / 持有天数'), [pct(settings.stopLossPct), pct(settings.takeProfitPct), settings.maxHoldDays || '—'].join(' / ')))),
+        h(Expander, { symbol: 'diagnostics', title: t('panel.options.runtime', '后台运行'),
+          description: t('panel.options.runtimeHint', '查看自动检查、汇率和模拟成交方式') },
+          h('dl', { className: 'lbx-values' },
+            entry(t('panel.options.watch', '自动检查'), data.watchdog?.label || (settings.watchdog?.enabled ? t('panel.options.on', '已开启') : t('panel.options.off', '未开启'))),
+            data.watchdog?.lastRunAt ? entry(t('panel.options.last', '上次检查'), timeText(data.watchdog.lastRunAt)) : null,
+            entry(t('panel.options.fx', '汇率折算'), data.fx?.label || t('panel.options.builtin', '使用内置汇率')),
+            data.fx?.missing?.length ? entry(t('panel.options.excluded', '缺少汇率，未计入预算'), data.fx.missing.join('、')) : null,
+            entry(t('panel.options.fill', '模拟成交'), data.fillModel || '—'),
+            entry(t('panel.options.validity', '有效期：提案 / 审核后'), ttlText(settings.proposalTtlMs, 10) + ' / ' + ttlText(settings.approvalTtlMs, 5)),
+            entry(t('panel.options.window', '业绩统计天数'), settings.perfWindowDays || 90)),
+          h('p', null, t('panel.options.alert', '后台检查不需要打开面板。在长桥模拟盘和实盘中，检查只会提醒，不会自动撤单或平仓。')))),
+      reset ? h('section', null, h('h2', null, t('panel.options.testing', '本地模拟测试')),
+        h(Expander, { symbol: 'refresh', title: t('panel.options.reset', '重置今日计数'), description: t('panel.options.resetHint', '仅清零本地模拟的账户和交易计划计数，不影响长桥账户') },
+          h('div', { className: 'lbx-end' }, reset))) : null)
   }
 
   return { SettingsPage }
@@ -3384,7 +4467,9 @@ define('pages/TradePage', [
   'pages/CrewsManage',
   'pages/WorkspacePage',
   'components/KnowledgeWorkspace',
-], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage, workspacePage, knowledge) => {
+  'pages/Home',
+  'pages/Workbench',
+], (locale, format, constants, apiModule, primitives, table, modeSwitch, dialogs, createModal, detailModal, crewDetailModal, styles, topbar, banners, tabs, footer, overview, settingsPage, pipelinesManage, crewsManage, workspacePage, knowledge, home, desk) => {
   const { t, EN_PANEL } = locale
   const { money, num, percent, pct, parseSymbols, timeText, dailyQuota, driftRatio, pnlTone } = format
   const { POLL_MS, VIEWS, POOL_LABEL, STATUS_LABEL, STATUS_TONE, TICKET_ORDER, GUARD_LABEL, CREW_ROLE_LABEL, TEAM_DRAFT_PREVIEW, TEAM_DRAFT_SAVE, canDraftPilot, canOperateBrokerPaper } = constants
@@ -3416,7 +4501,7 @@ define('pages/TradePage', [
   const { PipelinesManage } = pipelinesManage
   const { CrewsManage } = crewsManage
   const { WorkspacePage } = workspacePage
-  function TradePage({ layout }) {
+  function TradePage({ layout, workspace }) {
     const [state, setState] = React.useState({ loading: true, data: null, error: null })
     const [modeBusy, setModeBusy] = React.useState(false)
     const [confirmOpen, setConfirmOpen] = React.useState(false)
@@ -3429,7 +4514,7 @@ define('pages/TradePage', [
     const [teamContext, setTeamContext] = React.useState(null)
     const [teamReport, setTeamReport] = React.useState(null)
     const [autoRefresh, setAutoRefresh] = React.useState(true)
-    const [view, setView] = React.useState('trade')
+    const [view, navigate] = React.useState('home')
     const [limitsBusy, setLimitsBusy] = React.useState(false)
     const [removeTarget, setRemoveTarget] = React.useState(null)
     const [removeBusy, setRemoveBusy] = React.useState(false)
@@ -3443,6 +4528,7 @@ define('pages/TradePage', [
     const [poolError, setPoolError] = React.useState(null)
     const alive = React.useRef(true)
     const loadSeq = React.useRef(0)
+    const snapshotPending = React.useRef(false)
     const detailSeq = React.useRef(0)
     const crewSeq = React.useRef(0)
     const [cancelling, setCancelling] = React.useState(null)
@@ -3454,30 +4540,74 @@ define('pages/TradePage', [
     const [teamDraftReport, setTeamDraftReport] = React.useState(null)
     const [brokerPaperBusy, setBrokerPaperBusy] = React.useState(false)
     const brokerPaperPending = React.useRef(false)
+    const researchPending = React.useRef(false)
+    const [researchBusy, setResearchBusy] = React.useState(false)
+    const [researchReceipt, setResearchReceipt] = React.useState(null)
+    const trialFlight = React.useRef(false)
+    const [trialBusy, setTrialBusy] = React.useState(false)
+    const [trialReceipt, setTrialReceipt] = React.useState(null)
     const brokerPaperRequestIds = React.useRef(new Map())
     const collaborationStarts = React.useRef(new Set())
     const modeTransition = React.useRef({ pending: false, generation: 0 })
     const currentSnapshot = React.useRef(state.data)
     const modeGeneration = modeTransition.current.generation
+    const [section, setSection] = React.useState('desk')
+    const [goal, saveGoal] = React.useState(null)
+    const titleRef = React.useRef(null)
+    const [focus, setFocus] = React.useState(null)
+    const [handled, setHandled] = React.useState(null)
+    const topic = focus && focus.mode === state.data?.mode ? focus.topic : null
+    const setView = next => { setFocus(null); navigate(next) }
+    React.useEffect(() => {
+      if (topic || view !== 'home') titleRef.current?.focus()
+    }, [topic, view === 'home'])
+    const openFromHome = (target, id, viaMenu, pipeline, ticketId) => {
+      if (trialFlight.current) return
+      if (target === 'more') return setView('trade')
+      const latest = currentSnapshot.current
+      if (!latest || latest.mode !== state.data?.mode) return
+      if (id) {
+        const request = home.requestFor(latest)
+        if (request?.id !== id || request.topic !== target) return load()
+        setHandled(id)
+      }
+      const next = home.destination(target)
+      if (!next) return
+      setFocus({ topic: target, mode: latest.mode, ticketId, pipeline })
+      setWorkspacePipeline(pipeline || '')
+      navigate(next)
+    }
+    React.useEffect(() => {
+      if (focus && !topic) setView('home')
+    }, [focus, topic])
 
-    React.useEffect(() => () => {
-      alive.current = false
+    React.useEffect(() => {
+      alive.current = true
+      return () => { alive.current = false }
     }, [])
 
     const load = React.useCallback(async (quiet, scoped = false) => {
       // Only the newest snapshot may paint. A slow poll from before a mode
       // switch must not overwrite the fresh state with a stale one.
       const seq = ++loadSeq.current
+      snapshotPending.current = true
       if (!quiet) setState((prev) => ({ ...prev, loading: true }))
       try {
         const data = await api('/snapshot')
+        if (!Array.isArray(data?.account?.cash) || !Array.isArray(data.account.positions)) throw new Error('Invalid account snapshot')
         if (alive.current && seq === loadSeq.current) {
+          if (data.mode !== 'paper' || !data.paperTrialAvailable) setTrialReceipt(null)
           currentSnapshot.current = data
           setState({ loading: false, data, error: null })
         }
       } catch (error) {
-        if (alive.current && seq === loadSeq.current) setState((prev) => ({ ...prev, loading: false, error: scoped ? prev.error : error.message }))
+        if (alive.current && seq === loadSeq.current) {
+          const reason = home.loadError(error)
+          setState((prev) => ({ ...prev, loading: false, error: scoped ? prev.error : reason }))
+        }
         if (scoped) throw error
+      } finally {
+        if (seq === loadSeq.current) snapshotPending.current = false
       }
     }, [])
 
@@ -3563,15 +4693,17 @@ define('pages/TradePage', [
       setPipelineError(null)
       const seq = detailSeq.current
       try {
-        await api('/action', {
+        const result = await api('/action', {
           method: 'POST',
           body: JSON.stringify({ action: 'pipeline-update', pipeline: id, confirm: 'UPDATE', patch: { caps } }),
         })
         await load(true)
         // A detail switch while the update was in flight must win over this reload.
         if (detailSeq.current === seq) await loadDetail(id)
+        return result
       } catch (error) {
         setPipelineError(error.message)
+        return { error: error.message }
       } finally {
         if (alive.current) setPipelineBusy(false)
       }
@@ -3608,6 +4740,40 @@ define('pages/TradePage', [
     const currentAccount = () => !modeTransition.current.pending && modeGeneration === modeTransition.current.generation
       && state.data?.mode === currentSnapshot.current?.mode ? currentSnapshot.current : null
 
+    const runResearchDraftAction = async (action, mode, pipeline, row, review) => {
+      const startedGeneration = modeTransition.current.generation
+      const stillCurrent = () => {
+        const current = currentAccount()
+        return alive.current && startedGeneration === modeTransition.current.generation &&
+          current?.mode === mode && current.researchDraftPipelines?.includes(pipeline)
+      }
+      if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
+      if (researchPending.current) throw new Error('上一项草稿操作尚未结束。')
+      researchPending.current = action
+      setResearchBusy(action)
+      setResearchReceipt(old => old?.mode === mode && old.pipeline === pipeline ? null : old)
+      try {
+        const extra = action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
+        const result = await api('/action', { method: 'POST', headers: operatorHeaders,
+          body: JSON.stringify({ action, mode, pipeline, ...extra }) })
+        if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
+        if (row) {
+          if (result?.runId !== row.runId || result.status !== (review === 'acknowledge' ? 'acknowledged' : 'dismissed')) {
+            throw new Error('返回状态不匹配。')
+          }
+          setResearchReceipt({ mode, pipeline, text: `已${review === 'acknowledge' ? '阅' : '忽略'} ${row.symbol} 的草稿。未创建交易提案。` })
+        }
+        return result
+      } catch (error) {
+        if (row && alive.current) setResearchReceipt({ mode, pipeline, error: true,
+          text: '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
+        throw error
+      } finally {
+        researchPending.current = false
+        if (alive.current) setResearchBusy(false)
+      }
+    }
+
     const startCollaboration = async (pipeline) => {
       const current = currentAccount()
       const entries = current?.teamCollaboration || {}
@@ -3636,7 +4802,7 @@ define('pages/TradePage', [
     const cancelOrder = async (orderId) => {
       const current = currentAccount()
       const mode = current?.mode
-      if (!mode || modeBusy || brokerPaperPending.current || cancelling !== null || (mode === 'live' && !current.channels.credentials)
+      if (!mode || state.error || desk.uncertain(current) || modeBusy || brokerPaperPending.current || cancelling !== null || (mode === 'live' && !current.channels.credentials)
         || (mode === 'broker-paper' && current.brokerPaperReadOnly)) return
       const brokerOperator = canOperateBrokerPaper(current)
       if (brokerOperator !== canOperateBrokerPaper(state.data)) return
@@ -3682,6 +4848,7 @@ define('pages/TradePage', [
 
     const runBrokerPaperAction = async (action, body) => {
       const current = currentAccount()
+      if ((state.error || desk.uncertain(current || {})) && action !== 'broker-paper-preflight') return null
       const local = action.startsWith('local-paper-')
       const localConfirm = { 'local-paper-propose':'PROPOSE_LOCAL_PAPER', 'local-paper-review':'REVIEW_LOCAL_PAPER', 'local-paper-execute':'EXECUTE_LOCAL_PAPER' }
       const confirm = local ? localConfirm[action] : brokerPaperConfirm[action]
@@ -3790,6 +4957,7 @@ define('pages/TradePage', [
 
     const runPilotAction = async (name, body) => {
       const paperAction = name.startsWith('team-paper-')
+      if (paperAction && (!currentAccount() || state.error || desk.uncertain(currentAccount()))) return null
       const resumeAction = name === 'team-cycle-resume'
       const draftAction = name === TEAM_DRAFT_PREVIEW || name === TEAM_DRAFT_SAVE
       const operatorAction = paperAction || operatorPilotActions.has(name)
@@ -3948,12 +5116,29 @@ define('pages/TradePage', [
       if (!autoRefresh) return undefined
       const timer = setInterval(() => {
         if (globalThis.document?.visibilityState === 'hidden') return
-        load(true)
+        // A 15s poll must not invalidate a pending 20s request on every tick.
+        if (!snapshotPending.current) load(true)
         // 详情弹窗开着的时候也要跟着刷新，否则看的是打开那一刻的旧数字。
         if (pipelineDialog?.kind === 'detail') loadDetail(pipelineDialog.id, true)
       }, POLL_MS)
       return () => clearInterval(timer)
     }, [load, loadDetail, autoRefresh, pipelineDialog?.kind, pipelineDialog?.id])
+
+    // Mark the cached observation stale even when automatic refresh is paused.
+    // This timer only redraws; it never requests a fresh account or runs a task.
+    const [, redrawWatch] = React.useState(0)
+    const observedAt = state.data?.simulationWatch?.at
+    React.useEffect(() => {
+      if (!Number.isFinite(observedAt)) return
+      const expire = () => redrawWatch(n => n + 1)
+      const remaining = observedAt + 60001 - Date.now()
+      const timer = remaining > 0 && remaining <= 60001 ? setTimeout(expire, remaining) : null
+      globalThis.document?.addEventListener?.('visibilitychange', expire)
+      return () => {
+        if (timer !== null) clearTimeout(timer)
+        globalThis.document?.removeEventListener?.('visibilitychange', expire)
+      }
+    }, [observedAt])
 
     // Esc closes whatever dialog is open (keyboard users should not need the mouse).
     const dialogOpen = Boolean(pipelineDialog || confirmOpen || removeTarget || crewDetail || closeTarget)
@@ -4008,8 +5193,10 @@ define('pages/TradePage', [
     }, [dialogOpen])
 
     const choices = modeChoices(state.data)
-    const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy
-    const canSwitchMode = (next) => !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
+    const reviewingResearch = researchBusy === 'research-draft-review'
+    const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy || reviewingResearch
+    const canSwitchMode = (next) => !trialFlight.current && !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
+      && researchPending.current !== 'research-draft-review'
       && !!currentAccount() && next !== state.data.mode && choices.some(option => option.id === next && option.allowed)
 
     const switchMode = async (next, confirm) => {
@@ -4030,6 +5217,9 @@ define('pages/TradePage', [
         setTeamContext(null)
         setTeamReport(null)
         setTeamDraftReport(null)
+        setResearchReceipt(null)
+        setTrialReceipt(null)
+        saveGoal(null)
         // A failed reload must not expose controls backed by the previous account.
         currentSnapshot.current = null
         setState({ loading: true, data: null, error: null })
@@ -4070,13 +5260,10 @@ define('pages/TradePage', [
     }
 
     const data = state.data
-    if (!data && state.loading) {
-      return h('div', { className: 'lbt-root' }, h(Style, null), h(Empty, null, '正在加载交易面板…'))
-    }
     if (!data) {
-      return h('div', { className: 'lbt-root' }, h(Style, null),
-        h(Empty, null, `读取失败：${state.error || '未知错误'}`),
-        h('button', { type: 'button', className: 'lbt-btn', onClick: () => load() }, '重试'))
+      return h('div', { className: 'lbt-root lbh-shell' }, h(Style, null), h(home.Home, {
+        loading: state.loading, reason: state.error, onRefresh: () => load(), onChat: () => layout.selectPanel(null),
+      }))
     }
 
     const live = data.mode === 'live'
@@ -4109,7 +5296,7 @@ define('pages/TradePage', [
         ? `${row.currency} 上限 ${row.limit} 笔`
         : `${row.currency} 名义 ${num(row.notional, 0)}/${num(row.notionalLimit, 0)}`))
       .join(' · ')
-    const pendingTickets = (data.tickets || []).filter((ticket) => ticket.status === 'approved' || ticket.status === 'proposed')
+    const pendingTickets = (data.tickets || []).filter(ticket => ['approved','proposed'].includes(ticket.status) && (ticket.expiresAt == null || ticket.expiresAt > Date.now()))
     const guardCount = (data.guard || []).length
     const restingCount = (data.resting || []).length
 
@@ -4143,11 +5330,28 @@ define('pages/TradePage', [
       onOpenPipeline: openPipeline,
       onCreatePipeline: openCreatePipeline,
     }
+    const request = home.requestFor(data)
+    const model = desk.project(data, { stale: Boolean(state.error), quotaFull, request: request?.id === handled ? null : request })
+    const focusedId = topic && focus.ticketId
+    const focusedTicket = focusedId && model.tickets.find(x => x.id === focusedId && x.topic === topic && x.pipeline === focus.pipeline)
+    const blocked = Boolean(state.error || desk.uncertain(data))
+    const onDraft = typeof workspace?.startSession === 'function' ? async options => {
+      if (!currentAccount()) throw new Error('Account changed')
+      await workspace.startSession(undefined, options)
+      await layout.selectPanel(null)
+    } : null
     const workspaceProps = {
+      focusedId, focusedTicket, onLater: () => setView('home'), onOrders: () => openFromHome('orders'),
+      blocked: blocked || Boolean(focusedId && !focusedTicket),
+      onAdjust: onDraft ? async () => {
+        try { await onDraft({ whenDraftExists: 'keep', prompt: t('panel.desk.adjustPrompt','请先用 lb_status 只读核对当前账户和权限。问我想调整哪份建议，解释风险和可选方案；不要创建或批准提案、申请授权、提交或修改订单。') }) }
+        catch { window.alert(t('panel.home.failed','无法打开对话，请从侧边栏进入会话。')) }
+      } : null,
+      topic,
       data, live, brokerPaper, brokerLike, pendingTickets, cancelling,
-      cancelDisabled: modeBusy || brokerPaperBusy || (live && !data.channels.credentials),
+      cancelDisabled: blocked || modeBusy || brokerPaperBusy || (live && !data.channels.credentials),
       onCancelOrder: cancelOrder,
-      onReplaceOrder: canOperateBrokerPaper(state.data) ? async row => {
+      onReplaceOrder: !blocked && canOperateBrokerPaper(state.data) ? async row => {
         const raw = window.prompt(`${row.symbol} · 委托 ${row.id}\n当前限价 ${row.price}。仅支持更保守的价格（买单降价，卖单提价）。`, '')
         if (raw == null || !raw.trim()) return
         const price = Number(raw)
@@ -4161,17 +5365,42 @@ define('pages/TradePage', [
       } : null,
       brokerPaperBusy: modeBusy || brokerPaperBusy || cancelling !== null,
       onBrokerPaperAction: runBrokerPaperAction,
-      onOpenOperationsView: destination => {
-        setView(destination)
-        globalThis.document?.getElementById(`lbt-tab-${destination}`)?.focus()
-      },
+      researchDraftsDisabled: modeBusy || Boolean(researchBusy),
+      researchReceipt: researchReceipt?.mode === data.mode ? researchReceipt : null,
+      onResearchDraftAction: runResearchDraftAction,
       onPaperReadonlyProbe: pipeline => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ action: 'broker-paper-readonly-probe', pipeline, confirm: 'CHECK_PAPER_READONLY' }) }),
+      trialBusy, trialReceipt,
+      onPaperTrial: async (body, generation) => {
+        const current = currentAccount()
+        if (trialFlight.current) throw new Error('Trial busy')
+        if (blocked || current?.mode !== 'paper' || !current.paperTrialAvailable || desk.uncertain(current)) {
+          if (body.change && alive.current && current?.mode === 'paper') setTrialReceipt({ failed:true, invalid:true })
+          throw new Error('Trial unavailable')
+        }
+        trialFlight.current = true
+        setTrialBusy(true)
+        try {
+          const row = await api('/action', { method:'POST', headers:operatorHeaders, body:JSON.stringify({ ...body, mode:'paper' }) })
+          if (row?.mode !== 'paper' || row.trialOnly !== true || !Number.isSafeInteger(row.generation) || row.generation < 0) throw new Error('Trial response')
+          if (body.action==='paper-trial-read' && (typeof row.readOnly!=='boolean' || 'token' in row || 'expiresAt' in row)) throw new Error('Trial read response')
+          if (body.change && (row.change !== body.change || row.generation !== generation+1)) throw new Error('Trial receipt')
+          if (alive.current && currentAccount()?.paperTrialAvailable) setTrialReceipt(body.change ? { change:body.change, generation:row.generation } : null)
+          return row
+        } catch (error) {
+          if (body.change && alive.current && currentAccount()?.paperTrialAvailable) setTrialReceipt({ failed:true, invalid:['TRIAL_CHANGED','TRIAL_CONFIRM','TRIAL_SCOPE','TEAM_PAPER_ONLY'].includes(error.code) })
+          throw error
+        } finally {
+          trialFlight.current = false
+          if (alive.current) setTrialBusy(false)
+        }
+      },
       onKnowledgeAction: (action, body) => api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) }),
       onAgentPaperPairing: (action, body = {}) => {
+        if ((blocked || desk.uncertain(currentAccount() || {})) && (['agent-paper-request-approve','agent-paper-replace-approve','agent-paper-cancel-approve'].includes(action) || body.confirm === 'BIND_AGENT_PAPER_DIRECT')) throw new Error('Verify account first')
         if (!currentAccount()?.agentPaperPairingAvailable) throw new Error('模拟盘配对已关闭。')
         return api('/action', { method: 'POST', headers: operatorHeaders, body: JSON.stringify({ ...body, action }) })
       },
-      closeDisabled: modeBusy || closeBusy,
+      closeDisabled: blocked || modeBusy || closeBusy,
       onClosePosition: askClosePosition,
     }
 
@@ -4203,16 +5432,36 @@ define('pages/TradePage', [
       }, state.loading ? t('panel.action.loading', '刷新中…') : t('panel.action.refresh', '刷新')),
     ]
 
-    return h('div', { className: 'lbt-root' },
+    const settingsBusy = poolBusy || pipelineBusy
+    const locked = modeBusy || accountBusy || settingsBusy || dialogOpen || !!researchBusy || trialBusy
+    const select = key => {
+      if (locked) return
+      if (key === 'settings') return openFromHome('settings')
+      setSection(key)
+      setView('home')
+    }
+    const frame = { select, count: model.tasks.length, disabled: locked, page: view === 'settings' ? 'settings' : section }
+    const back = h(home.Back, { disabled: locked, text: t('panel.desk.back','返回'), onClick: () => setView('home') })
+    if (view === 'home' || (focus && !topic)) {
+      return h('div', { className: 'lbt-root lbh-shell', key: 'home' }, h(Style, null), h(desk.Frame, frame, h(desk.Workbench, {
+        key: data.mode, data, page: section, model, select, goal: goal?.mode === data.mode ? goal : null, saveGoal, operator: workspaceProps, label: home.label, modeName: home.modeName, accountSummary: home.accountSummary,
+        loading: state.loading, stale: Boolean(state.error), autoRefresh, onIgnore: setHandled, onResume: () => { setAutoRefresh(true); load() },
+        onOpen: openFromHome, onRefresh: () => load(), onChat: () => layout.selectPanel(null), onDraft,
+        onBrief: onDraft ? () => onDraft(home.checkAccountDraft()) : null,
+      })))
+    }
+    const modePicker = h(ModeSwitch, { mode: data.mode, choices, busy: modeBusy || accountBusy || settingsBusy, onPick: pick })
+    const environment = h(EnvLine, { live, brokerPaper, brokerPaperReadOnly: data.brokerPaperReadOnly,
+      brokerPaperOperator: canOperateBrokerPaper(data), credentials: data.channels.credentials })
+    return h('div', { className: 'lbt-root lbh-shell', key: 'details' },
       h(Style, null),
-      h('div', { className: 'lbt-page' },
-        h(TopBar, {
-          source: data.source,
-          actions: topActions,
-          modeSwitch: h(ModeSwitch, { mode: data.mode, choices, busy: modeBusy || accountBusy, onPick: pick }),
-          environment: h(EnvLine, { live, brokerPaper, brokerPaperReadOnly: data.brokerPaperReadOnly,
-            brokerPaperOperator: canOperateBrokerPaper(data), credentials: data.channels.credentials }),
-        }),
+      h(desk.Frame, frame, h('div', { className: topic ? 'lbt-page lbx-page lba' : 'lbt-page lbx-page lbx-advanced lba' },
+        h('div',{className:'lbw-line'},back,topic && topic !== 'settings' ? topActions.slice(1) : null),
+        blocked && !state.error ? h('div',{role:'alert',className:'lbt-banner lbt-warn'},t('panel.home.uncertain','有订单还没确认结果，可能已经成交。请先核对，不要重复提交。')) : null,
+        topic ? h('h1', { className: 'lbh-heading', ref: titleRef, tabIndex: -1 }, home.label(topic), h('span', { className: 'lbh-mode', 'data-live': live }, home.modeName(data)))
+          : h(TopBar, { titleRef, mode: home.modeName(data), live, source: data.source,
+              actions: view === 'settings' ? null : topActions.slice(1),
+              modeSwitch: view === 'settings' ? null : modePicker, environment }),
         h(StatusBanners, {
           live,
           credentials: data.channels.credentials,
@@ -4221,26 +5470,32 @@ define('pages/TradePage', [
           quotaHot,
           quotaText,
         }),
-        h(ViewTabs, { view, onSelect: setView, onKeyDown: onTabKeyDown }),
+        topic ? null : h(ViewTabs, { view, onSelect: setView, onKeyDown: onTabKeyDown }),
+        topic === 'account' ? h('div', { className: 'lbh lbh-detail' }, h(home.Account, { data })) : null,
 
         view === 'trade'
-          ? h(ViewPanel, { view: 'trade' },
-              h(OverviewView, { p: overviewProps, onManagePipelines: () => setView('pipelines'), onWorkspace: () => openWorkspace() }),
+          ? h(topic ? 'section' : ViewPanel, { view: 'trade' },
+              h(OverviewView, { p: overviewProps, topic, onManagePipelines: () => { setView('pipelines'); globalThis.document?.getElementById('lbt-tab-pipelines')?.focus() }, onWorkspace: () => openWorkspace() }),
               h(Footer, { generatedAt: data.generatedAt, autoRefresh }))
           : view === 'knowledge'
-            ? h(ViewPanel, { view: 'knowledge' }, h(knowledge.KnowledgeWorkspace, { onAction: workspaceProps.onKnowledgeAction }))
+            ? h(topic ? 'section' : ViewPanel, { view: 'knowledge' }, h(knowledge.KnowledgeWorkspace, { onAction: workspaceProps.onKnowledgeAction }))
           : view === 'settings'
-            ? h(ViewPanel, { view: 'settings' },
+            ? h(topic ? 'section' : ViewPanel, { view: 'settings' },
                 h(SettingsPage, {
-                  data,
-                  busy: poolBusy || pipelineBusy,
-                  error: poolError || pipelineError,
+                  key: data.mode, data, modePicker, environment,
+                  reset: topActions[0], refresh: topActions.slice(1),
+                  busy: settingsBusy || modeBusy || accountBusy,
+                  poolBusy, stale: Boolean(state.error),
+                  onAdvice: typeof workspace?.startSession === 'function' ? async () => {
+                    await workspace.startSession(undefined, { whenDraftExists: 'keep', prompt: t('panel.options.prompt', '请只读查看长桥当前账户权限和预算分配，用日常语言解释短线、长线比例和风险。先问我的目标，再拟一份方案供我考虑。不要修改设置、申请权限或交易。') })
+                    await layout.selectPanel(null)
+                  } : null,
                   onAllocate: allocatePools,
-                  onGoPipelines: () => setView('pipelines'),
+                  onGoPipelines: () => openFromHome('pipelines'),
                   onSaveCaps: savePipelineCaps,
                 }))
             : view === 'pipelines'
-              ? h(ViewPanel, { view: 'pipelines' },
+              ? h(topic ? 'section' : ViewPanel, { view: 'pipelines' },
                   h(PipelinesManage, {
                     data,
                     busy: pipelineBusy,
@@ -4251,11 +5506,11 @@ define('pages/TradePage', [
                     onRemove: askRemovePipeline,
                   }))
               : view === 'crews'
-                ? h(ViewPanel, { view: 'crews' }, h(CrewsManage, {
+                ? h(topic ? 'section' : ViewPanel, { view: 'crews' }, h(CrewsManage, {
                     data,
                     busy: pipelineBusy,
                     error: pipelineError,
-                    brief: crewBrief,
+                    brief: crewBrief, onHideBrief: () => setCrewBrief(null),
                     onOpenTeam: openCrew,
                     onPrompt: showCrewPrompt,
                     onRotate: askRotateCrew,
@@ -4264,13 +5519,14 @@ define('pages/TradePage', [
                     onDetail: openCrewDetail,
                     onWorkspace: openWorkspace,
                   }))
-                : h(ViewPanel, { view: 'workspace' }, h(WorkspacePage, {
+                : h(topic ? 'section' : ViewPanel, { view: 'workspace' }, h(WorkspacePage, {
                     p: workspaceProps,
                     orderError: orderError?.mode === data.mode ? orderError.message : null,
                     collaboration: { autoRefresh, disabled: modeBusy, onStart: startCollaboration, onRefresh: refreshCollaboration },
                     pilot: {
                       busy: pilotBusy || modeBusy, error: pilotError,
-                      selectedPipeline: workspacePipeline, onSelectPipeline: setWorkspacePipeline,
+                      selectedPipeline: workspacePipeline, reviewingResearch, blocked:workspaceProps.blocked, focusedId,
+                      onSelectPipeline: id => { if (researchPending.current !== 'research-draft-review') setWorkspacePipeline(id) },
                       teamContext, teamReport, teamDraftReport,
                       onPilotActivate: row => {
                         if (window.confirm(`激活 ${row.pipeline} 本地模拟盘试点？不包含券商或实盘权限。配置摘要：${row.digest}`)) {
@@ -4370,12 +5626,188 @@ define('pages/TradePage', [
               onCancel: () => setConfirmOpen(false),
               onConfirm: (text) => switchMode('live', text),
             })
-          : null))
+          : null)))
   }
 
   // ---- 侧边栏图标（betterSidebar 注册用）---------------------------------
 
   return { TradePage }
+})
+
+    // ===== ui/pages/Workbench.js =========================================
+define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'components/ActionList', 'components/GoalPlanner', 'components/ReviewInbox', 'components/PeriodReport', 'components/PaperTrial'], ({ t }, { num }, state, { mark }, { GoalPlanner }, { ReviewInbox }, { PeriodReport }, { PaperTrial }) => {
+  const b = (title, onClick, primary = false, props = {}) => h('button', { type: 'button', className: 'lbw-btn' + (primary ? ' lbw-primary' : ''), onClick, ...props }, title)
+  const group = (...items) => h('div', { className: 'lbw-actions' }, ...items)
+  const name = (data, id) => data.pipelines?.find(x => x.id === id)?.name || id
+  function sections() {
+    return { desk: t('panel.desk.desk', '工作台'), assets: t('panel.desk.assets', '我的投资'), agent: 'Agent', inbox: t('panel.desk.inbox', '消息中心'), settings: t('panel.home.settings', '设置') }
+  }
+  const symbols = { desk: 'more', assets: 'split', agent: 'crews', inbox: 'orders', settings: 'settings' }
+  function Frame({ page, select, count, disabled, children }) {
+    const title = t('panel.home.title', '长桥助手')
+    return h('div', { className: 'lbw-frame' },
+      h('nav', { className: 'lbw-nav', 'aria-label': title },
+        h('div', { className: 'lbw-brand' }, h('svg', { width: 33, height: 24, viewBox: '0 0 36 24', 'aria-hidden': true }, h('path', { d: 'M1 20Q10 17 15 4V20M35 20Q26 17 21 4V20M1 20H35', stroke: 'currentColor', fill: 'none', strokeWidth: 1.7 })), title),
+        ...Object.entries(sections()).map(([key, text]) => h('button', { type: 'button', key, disabled, onClick: () => select(key), 'aria-current': page === key ? 'page' : undefined }, mark(symbols[key]), text,
+          key === 'inbox' && count ? h('span', { className: 'lbw-badge' }, count) : null))),
+      h('div', { className: 'lbw-body' }, children))
+  }
+  function describe(kind) {
+    return ({
+      stale: [t('panel.desk.stale', '暂时无法更新账户'), t('panel.home.stale', '刷新失败，下方是上次的数据。请刷新后再决定。'), t('panel.action.refresh', '刷新')],
+      unknown: [t('panel.desk.unknown', '请先核对订单结果'), t('panel.home.uncertain', '有订单还没确认结果，可能已经成交。请先核对，不要重复提交。'), t('panel.desk.check', '核对订单')],
+      watchStale: [t('panel.watch.old','检查记录已过期或不可用'), t('panel.watch.refresh','刷新后再核对订单。'), t('panel.action.refresh','刷新')],
+      watchIssue: [t('panel.watch.issue','订单检查不完整'), t('panel.watch.issueHint','检查已中断，或有记录无法识别。请查看诊断并核对订单。')],
+      overdue: [t('panel.watch.overdue','有挂单已过期但状态未更新'), t('panel.watch.overdueHint','请先核对未成交数量。只读检查不会撤单，也不会重复下单。')],
+      orders: [t('panel.desk.incomplete', '订单记录可能不完整'), t('panel.desk.compare', '请与账户中的实际订单核对，不要重复提交。')],
+      partial: [t('panel.desk.partial', '账户信息不完整'), t('panel.desk.partialHint', '暂时无法确认全部余额和持仓，请检查账户连接。')],
+      budget: [t('panel.desk.budget','已超过预算'), t('panel.advanced.over','已超过预算，请先核对持仓与订单。'),t('panel.desk.distribution','查看资金分配')],
+      risk: [t('panel.desk.risk', '请检查账户风险提醒'), t('panel.desk.riskHint', '先查看持仓、预算或监控提醒，再决定是否继续。')],
+      request: [t('panel.home.request', 'Agent 请你查看：'), t('panel.home.linkNote', '仅打开页面，不会执行操作或授权。')],
+      proposed: [t('panel.desk.proposed', '有一份交易建议待审核'), t('panel.desk.reviewHint', '先核对方向、数量和风险。审核通过不等于提交订单。'), t('panel.desk.view', '查看建议')],
+      approved: [t('panel.desk.approved', '建议已审核，请核对下一步'), t('panel.desk.approvedHint', '审核记录不代表已经成交。请先核对订单和授权。')],
+      portfolio: [t('panel.desk.portfolio', '共享模拟额度待审核'), t('panel.desk.portfolioHint', '检查各计划共用的限额。审核额度不会提交订单。')],
+      resume: [t('panel.desk.resume', '模拟任务已中断'), t('panel.desk.resumeHint', '先核对订单和剩余时间，再决定是否恢复。')],
+      failed: [t('panel.desk.failed', '上次团队研究未完成'), t('panel.desk.failedHint', '这是只读研究，不会下单。请检查中断原因。')],
+      running: [t('panel.desk.running', '团队正在研究'), t('panel.desk.runningHint', '只读分析，不会提交交易。进度来自团队最近一次回报。')],
+      timed: [t('panel.team.active','正在处理定时研究'), t('panel.team.scope','定时研究只运行一次，不会下单。模拟试点另行管理。')],
+      cycle: [t('panel.desk.cycle', '本地模拟轮次已开启'), t('panel.desk.cycleHint', '开启轮次不代表 Agent 正在下单。可查看待办、结束轮次或暂停。')],
+      done: [t('panel.desk.done', '团队研究已完成'), t('panel.desk.doneHint', '查看各成员的判断和风险说明。研究结果不是交易指令。')],
+      cancelled: [t('panel.desk.cancelled', '研究已停止')],
+      open: [t('panel.desk.open', '有订单尚未完全成交'), t('panel.desk.openHint', '请查看成交数量和剩余委托，无需重复下单。')],
+    })[kind]
+  }
+  function Task({ task, p, primary }) {
+    const { data, label, onOpen, onRefresh, onIgnore } = p
+    const { kind, topic, ticket, pipeline, requestId } = task
+    const [title, hint, action] = describe(kind)
+    const open = () => topic === 'refresh' ? onRefresh() : onOpen(topic, requestId, false, pipeline, ticket?.id)
+    const buy = ['buy','Buy'].includes(ticket?.side)
+    const side = buy ? t('panel.desk.buy', '买入') : ['sell','Sell'].includes(ticket?.side) ? t('panel.desk.sell', '卖出') : '—'
+    const warning = ['unknown','stale','watchStale','watchIssue','overdue','orders','partial','budget','risk','failed','resume'].includes(kind)
+    return h('article', { className: 'lbw-task' + (warning ? ' lbw-warning' : '') },
+      h('div', { className: 'lbw-copy' },
+        pipeline ? h('small', null, name(data,pipeline), ' · ', pipeline) : null,
+        h('h2', null, title, requestId ? label(topic) : null),
+        ticket ? h('strong', null, [ticket.shadow ? t('panel.desk.shadow','影子记录') : '', ticket.id, ticket.symbol, side, ticket.quantity, Number.isFinite(ticket.price) ? '@ ' + num(ticket.price,3) : ''].filter(Boolean).join(' · ')) : null,
+        h('p', null, topic === 'pairing' ? t('panel.home.pairNote', '查看不会授权。配对申请仅限 2 分钟，过期请让 Agent 重新申请。') : hint),
+        task.total ? h('div', { className: 'lbw-progress' }, h('progress', { max: task.total, value: task.finished, 'aria-label': title }), `${task.finished} / ${task.total}`) : null),
+      group(requestId ? b(t('panel.home.ignore','忽略'), () => onIgnore(requestId)) : null,
+        b(action || label(topic), open, primary && (!p.goal || warning), { disabled: topic === 'refresh' && p.loading })))
+  }
+  function Stats({ p, model }) {
+    const { data, accountSummary, select, onOpen } = p
+    const { money } = accountSummary(data)
+    const cell = (label, value, click) => h('button', { type: 'button', onClick: click }, h('span', null, label, mark('next')), h('strong', null, value))
+    return h('section', { className: 'lbw-stats' },
+      cell(t('panel.home.cash', '现金余额'), money.length ? money.map((x, i) => h('span', { key: i }, num(x.amount), ' ', h('small', null, x.currency))) : '—', () => onOpen('account')),
+      cell(t('panel.desk.active', '进行中的任务'), p.stale ? '—' : model.count, () => select('agent')),
+      cell(t('panel.desk.attention', '工作台提醒'), h(React.Fragment,null,model.tasks.length, data.mode !== 'live' ? h('small',null,' · ',t('panel.desk.privateCount','不含本人申请')) : null), () => select('inbox')))
+  }
+  function Activity({ p, model }) {
+    const { data, onOpen } = p
+    return h('section', { className: 'lbw-box' }, h('h2', null, t('panel.desk.activity', '任务与订单动态')),
+      !model.runs.length && !model.cycles.length && !model.teams?.some(x=>x.status==='dispatching') && !data.orders?.rows?.length ? h('p', null, data.mode === 'paper' ? t('panel.watch.quiet','暂无团队动态或未成交挂单。成交记录请在“我的投资”查看。') : t('panel.desk.empty', '当前快照没有团队任务或订单记录。对话进度请在会话中查看。')) : null,
+      ...(model.teams || []).filter(x=>x.status==='dispatching').map(row=>h('button',{type:'button',className:'lbw-row',key:'timed'+row.pipeline,onClick:()=>onOpen('research',null,false,row.pipeline)},mark('crews'),h('span',null,name(data,row.pipeline)),describe('timed')[0],mark('next'))),
+      ...model.runs.map(row => h('button', { type: 'button', className: 'lbw-row', key: row.pipeline, onClick: () => onOpen('research',null,false,row.pipeline) },
+        mark('crews'), h('span', null, name(data,row.pipeline), h('small', null, Number.isFinite(row.time) ? new Date(row.time).toLocaleString() : null)), describe(row.state)[0], mark('next'))),
+      ...model.cycles.map(row => h('button', { type:'button', className:'lbw-row', key:'cycle'+row.pipeline, onClick: () => onOpen('pilots',null,false,row.pipeline) }, mark('pipelines'), h('span',null,name(data,row.pipeline)),describe('cycle')[0],mark('next'))),
+      ...(data.orders?.rows || []).slice(0,4).map((row,i) => h('button', { type:'button', className:'lbw-row', key:'order'+i, onClick: () => onOpen('orders') }, mark('orders'), h('span',null,row.symbol || '—',' · ',row.id), row.unknown ? describe('unknown')[0] : row.statusLabel || row.status || '—',mark('next'))))
+  }
+  function Teams({p, ask}) {
+    const { data, model, onOpen, onDraft } = p
+    if (!['paper','broker-paper'].includes(data.mode)) return null
+    const title = h('h2',null,t('panel.team.title','团队在做什么'))
+    if (!model.teams) return h('section',{className:'lbw-box'},title,group(t('panel.team.retry','团队状态尚未核实，请刷新。'),b(t('panel.action.refresh','刷新'),p.onRefresh,false,{disabled:p.loading})))
+    if (!model.teams.length) return h('section',{className:'lbw-box'},title,h('p',null,t('panel.team.empty','当前没有已启用且关联计划的团队。')))
+    const labels = { absent:t('panel.team.absent','本模式未安排'), armed:t('panel.team.armed','等待触发'), claiming:t('panel.team.claim','正在领取'),
+      dispatching:t('panel.team.busy','处理中'), 'draft-recorded':t('panel.team.done','已记录草稿'), stale:t('panel.team.past','已错过，不补跑'),
+      duplicate:t('panel.team.once','已领取，不重复运行'), denied:t('panel.team.denied','未通过校验'), stopped:t('panel.team.stop','已停止'),
+      invalid:t('panel.team.invalid','计划配置无效'), unavailable:t('panel.team.off','研究服务未就绪'), credential:t('panel.team.credential','研究凭证不可用') }
+    const pilots = { absent:t('panel.team.noPilot','未登记'), running:t('panel.team.cycle','轮次已开启'), registered:t('panel.team.idle','已登记，未开启轮次'), blocked:t('panel.team.block','需核对') }
+    const unknown = t('panel.team.unknown','未核实')
+    return h('section',{className:'lbw-box'},title,h('p',null,t('panel.team.scope','定时研究只运行一次，不会下单。模拟试点另行管理。')),
+      data.teamActivity.manualHost===false && h('p',{className:'lbt-muted'},t('panel.team.manual','当前不能手动启动团队协作。可以请对话中的 Agent 只读检查。')),
+      ...model.teams.map(row=>h('button',{key:row.pipeline,type:'button',className:'lbw-row',onClick:()=>onOpen('research',null,false,row.pipeline)},
+        mark('crews'),h('span',null,h('strong',null,name(data,row.pipeline)),
+          h('small',null,t('panel.team.timer','定时研究：'),labels[row.status] || unknown,row.slot!==null ? ' · '+new Date(row.slot).toLocaleString() : ''),
+          row.missing && h('small',null,t('panel.team.missing','尚未设置研究标的')),
+          data.mode==='paper' && h('small',null,t('panel.team.pilot','本地试点：'),pilots[row.pilot] || unknown)),t('panel.team.details','查看研究'),mark('next'))),
+      onDraft && group(b(t('panel.team.ask','请 Agent 检查团队（草稿）'),()=>ask(()=>onDraft({whenDraftExists:'keep',prompt:t('panel.team.prompt','请只读核对 lb_status、lb_observe 的 teams 和 watch，逐队说明研究是否在运行、模拟试点是否开启、还缺什么。不要切换模式、设置定时任务、重跑、授权或交易。')})))))
+  }
+  function Watch({ data, stale, onOpen, onRefresh }) {
+    const watch = data.simulationWatch
+    if (!watch || watch.mode !== data.mode || data.mode === 'live') return null
+    const old = stale || state.outdated(watch)
+    const issue = watch.invalid || watch.overdue || watch.unknown
+    const labels = {pre:t('panel.watch.pre','盘前'),open:t('panel.watch.open','盘中'),break:t('panel.watch.break','午休'),post:t('panel.watch.post','盘后'),closed:t('panel.watch.closed','休市')}
+    return h('details',{className:'lbw-tools'},
+      h('summary',null,t('panel.watch.title','查看只读检查记录'),old || issue ? t('panel.watch.attention',' · 需核对') : ''),
+      old ? group(t('panel.watch.old','检查记录已过期或不可用'),b(t('panel.action.refresh','刷新'),onRefresh)) :
+        h(React.Fragment,null,
+          h('p',null,t('panel.watch.at','最近检查：'),new Date(watch.at).toLocaleString()),
+          h('p',null,data.mode === 'paper' ? t('panel.watch.local','本地模拟挂单：') : t('panel.watch.broker','插件记录中待跟踪的订单（不代表长桥模拟账户全部订单）：'),watch.pending),
+          issue ? group(watch.unknown ? t('panel.watch.unknown','结果待核对：')+watch.unknown : null,
+            watch.overdue ? t('panel.watch.late','超时未更新：')+watch.overdue : null,
+            watch.invalid ? t('panel.watch.invalid','记录异常：')+watch.invalid : null,
+            b(t('panel.desk.check','核对订单'),()=>onOpen('orders'))) : null,
+          h('p',null,t('panel.watch.scope','按配置日历和市场当地时间，列出本次运行首次检查或时段变化。不是实时行情，不会自动交易。')),
+          watch.gapAt != null && h('p',null,t('panel.watch.gap','检查曾中断，记录可能不完整。')),
+          ...watch.transitions.slice(-8).reverse().map((x,i)=>h('div',{key:i},x.market,' · ',x.date,' ',x.time,' · ',labels[x.phase] || '—'))))
+  }
+  function Workbench(p) {
+    const { data, model, page, label, onOpen, onChat, onDraft, onBrief, select, stale } = p
+    const planning = !!p.goal
+    const plan = open => p.saveGoal(open ? (p.goal || {mode:data.mode}) : null)
+    const [error, fail] = React.useState(false)
+    const heading = React.useRef(null)
+    const desk = page === 'desk', inbox = page === 'inbox'
+    const hasWork = model.first || model.established
+    const ask = async action => { fail(false); try { await action() } catch { fail(true) } }
+    const start = () => { plan(true); select('desk') }
+    const link = (topic, text) => b(text || label(topic), () => onOpen(topic))
+    const chat = b(t('panel.home.chat','和 Agent 对话'), () => ask(onChat))
+    const task = (row,i) => h(Task, { key: [row.kind,row.ticket?.id,row.pipeline,row.requestId].join(':'), task: row, p, primary: i === 0 })
+    const guard = model.tasks.filter(x => x.kind === 'stale' || x.kind === 'unknown')
+    const trial = data.mode === 'paper' && data.paperTrialAvailable && !guard.length && !stale
+      ? h(PaperTrial,{request:p.operator.onPaperTrial,busy:p.operator.trialBusy,receipt:p.operator.trialReceipt,onDraft}) : null
+    const visible = inbox ? model.tasks : desk ? model.tasks.slice(0,Math.max(1,guard.length)) : guard
+    const locked = data.modeOptions?.some(x => x.mode === 'live' && !x.allowed && x.code === 'PAPER_ONLY') || data.teamPaperOperator
+    React.useEffect(() => { heading.current?.focus() }, [page])
+    return h('div', { className:'lbw-work' },
+      h('header', { className:'lbw-bar', 'data-live': data.mode === 'live' },
+        mark('account'), h('strong', null, p.modeName(data)), locked ? h('span',null, t('panel.desk.lock','实盘已锁定')) : null,
+        h('span',{ className:'lbw-spacer' }), !p.autoRefresh ? b(t('panel.home.resume','恢复自动刷新'),p.onResume) : null,
+        Number.isFinite(Date.parse(data.generatedAt)) ? h('time',{ dateTime:data.generatedAt }, t('panel.home.updated','上次更新 '), new Date(data.generatedAt).toLocaleTimeString()) : null,
+        b(mark('refresh'),p.onRefresh,false,{ 'aria-label': t('panel.action.refresh','刷新'),disabled:p.loading })),
+      h('div', { className:'lbw-content' },
+        h('div',{ className:'lbw-line' }, h('h1',{ ref:heading,tabIndex:-1 },sections()[page]),group(chat, desk && hasWork && !planning && !guard.length ? b(t('panel.desk.new','新建需求'),start) : null)),
+        error ? h('p',{role:'alert'},t('panel.home.failed','无法打开对话，请从侧边栏进入会话。')) : null,
+        guard.length || inbox ? visible.map(task) : null,
+        desk || page === 'assets' ? h(Stats,{p,model}) : null,
+        desk ? h(React.Fragment,null,
+          !guard.length ? visible.map(task) : null,
+          model.tasks.length > visible.length ? b(t('panel.desk.all','查看全部提醒') + ` (${model.tasks.length})`, () => select('inbox')) : null,
+          !model.tasks.length && model.first && !planning ? task(model.first,0) : null,
+          !guard.length && (planning || !hasWork) && h('div',null,h(GoalPlanner,{mode:data.mode,readOnly:data.brokerPaperReadOnly,onDraft,onChat:()=>ask(onChat),onCancel:hasWork ? ()=>plan(false):null,draft:p.goal,save:p.saveGoal})),
+          hasWork && !model.first && !planning ? h('section',{className:'lbw-task'},h('div',null,h('h2',null,t('panel.desk.daily','查看投资近况')),h('p',null,t('panel.desk.dailyHint','先核对持仓和订单。需要新的分析时，可随时新建需求。'))), b(t('panel.desk.assets','我的投资'),()=>select('assets'),true)) : null,
+          data.mode === 'paper' && !planning && !guard.length ? b(t('panel.period.open','查看今日与本周复盘'), () => select('assets')) : null,
+          hasWork ? h(Activity,{p,model}) : null) : null,
+        page === 'assets' ? h(React.Fragment,null,h(PeriodReport,{data,stale}),trial,h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.account','资金与持仓')),group(link('account',t('panel.desk.positions','查看持仓和盈亏')),link('orders'),link('proposals'),link('pipelines'))),h(Activity,{p,model})) : null,
+        page === 'agent' ? h(React.Fragment,null,
+          h(Teams,{p,ask}),
+          h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.control','权限与人工接管')),
+            h('p',null,data.mode === 'paper' ? t('panel.desk.local','本地模拟只写本地账本。暂停任务不会撤销已有订单。') : data.mode === 'broker-paper' && data.brokerPaperReadOnly ? t('panel.home.readhint','可以帮你查账户和订单，不能下单或撤单。') : t('panel.desk.scope','仅在已有权限内操作。撤销授权不会取消已提交的订单。')),
+            group(data.mode === 'paper' ? link('pilots',t('panel.desk.pause','查看或暂停模拟任务')) : null, data.agentPaperPairingAvailable ? link('pairing',t('panel.desk.revoke','查看或撤销授权')) : null,link('orders'),link('diagnostics'))),
+          trial,
+          h(Watch,{data,stale,onOpen,onRefresh:p.onRefresh}),h(Activity,{p,model}),h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.assist','分析与研究')),
+            h('p',null,t('panel.home.draftHint','检查请求只生成草稿，由你发送。已有草稿会保留。')),
+            group(!guard.length && b(t('panel.desk.new','新建需求'),start),onBrief ? b(t('panel.home.brief','请 Agent 检查账户'),()=>ask(onBrief)) : null,link('research'),link('crews'),link('knowledge')))) : null,
+        inbox ? h(React.Fragment,null,!model.tasks.length ? h('p',null,data.mode==='live' ? t('panel.desk.none','当前快照没有提醒。') : t('panel.desk.clear','当前快照没有提醒。授权申请和研究草稿请在下方单独读取。')) : null,
+          h(ReviewInbox,{p}),group(link('proposals'),link('orders'),link('research'),link('knowledge'),data.agentPaperPairingAvailable ? link('pairing') : null)) : null,
+        h('details',{className:'lbw-tools'},h('summary',null,t('panel.desk.tools','高级工具')),group(link('pipelines'),link('crews'),link('knowledge'),link('diagnostics'),link('more',t('panel.home.advanced','高级面板'))))))
+  }
+  return { Frame, Workbench, ...state }
 })
 
     // ===== ui/pages/WorkspacePage.js =====================================
@@ -4387,12 +5819,13 @@ define('pages/WorkspacePage', [
   'components/PilotDraftForm',
   'components/BrokerPaperOperator',
   'components/TeamCollaboration',
+  'components/ResearchDrafts',
   'pages/CrewsManage',
   'views/overview/positions',
   'views/overview/orders',
   'views/overview/tickets',
   'components/KnowledgeWorkspace',
-], (locale, constants, primitives, draftForm, brokerOperator, teamCollab, crews, positions, orders, tickets, knowledge) => {
+], (locale, constants, primitives, draftForm, brokerOperator, teamCollab, research, crews, positions, orders, tickets, knowledge) => {
   const { t } = locale
   const { TEAM_DRAFT_SAVE, canDraftPilot, canOperateBrokerPaper } = constants
   const { Badge } = primitives
@@ -4410,10 +5843,17 @@ define('pages/WorkspacePage', [
     live: ['实盘', '持仓和委托来自真实账户。', 'danger'],
   }
 
-  function TeamWorkspace({ data, pilot, collaboration, teams, options, selectedPipeline }) {
+  function TeamWorkspace({ topic, data, pilot, collaboration, teams, options, selectedPipeline, researchDrafts }) {
     const { busy, onSelectPipeline, onTeamReport, teamDraftReport } = pilot
     if (!options.size) return null
-    const canDraft = canDraftPilot(data)
+    if (topic === 'pairing') return h('section', { className: 'lbt-pilot-card' },
+      h('label', { className: 'lbt-field' }, t('panel.operator.plan', '选择要管理授权的计划'),
+        h('select', { className: 'lbt-sel', value: selectedPipeline, disabled: busy, onChange: event => onSelectPipeline(event.target.value) },
+          !selectedPipeline ? h('option', { value: '', disabled: true }, t('panel.operator.choose', '请选择计划')) : null,
+          ...[...options].map(([id, name]) => h('option', { key:id, value:id }, [name, id].filter(Boolean).join(' · '))))),
+      h('p', { className: 'lbt-muted' }, t('panel.operator.scope', '每次只管理一个计划。选好后读取申请；切换计划可分别授权或撤销。')))
+    const canDraft = (!topic || topic === 'pilots') && canDraftPilot(data)
+    const researchPipelines = ['paper', 'broker-paper'].includes(data.mode) ? data.researchDraftPipelines || [] : []
     const visibleTeams = selectedPipeline ? teams.filter(({ pipeline }) => pipeline.id === selectedPipeline) : teams
     const team = selectedPipeline ? visibleTeams[0] : null
     const existingPilot = canDraft && selectedPipeline ? data.teamPilots?.find(row => row.pipeline === selectedPipeline) : null
@@ -4425,19 +5865,23 @@ define('pages/WorkspacePage', [
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h3', null, '团队工作区'), h('p', null, data.mode === 'paper'
           ? '仅筛选团队与试点，账户持仓、委托和票据不受影响。'
-          : '仅查看团队信息；团队在此模式下不交易。')),
+          : researchPipelines.length ? '可查看团队信息和处理研究草稿；团队在此模式下不交易。' : '仅查看团队信息；团队在此模式下不交易。')),
         h('label', { className: 'lbt-inline-form' },
           h('span', { className: 'lbt-field-label' }, '当前管线'),
-          h('select', { className: 'lbt-sel', value: selectedPipeline, disabled: busy, onChange: event => onSelectPipeline(event.target.value) },
+          h('select', { className: 'lbt-sel', value: selectedPipeline, disabled: busy || pilot.reviewingResearch || !!pilot.focusedId, onChange: event => onSelectPipeline(event.target.value) },
             options.size > 1 ? h('option', { value: '' }, '全部团队管线') : null,
             ...[...options].map(([id, name]) => h('option', { key: id, value: id }, [id, name].filter(Boolean).join(' ')))))),
       visibleTeams.length ? h('ul', { className: 'lbt-attention' },
         ...visibleTeams.map(({ crew, pipeline }) => h('li', { className: 'lbt-attention-item', key: crew.id },
           h('strong', null, crew.name || pipeline.name || crew.id), `${pipeline.id} · 团队${crew.enabled === false ? '已关闭' : '已启用'}`))) : null,
-      selectedPipeline ? h(TeamCollaboration, {
+      topic && topic !== 'research' ? null : selectedPipeline ? h(TeamCollaboration, {
         ...collaboration, key: `${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline,
         collaboration: Object.hasOwn(data.teamCollaboration || {}, selectedPipeline) ? data.teamCollaboration[selectedPipeline] : undefined,
-      }) : h('p', { className: 'lbt-muted lbt-pilot-error' }, '选择一条团队管线，查看只读协作。'),
+      }) : h('p', { className: 'lbt-muted lbt-pilot-error' }, researchPipelines.length
+        ? t('panel.research.historySelect', '选择一项计划查看团队协作。即使没有待审草稿，也可查看该计划下的研究复盘。') : '选择一条团队管线，查看只读协作。'),
+      (!topic || topic === 'research') && researchDrafts && researchPipelines.includes(selectedPipeline) ? h(research.ResearchDrafts, {
+        ...researchDrafts, key: `research:${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline, mode: data.mode,
+      }) : null,
       report?.error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, report.error) : null,
       saved && existingPilot?.status !== 'active' ? h('p', { className: 'lbt-operator-receipt', role: 'status' }, '已保存配置，未激活。请在本页单独人工激活试点。') : null,
       !saved && draft?.status === 'ready' && draft.draft ? h(PilotDraftForm, { key: draft.pipeline, row: draft, busy, report, onTeamReport }) : null,
@@ -4462,22 +5906,29 @@ define('pages/WorkspacePage', [
       `申请 ${id.slice(0, 8)} · ${expiresAt > clock ? `剩余 ${Math.ceil((expiresAt - clock) / 1000)} 秒` : '已过期，请重新发起'}`)
   }
 
-  function AgentPairing({ pipeline, onAction }) {
+  function AgentPairing({ pipeline, onAction, blocked }) {
+    const [grants, setGrants] = React.useState(null)
+    const rights = { inspect: '查询', evidence: '登记证据', manage: '申请管理', propose: '创建建议', trade: '申请逐笔授权', knowledge: '知识库', 'paper-direct': '免逐笔确认：模拟提交、改价、撤单和停用管理' }
     const [rows, setRows] = React.useState([])
     const [requests, setRequests] = React.useState([])
     const [management, setManagement] = React.useState([])
+    const [direct, setDirect] = React.useState(null)
+    const action = (onClick, text, kind = '') => h('button', { type: 'button', className: 'lbh-button ' + kind, disabled: busy, onClick }, text)
     async function manage(row) {
       setBusy(true)
       setMessage('')
       try {
         if (row) {
+          setGrants(null)
           await onAction('agent-paper-management-apply', { pipeline, requestId: row.id, operation: row.action, confirm: 'APPLY_AGENT_PAPER_MANAGEMENT' })
           setManagement([])
           setRequests([])
           setMessage('已应用管理操作；原 Agent 授权已失效。')
         } else {
           const { pending } = await onAction('agent-paper-management-list', { pipeline })
-          setManagement((pending || []).filter(item => item.pipelineId === pipeline && ['pause-pipeline', 'close-team'].includes(item.action)))
+          const list = (pending || []).filter(item => item.pipelineId === pipeline && ['pause-pipeline', 'close-team'].includes(item.action))
+          setManagement(list)
+          if (!list.length) setMessage('暂无待确认的管理申请。')
         }
       } catch { setMessage('管理申请未获确认，请重新读取。') }
       finally { setBusy(false) }
@@ -4498,6 +5949,9 @@ define('pages/WorkspacePage', [
     const [message, setMessage] = React.useState('')
     const [busy, setBusy] = React.useState(false)
     const run = async (row, permission = 'inspect') => {
+      if (blocked && permission === 'direct') return
+      setGrants(null)
+      setDirect(null)
       setBusy(true)
       setMessage('')
       try {
@@ -4508,9 +5962,11 @@ define('pages/WorkspacePage', [
           }
           await onAction('agent-paper-pairing-bind', { requestId: row.id, pipeline, confirm: { inspect: 'BIND_AGENT_BROKER_PAPER', evidence: 'BIND_AGENT_PAPER_EVIDENCE', knowledge: 'BIND_AGENT_PAPER_KNOWLEDGE', manage: 'BIND_AGENT_PAPER_MANAGE', propose: 'BIND_AGENT_PAPER_PROPOSE', trade: 'BIND_AGENT_PAPER_TRADE_REQUEST', direct: 'BIND_AGENT_PAPER_DIRECT' }[permission] })
           setRows(current => current.filter(item => item.id !== row.id))
-          setMessage({ inspect: '已授权查询。', evidence: '已授权查询和证据登记。', knowledge: '已授权知识查询、候选卡及只读试跑；不含发布。', propose: '已授权查询和创建待审核提案，不含审核或提交。', trade: '可申请逐笔代提交，尚未授予任何订单提交权限。', direct: '已授予当前管线模拟盘直授权；未执行任何委托。' }[permission])
+          setMessage({ inspect: '已授权查询。', evidence: '已授权查询和证据登记。', knowledge: '已授权知识查询、候选卡及只读试跑；不含发布。', manage: '已允许申请停用管线或关闭团队，执行前仍需你确认。', propose: '已授权查询和创建待审核提案，不含审核或提交。', trade: '可申请逐笔代提交，尚未授予任何订单提交权限。', direct: '已授予当前管线模拟盘直授权；未执行任何委托。' }[permission])
         } else {
-          const { pending } = await onAction('agent-paper-pairing-list')
+          const result = await onAction('agent-paper-pairing-list', { pipeline })
+          const { pending } = result
+          if (result.pipeline === pipeline && Array.isArray(result.grants)) setGrants(result.grants)
           const current = (pending || []).filter(item => item.expiresAt > Date.now())
           setRows(current)
           setMessage(current.length ? `找到 ${current.length} 条待确认申请。` : '暂无有效配对申请。申请两分钟后过期；请让 Agent 重新发起，再点击读取。')
@@ -4519,45 +5975,61 @@ define('pages/WorkspacePage', [
         setMessage('无法读取或确认配对；请检查模拟盘模式及申请有效期。')
       } finally { setBusy(false) }
     }
-    return h('section', { className: 'lbt-pilot-card' },
+    return h('section', { className: 'lbt-pilot-card lbh-pair' },
       h('h3', null, 'Agent 模拟盘配对'),
-      h('p', null, `当前管线 ${pipeline}。核对 Agent ID 后选择权限；仅「模拟盘直授权」允许在此管线内免逐笔确认地操作模拟委托；不包含实盘权限。`),
-      h('button', { type: 'button', disabled: busy, onClick: () => run() }, '读取待确认申请'),
+      h('p', null, `当前计划 ${pipeline}。请核对 Agent 身份。只想了解账户时，选「仅授权查询」即可。`),
+      h('button', { type: 'button', className: 'lbh-button', disabled: busy, onClick: () => run() }, '读取待确认申请'),
+      h('p',null,grants === null ? t('panel.desk.grantsHint','读取申请时也会核对当前计划的授权。') : grants.length ? t('panel.desk.grants','上次读取的 Agent 授权') : t('panel.desk.noGrants','读取时没有有效绑定。')),
+      ...(grants || []).map((g,i)=>h('p',{key:i,className:g.permissions.includes('paper-direct')?'lbt-banner lbt-warn':''},h('strong',null,g.agentId),' · ',g.permissions.map(k=>rights[k]||k).join(' / '),g.expiresAt ? ' · '+new Date(g.expiresAt).toLocaleString() : ' · 未设到期时间')),
       ...rows.map(row => h('article', { key: row.id, className: 'lbt-pilot-card' },
         h('p', null, h('strong', null, 'Agent '), h('code', null, row.agentId)),
         h(PairingCountdown, { id: row.id, expiresAt: row.expiresAt }),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row) }, '仅授权查询'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'evidence') }, '授权查询和证据登记'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'knowledge') }, '授权知识库（不含发布和撤回）'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'manage') }, '允许申请停用管线或关闭团队'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'propose') }, '授权查询和创建待审核提案'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'trade') }, '允许申请逐笔代提交'),
-        h('button', { type: 'button', disabled: busy, onClick: () => run(row, 'direct') }, '授予此管线模拟盘直授权（免逐笔确认）'))),
-      h('button', { type: 'button', disabled: busy, onClick: async () => {
-        setBusy(true)
-        setMessage('')
-        try { setRequests((await onAction('agent-paper-request-list')).pending.filter(row => row.pipelineId === pipeline && ['submit', 'cancel', 'replace'].includes(row.operation))) }
-        catch { setMessage('无法读取模拟委托申请。') }
-        finally { setBusy(false) }
-      } }, '读取逐笔操作申请'),
-      h('button', { type: 'button', disabled: busy, onClick: () => manage() }, '读取管线管理申请'),
-      ...management.map(row => h('div', { key: row.id }, h('code', null, row.agentId), ' ',
-        h('button', { type: 'button', disabled: busy, onClick: () => manage(row) },
-          row.action === 'pause-pipeline' ? `确认停用管线 ${pipeline}` : `确认关闭 ${pipeline} 的团队`))),
-      ...requests.map(row => h('div', { key: row.id },
-        h('p', null, `${row.agentId} · ${row.ticketId} · ${row.symbol} · ${row.side === 'buy' ? '买入' : '卖出'} ${row.quantity} 股 · ${row.operation === 'replace' ? `原限价 HKD ${row.oldPrice} → 新限价` : '限价'} HKD ${row.price} · 名义金额 HKD ${(row.quantity * row.price).toFixed(2)}`),
-        h('button', { type: 'button', disabled: busy, onClick: () => approve(row) }, row.operation === 'replace' ? '确认仅授权按上述价格修改这笔模拟单' : row.operation === 'cancel' ? '确认仅授权撤销这笔模拟单' : '确认仅授权提交这笔模拟单'))),
-      h('button', { type: 'button', disabled: busy, onClick: async () => {
+        action(() => run(row), '仅授权查询', 'lbh-primary'),
+        h('details', { onToggle: event => { if (!event.currentTarget.open && direct === row.id) setDirect(null) } },
+          h('summary', null, '其他模拟权限'),
+          action(() => run(row, 'evidence'), '授权查询和证据登记'),
+          action(() => run(row, 'knowledge'), '授权知识库（不含发布和撤回）'),
+          action(() => run(row, 'manage'), '允许申请停用管线或关闭团队'),
+          action(() => run(row, 'propose'), '授权查询和创建待审核提案'),
+          action(() => run(row, 'trade'), '允许申请逐笔代提交'),
+          blocked ? null : direct === row.id ? h('div', { className: 'lbh-important lbh-notice' },
+            h('span', null, `允许 Agent ${row.agentId} 在 ${pipeline} 查询、登记证据、创建提案，直接提交、改价和撤销模拟订单，还能停用计划或关闭团队？授权期间不再逐笔询问你。不含实盘权限。`),
+            action(() => setDirect(null), '取消'), action(() => run(row, 'direct'), '确认免逐笔授权', 'lbh-danger'))
+            : action(() => setDirect(row.id), '设置免逐笔确认…', 'lbh-danger')))),
+      h('button', { type: 'button', className: 'lbh-button', disabled: busy, onClick: async () => {
         setBusy(true)
         setMessage('')
         try {
+          const list = (await onAction('agent-paper-request-list')).pending.filter(row => row.pipelineId === pipeline && ['submit', 'cancel', 'replace'].includes(row.operation))
+          setRequests(list)
+          if (!list.length) setMessage('暂无待确认的逐笔操作申请。')
+        }
+        catch { setMessage('无法读取模拟委托申请。') }
+        finally { setBusy(false) }
+      } }, '读取逐笔操作申请'),
+      h('button', { type: 'button', className: 'lbh-button', disabled: busy, onClick: () => manage() }, '读取管线管理申请'),
+      ...management.map(row => h('div', { key: row.id }, h('code', null, row.agentId), ' ',
+        h('button', { type: 'button', className: 'lbh-button', disabled: busy, onClick: () => manage(row) },
+          row.action === 'pause-pipeline' ? `确认停用管线 ${pipeline}` : `确认关闭 ${pipeline} 的团队`))),
+      ...requests.map(row => h('div', { key: row.id },
+        h('p', null, `${row.agentId} · ${row.ticketId} · ${row.symbol} · ${row.side === 'buy' ? '买入' : '卖出'} ${row.quantity} 股 · ${row.operation === 'replace' ? `原限价 HKD ${row.oldPrice} → 新限价` : '限价'} HKD ${row.price} · 名义金额 HKD ${(row.quantity * row.price).toFixed(2)}`),
+        h('button', { type: 'button', className: 'lbh-button', disabled: busy || blocked, onClick: () => approve(row) }, row.operation === 'replace' ? '确认仅授权按上述价格修改这笔模拟单' : row.operation === 'cancel' ? '确认仅授权撤销这笔模拟单' : '确认仅授权提交这笔模拟单'))),
+      h('button', { type: 'button', className: 'lbh-button lbh-danger', disabled: busy, onClick: async () => {
+        if (!window.confirm(`${pipeline} · ${t('panel.operator.revoke', '撤销此计划全部 Agent 的绑定和未执行授权？已发出的委托不会撤单。')}`)) return
+        setBusy(true)
+        setMessage('')
+        try {
+          setGrants(null)
           await onAction('agent-paper-pairing-revoke', { pipeline, confirm: 'REVOKE_AGENT_PAPER_PIPELINE' })
           setRequests([])
+          setDirect(null)
+          setRows([])
+          setManagement([])
           setMessage('已撤销此管线的 Agent 绑定和未执行授权；已发出的委托不受影响。')
         } catch { setMessage('撤权未获确认，请重新核对管线。') }
         finally { setBusy(false) }
       } }, '撤销此管线的全部 Agent 授权'),
-      message ? h('p', { role: 'status' }, message) : null)
+      h('div', { role: 'status', className: 'lbt-muted' }, busy ? t('panel.operator.busy', '处理中，请勿重复操作…') : message))
   }
 
   function PaperReadonlyProbe({ pipeline, onProbe }) {
@@ -4577,8 +6049,25 @@ define('pages/WorkspacePage', [
       status ? h('span', { role:'status' },status) : null)
   }
 
+  function Decision({ p }) {
+    const row = p.focusedTicket
+    const amount = row?.cost
+    const direction = row?.side === 'Buy' ? t('panel.desk.buy','买入') : row?.side === 'Sell' ? t('panel.desk.sell','卖出') : '—'
+    return h('section', {className:'lbw-box lbw-decision'},
+      h('small', null, t('panel.desk.located','当前仅处理指定建议：'), p.focusedId),
+      row ? h('h2',null,direction,' · ',row.symbol,' × ',row.quantity) : null,
+      amount ? h('strong',null,t('panel.desk.cost','按限价估算金额（不含费用）'), ' · ',amount.value.toLocaleString(undefined,{maximumFractionDigits:3}),' ',amount.currency) : null,
+      h('p',{role:'status'},!row ? t('panel.desk.gone','该建议已处理、已过期或不可用。请核对订单。') : row.status === 'approved' ? t('panel.desk.approvedHint','审核记录不代表已经成交。请先核对订单和授权。') : t('panel.desk.reviewHint','先核对方向、数量和风险。审核通过不等于提交订单。')),
+      row ? h('p',null,amount ? t('panel.desk.priceRisk','限价单可能只成交一部分或无法成交。若不清楚风险，请先讨论，不要执行。') : t('panel.desk.noPrice','当前没有可核对的金额估算。请先确认价格和风险。')) : null,
+      h('div',{className:'lbw-actions'},
+        row && p.onAdjust ? h('button',{type:'button',className:'lbw-btn',onClick:p.onAdjust},t('panel.operator.adjust','请 Agent 调整（草稿）')) : null,
+        h('button',{type:'button',className:'lbw-btn',onClick:p.onOrders},t('panel.desk.check','核对订单')),
+        row ? h('button',{type:'button',className:'lbw-btn',onClick:p.onLater},t('panel.desk.later','稍后处理')) : null))
+  }
+
   function WorkspacePage({ p, pilot, collaboration, orderError }) {
-    const { data } = p
+    const { data, topic } = p
+    const show = (...names) => !topic || names.includes(topic)
     const [label, hint, tone] = Object.hasOwn(accounts, data.mode) ? accounts[data.mode] : ['模式未知', '请刷新后确认账户模式。', 'warn']
     const accountHint = data.mode === 'live'
       ? `${hint}${data.channels.credentials ? '撤销券商委托会影响真实订单。' : '凭证未就绪，当前仅供查看。'}`
@@ -4589,43 +6078,169 @@ define('pages/WorkspacePage', [
     for (const id of [...(data.paperReadonlyProbePipelines || []), ...(data.localPaperOperatorPipelines || []).map(row => row.id)]) {
       if (!options.has(id)) options.set(id, data.pipelines?.find(item => item.id === id)?.name)
     }
+    for (const id of data.researchDraftPipelines || []) if (!options.has(id)) options.set(id, null)
+    for (const row of data.brokerPaperPipelines || []) if (!options.has(row.id)) options.set(row.id, row.name)
+    if (topic === 'pairing' || topic === 'research') {
+      const allowed = topic === 'pairing' ? (data.brokerPaperPipelines || []).map(row => row.id) : [...(data.researchDraftPipelines || []), ...Object.keys(data.teamCollaboration || {})]
+      for (const id of options.keys()) if (!allowed.includes(id)) options.delete(id)
+      for (const id of allowed) if (!options.has(id)) options.set(id,null)
+    }
     // Keep existing local pilot diagnostics accessible even if their crew or pipeline is gone.
-    if (data.mode === 'paper') {
+    if (data.mode === 'paper' && show('pilots')) {
       for (const row of data.teamPilots || []) {
         if (!options.has(row.pipeline)) options.set(row.pipeline, data.pipelines?.find(item => item.id === row.pipeline)?.name)
       }
     }
     const selectedPipeline = options.has(pilot.selectedPipeline) ? pilot.selectedPipeline
       : options.size === 1 ? options.keys().next().value : ''
+    const operator = { focusedId: p.focusedId, blocked: !!p.blocked, selectedPipeline: pilot.selectedPipeline || selectedPipeline, onAdjust: p.focusedId ? null : p.onAdjust }
     return h('div', { className: 'lbt-workspace' },
-      h('header', { className: 'lbt-pilot-head lbt-pilot-hero' },
-        h('div', null, h('h2', null, t('panel.view.workspace', '工作区')), h('p', null, accountHint)),
-        h(Badge, { tone }, label)),
-      data.mode !== 'live' ? h('nav', { className:'lbt-pilot-head', 'aria-label':'模拟操作入口' },
-        ...[['pipelines','管线管理'],['crews','团队管理'],['knowledge','共享知识'],['settings','连接与设置']].map(([view,title]) =>
-          h('button', { key:view, type:'button', onClick:() => p.onOpenOperationsView(view) },title))) : null,
-      data.mode === 'paper' && data.localPaperOperator === true ? h(BrokerPaperOperator, {
+      p.focusedId ? h(Decision,{p}) : null,
+      show('pairing', 'proposals') && p.blocked && (!p.focusedId || p.focusedTicket) ? h('p', { className:'lbt-banner lbt-warn', role:'status' },
+        t('panel.operator.block', '数据已过期或委托结果待核对。请刷新并检查委托，暂不能新下单或授予直接下单权限。')) : null,
+      topic === 'proposals' && !canOperateBrokerPaper(data) && !(data.mode === 'paper' && data.localPaperOperator === true)
+        ? h('p', { className:'lbt-muted', role:'status' }, t('panel.operator.read', '当前只能查看票据。人工提案和执行仅对已开放操作的模拟账户可用。')) : null,
+      topic && ['pairing', 'research', 'pilots'].includes(topic) && (!options.size || (topic === 'pairing' && !data.agentPaperPairingAvailable) || (topic === 'pilots' && data.mode !== 'paper'))
+        ? h('p', { role: 'status' }, t('panel.home.unavailable', '当前账户未开放此功能。')) : null,
+      !topic ? h('header', { className: 'lbt-pilot-head lbt-pilot-hero' },
+        h('div', null, h('h2', null, t('panel.advanced.activity', '账户动态')), h('p', null, accountHint)),
+        h(Badge, { tone }, label)) : null,
+      orderError ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, orderError) : null,
+      !topic && data.reconcile?.unknown ? h('p', { className: 'lbt-banner lbt-warn', role: 'status' }, data.reconcile.label || t('panel.advanced.unknown', '有订单结果尚未确认，请先核对，不要重复提交。')) : null,
+      show('proposals') && data.mode === 'paper' && data.localPaperOperator === true ? h(BrokerPaperOperator, { ...operator,
         key:'local-paper', local:true, pipelines:data.localPaperOperatorPipelines, tickets:data.localPaperOperatorTickets,
         busy:p.brokerPaperBusy, onAction:p.onBrokerPaperAction,
       }) : null,
-      canOperateBrokerPaper(data) ? h(BrokerPaperOperator, {
+      show('proposals') && canOperateBrokerPaper(data) ? h(BrokerPaperOperator, { ...operator,
         pipelines: data.brokerPaperPipelines, tickets: data.brokerPaperOperatorTickets,
         busy: p.brokerPaperBusy, onAction: p.onBrokerPaperAction,
       }) : null,
-      h(TeamWorkspace, { data, pilot, collaboration, teams, options, selectedPipeline }),
-      data.paperReadonlyProbePipelines?.includes(selectedPipeline)
+      !p.focusedId && topic === 'pilots' && data.mode === 'paper' && data.teamPilots?.some(row => row.status === 'active')
+        ? h('p', { className:'lbt-muted' }, t('panel.operator.pause', '需要人工接管？选择对应计划，在下方试点卡片中暂停试点，再核对已有委托。')) : null,
+      (!p.focusedId && show('research', 'pilots')) || (topic === 'pairing' && data.agentPaperPairingAvailable) ? h(TeamWorkspace, { topic, data, pilot, collaboration, teams, options, selectedPipeline,
+        researchDrafts: { disabled: p.researchDraftsDisabled, onAction: p.onResearchDraftAction,
+          receipt: p.researchReceipt?.pipeline === selectedPipeline ? p.researchReceipt : null },
+      }) : null,
+      show('account') && data.paperReadonlyProbePipelines?.includes(selectedPipeline)
         ? h(PaperReadonlyProbe, { key: `${data.mode}:${selectedPipeline}`, pipeline:selectedPipeline, onProbe:p.onPaperReadonlyProbe }) : null,
-      data.mode === 'broker-paper' && data.agentPaperPairingAvailable === true &&
+      show('pairing') && data.mode === 'broker-paper' && data.agentPaperPairingAvailable === true &&
         data.brokerPaperPipelines?.some(row => row.id === selectedPipeline)
-        ? h(AgentPairing, { key: selectedPipeline, pipeline: selectedPipeline, onAction: p.onAgentPaperPairing }) : null,
-      orderError ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, orderError) : null,
-      h('div', { className: 'lbt-columns lbt-columns-even' }, h(OrdersCard, { p }), h(PositionsCard, { p })),
-      data.mode === 'paper' ? h(LocalPilotWorkspace, { ...pilot, data, selectedPipeline }) : null,
-      h(TicketsCard, { p }))
+        ? h(AgentPairing, { blocked: !!p.blocked, key: selectedPipeline, pipeline: selectedPipeline, onAction: p.onAgentPaperPairing }) : null,
+      topic === 'orders' ? h(OrdersCard, { p }) : topic === 'account' ? h(PositionsCard, { p }) : !topic
+        ? h('div', { className: 'lba-group' }, h(OrdersCard, { p }), h(PositionsCard, { p })) : null,
+      show('pilots') && data.mode === 'paper' ? h(LocalPilotWorkspace, { ...pilot, data, selectedPipeline, focusedId:p.focusedId }) : null,
+      show('proposals') ? (p.focusedId && data.mode !== 'live' ? h('details',{className:'lbw-tools'},h('summary',null,t('panel.desk.details','查看原始记录')),h(TicketsCard,{p})) : h(TicketsCard, { p })) : null)
   }
 
   return { WorkspacePage }
 })
+
+    // ===== ui/styles/advanced.js =========================================
+// Advanced views share the Home canvas, Settings disclosures and the same controls.
+define('styles/advanced', [], () => ({ css: `
+.lba { --lbt-mute: var(--lbt-sub); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.lba :is(.lbt-viewbody,.lbt-overview,.lbt-manage,.lbt-workspace,.lba-header,.lba-group,.lbt-knowledge,.lbt-card-body) { min-width: 0; }
+.lba :is(.lba-header,.lba-group,.lbt-knowledge,.lbt-workspace) { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+.lba .lba-header { gap: 6px; }
+.lba-header h1:focus { outline: none; }
+.lba-line,.lba-create,.lba-context { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.lba-line > div:first-child, .lba-context .lbt-envline { flex: 1 1 250px; min-width: 0; }
+.lba-line h2,.lba-group > h2,.lba .lbt-pilot-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.lba-line p,.lba-context .lbt-envline,.lba .lbt-knowledge form > p { font-size: 13px; color: var(--lbt-sub); margin: 3px 0 0; line-height: 1.55; }
+.lba-context .lbt-envline { margin: 0; }
+.lba-switch > summary,.lba-secret > summary { cursor: pointer; font-weight: 500; font-size: 13px; padding: 6px 4px; border-radius: 5px; }
+.lba-switch[open] { flex: 1 0 100%; min-width: 0; }
+.lba-switch .lbt-segmented { gap: 4px; flex-wrap: wrap; padding: 4px; border-radius: 6px; border-color: var(--lbx-line); }
+.lba-switch .lbt-seg { min-height: 34px; font-size: 13px; padding-inline: 10px; }
+.lba .lbt-viewtabs { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); align-items: stretch; gap: 4px; padding: 0; }
+.lba .lbt-viewtab { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 10px 4px; font-size: 14px; line-height: 1.4; min-width: 0; }
+.lba .lbt-viewtab svg { flex: none; width: 17px; height: 17px; }
+.lba .lbt-viewtab-on svg { color: var(--lbt-brand); }
+.lba .lbt-viewtab-on { background: var(--lbx-accent); }
+.lba .lbt-viewtab-on::after { bottom: 1px; width: 26px; margin-inline: auto; }
+.lba .lbt-viewtab:focus-visible,.lba summary:focus-visible { outline: 2px solid var(--lbt-text); outline-offset: 1px; }
+.lba .lbt-overview { gap: 18px; }
+.lba-snapshot { display: grid; gap: 14px; padding: clamp(14px,3cqi,24px); grid-template-columns: minmax(0,1fr); }
+.lba-snapshot .lbt-summary { grid-template-columns: repeat(4,minmax(0,1fr)); gap: 16px; }
+.lba-snapshot .lbt-stat { background: none; border: none; border-radius: 0; padding: 0; }
+.lba-snapshot .lbt-stat-label { font-size: 13px; }
+.lba-snapshot .lbt-stat-value { font-size: 18px; line-height: 1.35; }
+.lba-snapshot .lbt-stat-hint,.lba .lbt-mono { font-size: 12px; }
+.lba-snapshot .lbt-meter { flex: none; }
+.lba-snapshot .lba-line { border-top: 1px solid var(--lbx-line); padding-top: 14px; }
+.lba .lbt-attention { gap: 6px 14px; }
+.lba .lbt-attention-item { border: none; padding: 4px 0; flex-wrap: wrap; border-radius: 0; font-size: 13px; background: transparent; }
+.lba .lbt-attention-value { font-size: 15px; }
+.lba .lbt-card,.lba .lbt-pilot-card,.lba .lbt-operator,.lba .lbt-knowledge > :is(section,div,form) { padding: clamp(14px,2.5cqi,20px); border: 1px solid var(--lbx-line); border-radius: 8px; background: var(--lbt-bg); box-shadow: 0 1px 2px color-mix(in srgb,var(--lbt-text) 5%,transparent); gap: 12px; }
+.lba .lbx-content > .lbt-card { padding: 0; border: none; box-shadow: none; }
+.lba .lbx-content > .lbt-card + .lbt-card { border-radius: 0; padding-top: 16px; border-top: 1px solid var(--lbx-line); }
+.lba :is(.lbt-card-head,.lbt-card-actions,.lbt-modal-head,.lbt-modal-head-actions,.lbt-weights,.lbt-detail-head) { flex-wrap: wrap; align-items: center; }
+.lba .lbt-card-title { display: grid; gap: 2px; }
+.lba .lbt-card-head h3,.lba .lbt-knowledge h3,.lba .lbt-pilot-head h3 { margin: 0; font-size: 15px; line-height: 1.5; border: 0; padding: 0; font-weight: 600; letter-spacing: normal; }
+.lba :is(.lbt-card-hint,.lbt-muted,.lbt-empty,.lbt-sm,.lbt-field,.lbt-table,.lbt-pilot-head p,.lbt-operator-ticket,.lbt-operator-receipt,.lbt-pilot-details summary,.lbt-collab,.lbt-kv,.lbt-lines,.lbt-details summary) { font-size: 13px; }
+.lba .lbt-card-body > :first-child { margin-top: 0; }
+.lba .lbt-card-body > :last-child { margin-bottom: 0; }
+.lba .lbt-table-wrap { max-width: 100%; border-radius: 6px; }
+.lba .lbt-table :is(th,td) { padding: 10px; border-color: var(--lbx-line); }
+.lba .lbt-table th { white-space: nowrap; font-size: 12px; }
+.lba .lbt-table th.lbt-num { text-align: right; }
+.lba .lbt-table tr:last-child td { border-bottom: 0; }
+.lba .lbt-table tbody tr:hover td { background: var(--lbx-hover); }
+.lba .lbt-table-wrap:has(.lbt-tr-empty) { max-height: none; }
+.lba .lbt-table:has(.lbt-tr-empty) thead { display: none; }
+.lba .lbt-tr-empty td,.lba-empty { white-space: normal; padding: 16px; border-radius: 6px; margin: 0; text-align: center; color: var(--lbt-sub); background: var(--lbt-bg-sub); }
+.lba .lbt-pilot-hero { padding: 0; border: none; border-radius: 0; background: transparent; align-items: center; }
+.lba .lbt-badge { font-size: 12px; border-radius: 5px; padding: 3px 8px; white-space: normal; }
+.lba .lbt-knowledge { width: 100%; margin: 0; }
+.lba .lbt-knowledge-inbox h3 { margin-inline-end: auto; }
+.lba .lbt-knowledge-entry { border-radius: 6px; border-color: var(--lbx-line); }
+.lba .lbt-knowledge-entry:last-child { margin-bottom: 0; }
+.lba .lbt-operator-form { gap: 14px; margin-top: 8px; }
+.lba .lbt-row-actions { align-items: center; gap: 8px; }
+.lba-create { padding: 14px 18px; }
+.lba-create label { min-width: 0; flex: 1 1 200px; }
+.lba-create select { flex: 1 1 160px; }
+.lba-managed .lbx-manual { margin-inline: 18px; }
+.lba-managed .lbx-manual summary { font-weight: 500; font-size: 13px; }
+.lba-managed .lbt-mono { margin-inline-start: 10px; }
+.lba-managed .lbx-values dd { min-width: 0; }
+.lba-managed .lbt-row-actions { justify-content: flex-end; }
+.lba-managed .lbt-row-actions .lbt-muted { flex-basis: 100%; text-align: end; }
+.lba :is(.lbt-btn,.lbt-knowledge button) { max-width: 100%; font-size: 13px; font-weight: 500; line-height: 1.45; border-radius: 5px; padding: 6px 12px; min-height: 34px; }
+.lba :is(.lbt-input,.lbt-sel,.lbt-textarea,.lbt-knowledge textarea) { max-width: 100%; box-sizing: border-box; border-radius: 5px; border-bottom-color: var(--lbt-sub); min-height: 34px; font-size: 13px; }
+.lba :is(.lbt-input,.lbt-sel,.lbt-textarea,.lbt-knowledge textarea):focus-visible { border-bottom-color: var(--lbt-brand); box-shadow: inset 0 -1px var(--lbt-brand); }
+.lba .lbt-modal { padding: 14px; }
+.lba .lbt-modal-card { background: var(--dsw-alias-bg-overlay,var(--lbt-bg)); box-sizing: border-box; max-width: 100%; gap: 16px; padding: clamp(16px,4cqi,26px); border-radius: 8px; box-shadow: 0 12px 40px color-mix(in srgb,var(--lbt-text) 16%,transparent); }
+.lba .lbt-modal-card > * { flex-shrink: 0; }
+.lba .lbt-modal-head h3 { font-size: 18px; font-weight: 600; }
+.lba .lbt-modal-actions { border-top: 1px solid var(--lbx-line); padding-top: 16px; }
+.lba .lbt-icon-btn { min-width: 32px; min-height: 32px; }
+@supports (color: contrast-color(red)) {
+  .lba :is(.lbt-btn-primary,.lbt-knowledge button[type=submit]) { color: contrast-color(var(--lbt-brand)); background: var(--lbt-brand); }
+  .lba .lbt-btn-danger { color: contrast-color(var(--lbt-danger)); background: var(--lbt-danger); }
+  .lba :is(.lbt-btn-primary,.lbt-btn-danger,.lbt-knowledge button[type=submit]):hover:not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+}
+@container lbh (max-width: 740px) {
+  .lba .lbt-viewtabs { grid-template-columns: repeat(3,minmax(0,1fr)); border: none; }
+  .lba-snapshot .lbt-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .lba .lbt-columns { grid-template-columns: minmax(0,1fr); }
+  .lba-managed .lbt-row-actions { flex-basis: 100%; }
+  .lba .lbt-plist-row { flex-wrap: wrap; }
+  .lba .lbt-plist-main { flex-basis: 100%; }
+}
+@container lbh (max-width: 420px) {
+  .lba .lbt-viewtab { flex-direction: column; font-size: 13px; gap: 4px; }
+  .lba .lba-switch .lbt-seg { flex: 1 1 100%; }
+  .lba-managed .lbx-manual { margin-inline: 12px; }
+  .lba .lbt-form,.lba .lbt-grid,.lba .lbt-two { grid-template-columns: minmax(0,1fr); }
+  .lba .lbt-operator-form { grid-template-columns: minmax(0,1fr); }
+  .lba .lbt-modal-actions > button { flex: 1 1 auto; }
+}
+@container lbh (max-width: 320px) {
+  .lba-snapshot .lbt-summary { grid-template-columns: minmax(0,1fr); }
+  .lba .lbt-viewtabs { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+` }))
 
     // ===== ui/styles/base.js =============================================
 // styles/base — 变量、页面骨架、顶栏、横幅、标签页
@@ -4852,6 +6467,7 @@ define('styles/forms', [], () => ({ css: `
 .lbt-collab-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 158px), 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
 .lbt-collab-role { display: grid; align-content: start; gap: 5px; min-width: 0; padding: 9px 10px; border: 1px solid var(--lbt-border); border-radius: 9px; background: var(--lbt-bg-sub); }
 .lbt-collab-output { white-space: pre-wrap; }
+.lbt-research-drafts { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .lbt-collab-events ol { padding-inline-start: 20px; margin: 4px 0 0; }
 .lbt-pilots :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--lbt-brand); outline-offset: 2px; }
 .lbt-pilots .lbt-btn { min-height: 32px; font-size: 12px; }
@@ -4863,6 +6479,74 @@ define('styles/forms', [], () => ({ css: `
   .lbt-operator-form { grid-template-columns: minmax(0, 1fr); }
   .lbt-operator-submit .lbt-btn { width: 100%; }
 }
+` }))
+
+    // ===== ui/styles/home.js =============================================
+define('styles/home', [], () => ({ css: `
+.lbt-root.lbh-shell { container: lbh / inline-size; background: var(--dsw-alias-bg-base, var(--lbt-bg-sub)); }
+.lbh-shell .lbt-page, .lbh { font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
+.lbh { box-sizing: border-box; width: 100%; max-width: 860px; margin-inline: auto; padding: clamp(16px,5cqi,48px); display: grid; gap: 16px; line-height: 1.5; font-size: 14px; overflow-wrap: anywhere; }
+.lbh.lbh-detail { padding: 0; max-width: none; }
+.lbh > *, .lbh-copy, .lbh-metric { min-width: 0; }
+.lbh-head, .lbh-tools, .lbh-actions, .lbh-notice, .lbh h2, .lbh-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.lbh-head { gap: 12px; margin-block-end: 6px; }
+.lbh h1, .lbh-heading { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -.02em; }
+.lbh h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.lbh p { margin: 5px 0 0; color: var(--lbt-sub); }
+.lbh-mode { padding: 3px 9px; font-size: 12px; font-weight: 500; border-radius: 6px; background: color-mix(in srgb,var(--lbt-brand) 10%,var(--lbt-bg)); }
+.lbh-mode[data-live=true] { border: 1px solid var(--lbt-danger); font-weight: 700; background: color-mix(in srgb,var(--lbt-danger) 14%,var(--lbt-bg)); }
+.lbh-tools { margin-inline-start: auto; gap: 4px; }
+.lbh-card, .lbh-shell .lbt-topbar, .lbh-shell .lbt-card, .lbh-shell .lbt-pilot-card { border-radius: 8px; background: var(--lbt-bg); border: 1px solid var(--lbt-border); box-shadow: 0 2px 4px color-mix(in srgb,var(--lbt-text) 4%,transparent); }
+.lbh-account, .lbh-agent { padding: clamp(16px, 3.5cqi, 28px); }
+.lbh-agent { display: flex; gap: 18px; background: linear-gradient(116deg,color-mix(in srgb,var(--lbt-brand) 8%,var(--lbt-bg)),var(--lbt-bg) 80%); }
+.lbh-agent h2 { font-size: 21px; }
+.lbh-actions { margin-top: 20px; }
+.lbh-mark { display: grid; place-items: center; flex: 0 0 48px; height: 48px; border-radius: 12px; color: var(--lbt-brand); background: color-mix(in srgb,var(--lbt-brand) 12%,var(--lbt-bg)); }
+.lbh-mark svg { width: 28px; height: 28px; }
+.lbh-button, .lbh-shell .lbt-btn { border-radius: 5px; }
+.lbh-button { font: inherit; font-size: 14px; font-weight: 500; color: var(--lbt-text); cursor: pointer; max-width: 100%; min-height: 36px; padding: 6px 14px; border: 1px solid var(--lbt-border); border-bottom-color: color-mix(in srgb,var(--lbt-text) 20%,var(--lbt-border)); background: var(--lbt-bg); display: inline-flex; justify-content: center; align-items: center; gap: 6px; transition: background-color 120ms ease, transform 120ms ease; }
+.lbh-button svg { flex-shrink: 0; width: 17px; height: 17px; }
+.lbh-button.lbh-primary { background: color-mix(in srgb,var(--lbt-brand) 19%,var(--lbt-bg)); border-color: color-mix(in srgb,var(--lbt-brand) 55%,var(--lbt-border)); font-weight: 600; }
+.lbh-subtle, .lbh-back { background: transparent; border-color: transparent; padding-inline: 8px; }
+.lbh-back { align-self: flex-start; }
+.lbh-button:hover:not(:disabled) { background: color-mix(in srgb,var(--lbt-text) 7%,var(--lbt-bg)); }
+.lbh-primary:hover:not(:disabled) { background: color-mix(in srgb,var(--lbt-brand) 26%,var(--lbt-bg)); }
+@supports (color: contrast-color(red)) {
+  .lbh-button.lbh-primary { background: var(--lbt-brand); color: contrast-color(var(--lbt-brand)); border-color: transparent; }
+  .lbh-button.lbh-primary:hover:not(:disabled) { background: var(--lbt-brand); box-shadow: inset 0 0 0 1px currentColor; }
+}
+.lbh small { display: block; margin-top: 8px; color: var(--lbt-sub); font-size: 12px; }
+.lbh-pair { overflow-wrap: anywhere; }
+.lbh-pair summary { cursor: pointer; padding: 10px 0; }
+.lbh-pair .lbh-button { margin: 4px 8px 4px 0; white-space: normal; }
+.lbh-pair .lbh-danger { border-color: var(--lbt-danger); }
+.lbh-pair .lbh-danger:hover:not(:disabled) { background: color-mix(in srgb,var(--lbt-danger) 10%,var(--lbt-bg)); }
+.lbh-pair summary:focus-visible { outline: 2px solid var(--lbt-text); outline-offset: 2px; }
+.lbh-button:active:not(:disabled) { transform: scale(.98); }
+.lbh-button:disabled { opacity: .6; cursor: default; }
+.lbh-shell button:focus-visible { outline: 2px solid var(--lbt-text); outline-offset: 3px; }
+.lbh-account dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr)); gap: 20px; margin: 20px 0 0; }
+.lbh-metric dt, .lbh footer, .lbh-metric dd span { color: var(--lbt-sub); font-size: 13px; font-weight: 400; }
+.lbh-metric dd { margin: 4px 0 0; font-variant-numeric: tabular-nums; font-size: clamp(21px,4cqi,28px); font-weight: 600; }
+.lbh-metric dd span { display: inline-block; min-width: 3em; }
+.lbh footer { font-size: 12px; text-align: end; }
+.lbh-notice { padding: 12px 16px; }
+.lbh-notice + .lbh-notice { border-top: 1px solid var(--lbt-border); }
+.lbh-notice > span { flex: 1 1 12em; }
+.lbh-important { border-inline-start: 3px solid var(--lbt-warn); background: color-mix(in srgb,var(--lbt-warn) 9%,var(--lbt-bg)); border-radius: 6px; }
+.lbh-important > svg { color: var(--lbt-warn); }
+.lbh-request > svg { color: var(--lbt-brand); }
+@container lbh (max-width: 490px) {
+  .lbh { gap: 12px; }
+  .lbh-head { gap: 8px; }
+  .lbh h1 { font-size: 22px; }
+  .lbh-mark { display: none; }
+  .lbh-actions .lbh-button { flex: 1 1 auto; }
+  .lbh-notice > span { flex-basis: calc(100% - 32px); }
+  .lbh-notice { justify-content: flex-end; }
+}
+@media (prefers-reduced-motion: reduce) { .lbh-button { transition: none; } .lbh-button:active:not(:disabled) { transform: none; } }
+@media (forced-colors: active) { .lbh-shell button:focus-visible { outline-color: Highlight; } .lbh-button { border-color: ButtonText; } }
 ` }))
 
     // ===== ui/styles/knowledge.js ========================================
@@ -4900,6 +6584,130 @@ define('styles/knowledge', [], () => ({ css: `
 .lbt-knowledge-inbox { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 ` }))
 
+    // ===== ui/styles/options.js ==========================================
+define('styles/options', [], () => ({ css: `
+.lbh-shell { --lbx-line: var(--dsw-alias-border-l1, var(--lbt-border)); --lbx-hover: color-mix(in srgb,var(--lbt-text) 4%,var(--lbt-bg)); --lbx-accent: color-mix(in srgb,var(--lbt-brand) 9%,var(--lbt-bg)); }
+.lbh-shell .lbx-page { max-width: 860px; box-sizing: border-box; padding: clamp(16px, 5cqi, 48px); gap: 18px; }
+.lbx-toggle svg:first-child { stroke-width: 3.5; }
+.lbx-toggle svg:last-child { width: 14px; }
+.lbx-toggle[aria-expanded=true] { background: var(--lbx-accent); border-color: color-mix(in srgb,var(--lbt-brand) 40%,var(--lbt-border)); }
+.lbx-toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.lbx-menu, .lbx-settings { display: grid; gap: 20px; grid-template-columns: minmax(0,1fr); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.lbx-menu { align-items: start; margin-bottom: 4px; }
+.lbx-menu section, .lbx-settings section { min-width: 0; display: grid; gap: 5px; grid-template-columns: minmax(0,1fr); }
+.lbh .lbx-menu h2, .lbx-settings h2 { font-size: 14px; font-weight: 600; margin: 0 0 4px 2px; color: var(--lbt-text); }
+.lbx-stack, .lbx-item { border: 1px solid var(--lbx-line); background: var(--lbt-bg); box-shadow: 0 1px 2px color-mix(in srgb,var(--lbt-text) 5%,transparent); border-radius: 8px; min-width: 0; }
+.lbx-row { appearance: none; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 14px; min-height: 68px; background: transparent; color: var(--lbt-text); border: none; padding: 13px 18px; text-align: start; font: inherit; line-height: 1.45; cursor: pointer; list-style: none; border-radius: 7px; overflow-wrap: anywhere; }
+.lbx-row::-webkit-details-marker { display: none; }
+.lbx-row.lbx-plain { flex-wrap: wrap; cursor: default; }
+.lbx-stack .lbx-row:not(:last-child), .lbx-item[open] > summary { border-end-start-radius: 0; border-end-end-radius: 0; }
+.lbx-stack .lbx-row + .lbx-row { border-top: 1px solid var(--lbx-line); border-start-start-radius: 0; border-start-end-radius: 0; }
+.lbx-row:not(.lbx-plain):hover { background: var(--lbx-hover); }
+.lbx-row:not(.lbx-plain):active, .lbx-item[open] > .lbx-row { background: var(--lbx-accent); }
+.lbx-symbol, .lbx-arrow { flex: none; display: grid; place-items: center; }
+.lbx-symbol { width: 26px; color: var(--lbt-brand); }
+.lbx-menu .lbx-symbol { width: 34px; height: 34px; border-radius: 8px; background: var(--lbx-accent); }
+.lbx-menu .lbx-symbol svg { width: 20px; height: 20px; }
+.lbx-arrow { color: var(--lbt-sub); }
+.lbx-arrow svg { width: 16px; height: 16px; }
+.lbx-item .lbx-arrow { transform: rotate(90deg); }
+.lbx-item[open] > .lbx-row .lbx-arrow { transform: rotate(-90deg); }
+.lbx-text { display: grid; gap: 2px; flex: 1 1 0; min-width: 0; }
+.lbx-plain .lbx-text, .lbx-plan .lbx-text { flex-basis: 180px; }
+.lbx-text strong, .lbx-settings h3, .lbx-balance strong { font-weight: 600; }
+.lbx-text > span, .lbx-settings .lbt-envline, .lbx-settings .lbt-field-hint, .lbx-content p { margin: 0; color: var(--lbt-sub); font-size: 13px; line-height: 1.5; }
+.lbx-settings .lbt-envline { flex: none; }
+.lbx-settings :is(.lbt-segmented,.lbt-topbar-actions) { max-width: 100%; }
+.lbx-settings .lbt-segmented { background: var(--lbt-bg-sub); gap: 4px; border-radius: 6px; }
+.lbx-settings .lbt-seg { padding: 6px 10px; border-radius: 4px; font-size: 13px; }
+.lbx-settings .lbt-seg-locked { color: var(--lbt-sub); }
+.lbx-settings .lbt-seg-on { box-shadow: inset 0 -2px var(--lbt-mode-accent); background: var(--lbt-bg); }
+.lbx-settings .lbt-seg-on:before { display: none; }
+.lbx-settings .lbt-btn { font-size: 13px; min-height: 34px; }
+.lbx-content { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; border-top: 1px solid var(--lbx-line); padding: 18px clamp(14px, 3cqi, 26px); }
+.lbx-content h3 { font-size: 14px; margin: 0; border-top: 1px solid var(--lbx-line); padding-top: 16px; }
+.lbx-content .lbt-form { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+.lbx-content .lbt-field, .lbx-change label { gap: 6px; font-size: 14px; }
+.lbx-content .lbt-field-label { color: var(--lbt-text); }
+.lbx-content :is(.lbt-input,.lbt-textarea) { width: 100%; box-sizing: border-box; min-width: 0; font: inherit; border-radius: 5px; border-bottom-color: var(--lbt-sub); accent-color: var(--lbt-brand); min-height: 36px; }
+.lbx-content input[type=range] { padding: 0; border: none; cursor: pointer; min-height: 24px; }
+.lbx-content :is(.lbt-input,.lbt-textarea):focus-visible, .lbx-item > summary:focus-visible, .lbh-shell .lbx-row:focus-visible { outline: 2px solid var(--lbt-text); outline-offset: 2px; position: relative; }
+.lbx-content .lbt-error, .lbx-content .lbt-ok { color: var(--lbt-text); padding-inline-start: 10px; border-inline-start: 3px solid var(--lbt-danger); }
+.lbx-content .lbt-ok { border-color: var(--lbt-ok); }
+.lbx-values { display: grid; margin: 0; }
+.lbx-values > div, .lbx-balance, .lbx-plan, .lbx-end, .lbx-change, .lbx-change label { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.lbx-values > div { padding: 10px 0; }
+.lbx-values > div:first-child { padding-top: 0; }
+.lbx-values > div:last-child { padding-bottom: 0; }
+.lbx-values > div + div, .lbx-plan + .lbx-plan { border-top: 1px solid var(--lbx-line); }
+.lbx-values dt, .lbx-change label { font-size: 13px; color: var(--lbt-sub); }
+.lbx-values dd { margin: 0; }
+.lbx-plan + .lbx-plan { padding-top: 16px; }
+.lbx-change .lbt-input { width: 6em; color: var(--lbt-text); }
+.lbx-end { justify-content: flex-end; }
+.lbx-settings .lbx-tip { font-size: 13px; margin: -4px 2px 6px; color: var(--lbt-sub); }
+.lbx-full { flex-basis: 100%; }
+.lbx-manual { border-top: 1px solid var(--lbx-line); }
+.lbx-manual > summary { padding: 12px 2px; font-weight: 600; cursor: pointer; }
+.lbx-plan-info { font-size: 13px; color: var(--lbt-sub); }
+.lbx-plan-info > summary { cursor: pointer; padding-block: 5px; }
+.lbx-manual > summary:focus-visible, .lbx-plan-info > summary:focus-visible { outline: 2px solid var(--lbt-text); outline-offset: 2px; }
+.lbx-manual > :not(summary) { margin-block: 12px; }
+.lbx-advice { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.lbx-balance { position: relative; gap: 8px; font-size: 16px; }
+.lbx-balance:after { content: ''; width: 100%; height: 6px; border-radius: 4px; background: linear-gradient(to right, var(--lbt-brand) var(--lbx-split), color-mix(in srgb,var(--lbt-brand) 14%,var(--lbt-bg-sub)) var(--lbx-split)); }
+.lbx-page > .lbh-heading:focus { outline: none; }
+.lbx-advanced .lbt-viewtabs { flex-wrap: wrap; gap: 4px; padding: 0 0 4px; border-color: var(--lbx-line); }
+.lbx-advanced .lbt-viewtab { padding: 10px 14px; position: relative; font-size: 14px; border-radius: 5px; }
+.lbx-advanced .lbt-viewtab:hover { background: var(--lbx-hover); }
+.lbx-advanced .lbt-viewtab-on { background: transparent; }
+.lbx-advanced .lbt-viewtab-on::after { content: ''; position: absolute; bottom: 0; inset-inline: 14px; height: 3px; border-radius: 3px; background: var(--lbt-brand); }
+@container lbh (min-width: 730px) {
+  .lbx-menu { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+  .lbx-menu .lbx-row { min-height: 82px; padding: 12px 14px; gap: 12px; }
+}
+@container lbh (max-width: 610px) {
+  .lbx-row { gap: 10px; padding: 12px; }
+  .lbx-content .lbt-form { grid-template-columns: minmax(0,1fr); }
+  .lbx-plain .lbx-text { flex-basis: calc(100% - 36px); }
+  .lbx-settings .lbt-segmented { width: 100%; }
+  .lbx-settings .lbt-seg { flex: 1 1 auto; justify-content: center; }
+  .lbx-advanced .lbt-viewtab { padding: 9px 10px; }
+}
+@media (forced-colors: active) {
+  .lbx-row:focus-visible { outline-color: Highlight; }
+  .lbx-advanced .lbt-viewtab-on, .lbx-settings .lbt-seg-on { text-decoration: underline; }
+}
+` }))
+
+    // ===== ui/styles/planner.js ==========================================
+define('styles/planner', [], () => ({ css: `
+.lbp-card{display:flex;flex-wrap:wrap;align-items:stretch;padding:6px;border:1px solid var(--lbt-border);border-radius:10px;background:var(--lbt-bg);color:var(--lbt-text);overflow-wrap:anywhere;line-height:1.5}
+.lbp-main,.lbp-side,.lbp-review,.lbp-field{display:flex;flex-direction:column;gap:14px;min-width:0}
+.lbp-main,.lbp-side{padding:clamp(12px,2vw,26px)}
+.lbp-main{flex:1.45 1 340px}
+.lbp-main h2{margin:0;font-size:21px;line-height:1.3;font-weight:650}
+.lbp-side{flex:1 1 230px;border-radius:7px;background:color-mix(in srgb,var(--lbw-accent) 6%,var(--lbt-bg))}
+.lbp-side>strong{font-size:17px}
+.lbp-side ol{list-style:none;margin:0;padding:0;counter-reset:step;color:var(--lbt-sub)}
+.lbp-side li{display:flex;gap:10px;align-items:center;padding:10px 0}
+.lbp-side li::before{counter-increment:step;content:counter(step);display:grid;place-items:center;border-radius:50%;border:1px solid currentColor;flex:none;width:24px;height:24px;font-size:12px}
+.lbp-side li[aria-current]{color:var(--lbt-text);font-weight:600}
+.lbp-side li[aria-current]::before{background:var(--lbw-accent);color:var(--lbw-on-accent)}
+.lbp-grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr))}
+.lbp-choice,.lbp-card input,.lbp-card textarea{box-sizing:border-box;text-align:start;font:inherit;background:var(--lbt-bg);color:inherit;border:1px solid var(--lbt-border);border-radius:6px;padding:10px;width:100%;min-width:0}
+.lbp-choice{display:grid;gap:5px;cursor:pointer;align-content:start;padding:14px}
+.lbp-choice:hover{border-color:var(--lbw-accent);background:var(--lbt-bg-sub)}
+.lbp-card :focus-visible{outline:2px solid var(--lbw-accent);outline-offset:2px}
+.lbp-hint{color:var(--lbt-sub);font-size:13px}
+.lbp-field{gap:5px;font-size:14px}
+.lbp-card textarea{resize:vertical;min-height:80px}
+.lbp-review,.lbp-review textarea{flex:1}
+.lbp-review textarea{min-height:245px;font-size:13px}
+.lbp-actions{display:flex;gap:8px;flex-wrap:wrap}
+.lbp-actions:empty{display:none}
+` }))
+
     // ===== ui/styles/responsive.js =======================================
 // styles/responsive — 断点
 define('styles/responsive', [], () => ({ css: `
@@ -4911,6 +6719,107 @@ define('styles/responsive', [], () => ({ css: `
 @media (max-width: 1100px) {
   .lbt-columns, .lbt-columns-even { grid-template-columns: minmax(0, 1fr); }
 }
+` }))
+
+    // ===== ui/styles/workbench.js ========================================
+define('styles/workbench', [], () => ({css:`
+.lbw-frame {
+  --lbw-accent: color-mix(in srgb, color-mix(in srgb,var(--lbt-brand) 38%,var(--lbt-ok)) 62%,var(--lbt-text));
+  --lbw-on-accent: var(--lbt-bg);
+  --lbw-ink: color-mix(in srgb, var(--lbt-text) 88%,var(--lbt-brand));
+  --lbw-nav-text:var(--lbt-bg);
+  --lbw-tint: color-mix(in srgb,var(--lbw-accent) 8%,var(--lbt-bg));
+  display:grid;grid-template-columns:clamp(166px,17cqi,224px) minmax(0,1fr);min-height:100%;align-items:start;
+  font: 14px/1.55 'Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',sans-serif;overflow-wrap:anywhere;
+}
+.lbw-nav { position:sticky;top:0;display:flex;flex-direction:column;gap:6px;min-height:100%;align-self:stretch;background:var(--lbw-ink);color:var(--lbw-nav-text);padding:20px 12px;box-sizing:border-box; }
+.lbw-nav button,.lbw-brand { display:flex;align-items:center;text-align:start;gap:12px;border:none;background:none;color:inherit;font:inherit;border-radius:5px;padding:12px 14px;cursor:pointer; }
+.lbw-brand { font-size:18px;font-weight:650;padding-bottom:28px;cursor:default; }
+.lbw-nav button:last-child { margin-top:20px;border-top:1px solid color-mix(in srgb,currentColor 18%,transparent); }
+.lbw-nav button:hover,.lbw-nav button[aria-current] { background:color-mix(in srgb,currentColor 11%,transparent); }
+.lbw-nav button[aria-current] { box-shadow:inset 3px 0 color-mix(in srgb,var(--lbt-ok) 65%,currentColor);font-weight:650; }
+.lbw-nav button:focus-visible { outline-color:currentColor; }
+.lbw-badge { margin-inline-start:auto;background:var(--lbw-nav-text);color:var(--lbw-ink);font-size:12px;padding:0 6px;border-radius:8px; }
+.lbw-body,.lbw-copy,.lbw-content>*,.lbw-stats>* { min-width:0; }
+.lbw-bar,.lbw-line,.lbw-actions,.lbw-progress,.lbw-task,.lbw-row { display:flex;align-items:center;gap:10px;flex-wrap:wrap; }
+.lbw-bar { padding:14px clamp(14px,3cqi,40px);background:var(--lbt-bg);border-bottom:1px solid var(--lbt-border); }
+.lbw-bar[data-live=true] { border-top:4px solid var(--lbt-danger);background:color-mix(in srgb,var(--lbt-danger) 10%,var(--lbt-bg)); }
+.lbw-bar[data-live=true] strong { color:var(--lbt-danger); }
+.lbw-spacer {flex:1}
+.lbw-content { max-width:1080px;margin:auto;padding:clamp(16px,3cqi,40px);display:grid;grid-template-columns:minmax(0,1fr);gap:20px; }
+.lbw-line,.lbw-task { justify-content:space-between; }
+.lbw-work h1,.lbw-work h2 { margin:0;line-height:1.32;font-weight:620; }
+.lbw-work h1 { font-size:clamp(22px,3cqi,30px);letter-spacing:-.02em;outline:none; }
+.lbw-work h2 { font-size:18px; }
+.lbw-work .lbp-main h2,.lbw-task h2 { font-size:21px; }
+.lbw-work p { margin:5px 0 0;color:var(--lbt-sub); }
+.lbw-work small,.lbw-work time,.lbw-bar span { font-size:13px;color:var(--lbt-sub);font-weight:400; }
+.lbw-btn,.lbw-row,.lbw-stats button { cursor:pointer;text-align:start;font:inherit;color:inherit;background:var(--lbt-bg);border:0;min-height:36px; }
+.lbw-btn { display:inline-flex;align-items:center;justify-content:center;border-radius:5px;padding:7px 14px;border:1px solid var(--lbt-border);font-weight:500; }
+.lbw-btn svg { width:17px;height:17px; }
+.lbw-period .lbw-btn[aria-pressed=true] { background:var(--lbw-accent);color:var(--lbw-on-accent);border-color:transparent; }
+.lbw-period .lbw-realized strong { font-size:1.35em;font-variant-numeric:tabular-nums; }
+.lbw-period ul { padding:0;list-style:none;margin:0; }
+.lbw-period li { border-top:1px solid var(--lbt-border);padding-block:12px;overflow-wrap:anywhere; }
+.lbw-period small { color:var(--lbt-sub); }
+.lbw-btn:hover,.lbw-row:hover,.lbw-stats button:hover { background:var(--lbw-tint); }
+.lbw-btn.lbw-primary { padding:10px 20px;background:var(--lbw-accent);border-color:transparent;color:var(--lbw-on-accent);font-weight:600; }
+.lbw-btn.lbw-primary:hover { background:color-mix(in srgb,var(--lbw-accent) 80%,var(--lbt-text)); }
+.lbw-frame button:disabled { opacity:.58;cursor:default; }
+.lbw-stats,.lbw-box,.lbw-task,.lbw-tools { background:var(--lbt-bg);border:1px solid var(--lbt-border);border-radius:8px; }
+.lbw-stats { display:grid;grid-template-columns: minmax(0,1.5fr) repeat(2,minmax(0,1fr));padding:16px 0; }
+.lbw-stats button { padding:0 clamp(14px,2cqi,24px);display:flex;flex-direction:column;gap:6px; }
+.lbw-stats button+button { border-inline-start:1px solid var(--lbt-border); }
+.lbw-stats button>span { color:var(--lbt-sub);display:flex;align-items:center;gap:4px; }
+.lbw-stats svg { width:14px;height:14px; }
+.lbw-stats strong { font-size:clamp(20px,2.6cqi,28px);font-weight:610;line-height:1.32;max-width:100%;font-variant-numeric:tabular-nums; }
+.lbw-stats strong span { display:block; }
+.lbw-stats strong span+span { font-size:17px; }
+.lbw-box,.lbw-task { padding:clamp(16px,2.6cqi,26px); }
+.lbw-task {border-inline-start:4px solid var(--lbw-accent); }
+.lbw-task.lbw-warning { border-inline-start-color:var(--lbt-warn);background:color-mix(in srgb,var(--lbt-warn) 6%,var(--lbt-bg)); }
+.lbw-decision {display:grid;gap:10px;border-left:4px solid var(--lbw-accent);}
+.lbw-decision h2,.lbw-decision p {margin:0;}
+.lbw-decision small,.lbw-decision p {color:var(--lbt-sub);}
+.lbw-frame :is(button,summary,select):focus-visible {outline:2px solid currentColor;outline-offset:3px;}
+.lbw-copy {flex:1 1 290px;}
+.lbw-copy small,.lbw-row small {display:block;}
+.lbw-copy>strong {display:block;margin-top:9px;font-variant-numeric:tabular-nums;}
+.lbw-box>.lbw-actions,.lbw-progress,.lbw-box>div+div {margin-top:14px;}
+.lbw-progress progress {accent-color:var(--lbw-accent);max-width:80%;}
+.lbw-row { width:100%;padding:12px 0;border-top:1px solid var(--lbt-border);margin-top:10px; }
+.lbw-row>span {flex:1 1 180px;}
+.lbw-tools summary { cursor:pointer;padding:13px 18px; }
+.lbw-tools summary:focus-visible { outline:2px solid var(--lbt-text); }
+.lbw-tools .lbw-actions {padding:0 18px 16px;}
+.lbw-trial>p,.lbw-trial>div:not(.lbw-actions) {padding:0 18px 12px;overflow-wrap:anywhere;}
+.lbw-trial>p:empty {display:none;}
+.lbw-trial>div .lbw-actions {padding:10px 0;}
+.lbw-frame .lbt-page {box-sizing:border-box;width:100%;}
+.lbw-frame .lbt-page .lbt-btn-primary {background:var(--lbw-accent);color:var(--lbw-on-accent);}
+@supports (color: oklch(from currentColor l c h)) {
+  .lbw-frame { --lbw-ink:oklch(from var(--lbt-brand) .245 min(c,.055) h); --lbw-nav-text:oklch(from var(--lbt-bg) .98 min(c,.012) h); }
+}
+@container lbh (max-width: 900px) {
+  .lbw-frame {display:block;}
+  .lbw-nav {min-height:0;position:static;flex-direction:row;flex-wrap:wrap;gap:3px;padding:6px;}
+  .lbw-nav button {padding:9px;gap:5px;}
+  .lbw-nav button:last-child {margin:0;border:0;}
+  .lbw-brand {display:none;}
+  .lbw-nav button[aria-current] {box-shadow:inset 0 -3px currentColor;}
+}
+@container lbh (max-width: 590px) {
+  .lbw-nav button svg {display:none;}
+  .lbw-nav button {padding:9px 6px;flex:1 0 auto;justify-content:center;font-size:13px;}
+  .lbw-content {gap:12px;padding:12px;}
+  .lbw-stats {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px 0;}
+  .lbw-stats button:first-child {grid-column:1/-1;border-bottom:1px solid var(--lbt-border);padding-bottom:10px;}
+  .lbw-stats button:nth-child(2) {border:0;}
+  .lbw-task .lbw-actions,.lbw-task .lbw-primary {width:100%;}
+  .lbw-bar {gap:6px;}
+  .lbw-bar time {font-size:12px;}
+}
+@media (forced-colors:active) { .lbw-nav button[aria-current],.lbw-btn.lbw-primary {outline:2px solid Highlight;} }
 ` }))
 
     // ===== ui/entry.js ===================================================
@@ -4963,11 +6872,16 @@ define('entry', [
         }
         globalThis.__longbridgeTraderPanelDispose = null
       }
+      function panel() {
+        let workspace
+        try { workspace = ctx.get?.('uiWorkspace') } catch { /* optional on older clients */ }
+        return h(TradePage, { layout: ctx.layout, workspace })
+      }
       ctx.effect(() => {
         const disposers = [
-          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, () => h(TradePage, { layout: ctx.layout }))),
+          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, panel)),
           ctx.slots.inject('sidebar.panellist', () =>
-            ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, label: t('panel.sidebar.label', '交易') }, (props) => h(PanelIcon, props))),
+            ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, label: t('panel.sidebar.label', '长桥助手') }, (props) => h(PanelIcon, props))),
         ]
         let disposed = false
         const dispose = () => {
@@ -4994,11 +6908,11 @@ define('entry', [
           try {
             return betterSidebar.registerTab({
               id: PANEL_ID,
-              title: t('panel.sidebar.label', '交易'),
-              description: t('panel.title', '长桥交易'),
+              title: t('panel.sidebar.label', '长桥助手'),
+              description: t('panel.home.title', '长桥助手'),
               order: 90,
               icon: (size) => h(PanelIcon, { width: size || 18, height: size || 18 }),
-              component: () => h(TradePage, { layout: ctx.layout }),
+              component: panel,
             })
           } catch (error) {
             console.warn('[longbridge-trader] better-sidebar tab registration failed', error)

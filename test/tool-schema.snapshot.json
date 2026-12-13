@@ -372,26 +372,26 @@
   },
   {
     "name": "lb_learn",
-    "description": "置信度模型的校准账本：把已结算的交易和预判当作带标签的样本，拟合「封顶跨度 + 前三来源权重」。tier 基础分与独立佐证/冲突扣分是判断、不参与拟合（20 条样本调 12 个参数只是拟合噪声）。没有证据快照、或结算价是调用方给的样本记为弱样本，不参与拟合。action=status 看当前模型与样本；evaluate 跑一次走查（训练 70% / 留出 30%，留出集 Brier 必须改善 0.005 且参数漂移 ≤0.3）；apply 只在刚通过走查时落地并升一代；revert 回到上一代；history 看调整记录。",
+    "description": "置信度模型的校准账本：把已结算的交易和预判当作带标签的样本，拟合「封顶跨度 + 前三来源权重」。tier 基础分与独立佐证/冲突扣分是判断、不参与拟合（20 条样本调 12 个参数只是拟合噪声）。没有证据快照、或结算价是调用方给的样本记为弱样本，不参与拟合。action=status 看当前模型与样本；evaluate 跑一次走查（训练 70% / 留出 30%，留出集 Brier 必须改善 0.005 且参数漂移 ≤0.3）；history 看调整记录。apply / revert 仅限人工批准；Agent 工具拒绝任何模型写入。",
     "parameters": {
       "action": {
         "type": "string",
         "required": true,
-        "description": "status / evaluate / apply / revert / history。"
+        "description": "status / evaluate / history；apply / revert 返回 HUMAN_ONLY。"
       },
       "note": {
         "type": "string",
-        "description": "apply 时写进历史的备注（≤200 字）。"
+        "description": "保留参数，不能用于授权或确认。"
       }
     }
   },
   {
     "name": "lb_observe",
-    "description": "运行观测（只读）。view=health（默认）看模式、对账、保护锁、未解决实盘意图、巡检与调用计数；view=events 看本次启动最近几次工具调用与错误（limit、since）；view=learning 看学习样本、弱样本、模型代与最近一次 apply。",
+    "description": "运行观测（只读）。view=health（默认）看模式、对账、保护锁、未解决实盘意图、巡检与调用计数；view=events 看本次启动最近几次工具调用与错误（limit、since）；view=teams 区分已启用团队、一次性定时研究和本地试点；view=trial 查看本地模拟评分试用（仅复盘，不能批准、回滚或改变交易模型）；view=evaluation 看本地模拟相对现金、空仓回撤、费用侵蚀和团队试点当前配置的已核实回合；view=watch 看模拟时段与订单记录检查（非实时行情）；view=report 看本地模拟今日/本周按币种与计划汇总的成交、费用与已实现盈亏；view=learning 看学习样本、弱样本、模型代与最近一次 apply。",
     "parameters": {
       "view": {
         "type": "string",
-        "description": "health（默认）/ events / learning。"
+        "description": "health（默认）/ events / learning / teams / watch（teams 和 watch 仅锁定实盘的模拟环境） / report / evaluation / trial（后三项仅本地模拟）。"
       },
       "limit": {
         "type": "number",
@@ -399,7 +399,7 @@
       },
       "since": {
         "type": "number",
-        "description": "events 只要这个毫秒时间戳之后的记录（可选）。"
+        "description": "events：毫秒时间戳（含）或同一 bootId 的 nextCursor（不含）。省略时查看最近记录。"
       },
       "format": {
         "type": "string",

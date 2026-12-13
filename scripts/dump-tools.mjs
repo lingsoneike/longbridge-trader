@@ -5,13 +5,29 @@
 // host-facing schema is a contract, and a silent change to it (a renamed
 // parameter, a dropped required flag) is the kind of break a units test on
 // internals will not notice.
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 
 export async function collectTools() {
-  const root = join(tmpdir(), 'lbt-dump')
+  // Boot only in a disposable home, never against the desktop's databases.
+  const root = mkdtempSync(join(tmpdir(), 'lbt-dump-'))
+  const keys = ['HOME', 'USERPROFILE', 'DSH_HOME', 'DSH_INSTALL_DIR']
+  const saved = keys.map(key => [key, process.env[key]])
+  try {
+    process.env.HOME = process.env.USERPROFILE = process.env.DSH_HOME = root
+    return await capture(root)
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    rmSync(root, { recursive:true, force:true, maxRetries:3 })
+  }
+}
+
+async function capture(root) {
   const stubDir = join(root, 'stub', 'dsh-tools', 'lib')
   mkdirSync(stubDir, { recursive: true })
   writeFileSync(join(stubDir, 'index.js'), 'export function defineTool(options) { return options }\nexport default { defineTool }\n')
@@ -29,12 +45,11 @@ export async function collectTools() {
     on: () => {},
   }
 
-  mod.apply(ctx, { mode: 'paper' })
-  for (const dispose of disposers.reverse()) {
-    try {
-      dispose()
-    } catch {
-      // dump-only run; a failing disposer does not matter
+  try {
+    mod.apply(ctx, { mode:'paper', paperOnly:true, watchdogEnabled:false, useCli:false, publicQuotes:false })
+  } finally {
+    for (const dispose of disposers.reverse()) {
+      await dispose()
     }
   }
 

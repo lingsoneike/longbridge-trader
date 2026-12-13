@@ -1,0 +1,34 @@
+# Single invocation sidecar for the pinned, isolated Windows SDK child only.
+# Never overlay Desktop. Runtime inventory and the SDK transcript are also checked.
+- id: deepseek-llm-api-extensions
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: deepseek-auth
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: llm-retry
+  disabled: true
+- id: compaction-basic
+  disabled: true
+- id: image-offload
+  disabled: true
+- insert:
+    - id: longbridge-isolated-research-entry
+      name: ./research-native-sdk-entry.js
+      inject: [llm, tools]

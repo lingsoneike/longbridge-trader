@@ -43,7 +43,8 @@ s.test('read-only tools still allow an admitted operator to activate, open and e
     teamPilotSpecs: [raw], watchdog: { enabled: false },
   })
   try {
-    assert.equal(readonly.tools.size, 8)
+    assert.equal(readonly.tools.size, 9)
+    assert.ok(readonly.tools.has('lb_panel_request'))
     for (const name of ['lb_propose', 'lb_review', 'lb_execute_ticket', 'lb_crew']) assert.ok(!readonly.tools.has(name))
     const run = async (action, fields = {}) => {
       const res = await readonly.call('/api/longbridge-trader/action', { method: 'POST', body: { action, pipeline: spec.pipeline, ...fields } })

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
+import { DatabaseSync } from 'node:sqlite'
 import { createCollaboration } from '../../lib/team/collaboration.js'
+import { createKnowledgeReferences } from '../../lib/team/knowledge-references.js'
+import { createKnowledgeStore } from '../../lib/team/knowledge-store.js'
 import { suite } from './_harness.mjs'
 
 const s = suite('team collaboration orchestration')
@@ -136,6 +139,42 @@ s.test('a committed knowledge change aborts the active role without waiting for 
     await until(() => app.view('PL000005').available)
     assert.equal(app.view('PL000005').run,null)
   } finally { await app.close() }
+})
+
+s.test('durable knowledge revision aborts a role even when reference values return to their original state', async () => {
+  const db = new DatabaseSync(':memory:')
+  const pipeline = 'PL000005'
+  let activeSignal
+  let roleCount = 0
+  let app
+  try {
+    const store = createKnowledgeStore(db)
+    const refs = createKnowledgeReferences(db)
+    const { id } = store.addShared({ title: 'Fixture', source: 'source', effect: 'deny', conditions: [{ key: 'fixture', equals: true, maxAgeMs: 100 }] })
+    assert.equal(refs.pin(pipeline, id, 1), true)
+    const initial = refs.snapshot(pipeline)
+    const eligible = target => ({ key: JSON.stringify(refs.snapshot(target)), owner: 'crew' })
+    app = createCollaboration({ eligible, collect: () => ({}), host: { async run({ signal, onAgent }) {
+      roleCount++
+      onAgent('isolated_agent_1')
+      activeSignal = signal
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      return 'late text'
+    } } })
+    app.start(pipeline)
+    await until(() => activeSignal)
+    assert.ok(refs.pin('PL000006', id, 1))
+    app.refreshScope()
+    assert.equal(activeSignal.aborted, false)
+    assert.ok(refs.remove(pipeline, id, 1))
+    assert.ok(refs.pin(pipeline, id, 1))
+    assert.deepEqual(refs.snapshot(pipeline).references, initial.references)
+    app.refreshScope()
+    assert.equal(activeSignal.reason.code, 'COLLABORATION_SCOPE_CHANGED')
+    await until(() => app.view(pipeline).available)
+    assert.equal(roleCount, 1)
+    assert.equal(app.view(pipeline).run, null)
+  } finally { await app?.close(); db.close() }
 })
 
 await s.run()
