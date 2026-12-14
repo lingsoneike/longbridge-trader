@@ -3,16 +3,20 @@ import assert from 'node:assert/strict'
 import { createOutlookTool } from '../../lib/tools/outlook.js'
 
 const s = suite('tools/outlook')
+const paper={state:{marker:true}}
 
 function make(overrides = {}) {
   const calls = {}
   const tool = createOutlookTool({
+    scope: () => ({mode:'paper',epoch:1}),
+    checkedLocalLedger: () => paper,
+    reviewProblem: () => null,
     optionalQuotes: async () => ({ '700.HK': { lastDone: 400 } }),
     performanceOf: (state, opts) => {
       calls.perf = opts
       return { days: opts.days, state }
     },
-    paper: { state: { marker: true } },
+    paper,
     outlookReport: (input) => {
       calls.report = input
       return `outlook ${input.days}`
@@ -33,6 +37,7 @@ s.test('defaults to 30 days and passes the price map through', async () => {
   assert.equal(calls.perf.days, 30)
   assert.deepEqual(calls.perf.priceMap, { '700.HK': { lastDone: 400 } })
   assert.equal(calls.report.now, 1700000000000)
+  assert.equal(calls.perf.now, calls.report.now)
 })
 
 s.test('days are rounded and clamped to 1..365', async () => {
@@ -56,4 +61,28 @@ s.test('empty quotes still produce a report', async () => {
   assert.deepEqual(calls.perf.priceMap, {})
 })
 
-s.run()
+s.test('other modes cannot request quotes or see a local assessment', async () => {
+  for (const mode of ['live','broker-paper',null]) {
+    const {tool,calls} = make({scope:()=>({mode,epoch:1}),optionalQuotes:()=>assert.fail('no quotes')})
+    assert.match(await tool(),/仅在本地模拟模式/)
+    assert.deepEqual(calls,{})
+  }
+})
+s.test('leaving and re-entering paper while quotes are pending invalidates the entire report',async()=>{
+  let epoch = 1
+  const {tool,calls} = make({scope:()=>({mode:'paper',epoch}),optionalQuotes:async()=>{ epoch+=2;return {} }})
+  assert.match(await tool(),/已作废/)
+  assert.deepEqual(calls,{})
+})
+s.test('changed ledger or review source before or during quotes does not expose a partial report',async()=>{
+  for (const before of [true,false]) for (const source of ['ledger','forecast']) {
+    let changed=before, fetched=false
+    const {tool,calls}=make({checkedLocalLedger:()=>changed&&source==='ledger'?null:paper,
+      reviewProblem:()=>changed&&source==='forecast'?'预判记录无法核对':null,
+      optionalQuotes:async()=>{fetched=true;changed=true}})
+    assert.match(await tool(),/无法核对/)
+    assert.deepEqual(calls,{})
+    assert.equal(fetched,!before)
+  }
+})
+await s.run()

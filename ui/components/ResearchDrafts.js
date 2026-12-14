@@ -19,8 +19,11 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       }
     }
     switch (state) {
+      case 'operator-stopped': return t('panel.research.halted','本人已停止本次研究。重启后也不会补跑。')
+      case 'stop-unconfirmed': return t('panel.research.stopFault','停止记录未确认。重启前请核对原任务配置，不要直接重试。')
       case 'armed': return t('panel.research.armed', '等待定时触发。')
-      case 'claiming': case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
+      case 'claiming': return t('panel.research.claiming','正在领取，请稍后重新读取任务状态。')
+      case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
       case 'draft-recorded': return t('panel.research.recorded', '草稿已写入，不代表已批准交易。')
       case 'stale': return t('panel.research.stale', '触发时间已过，不会补跑。请核对已有草稿。')
       case 'duplicate': return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
@@ -75,7 +78,7 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       h('p', { className: 'lbt-muted' }, data.more ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
   }
 
-  function ResearchDrafts({ pipeline, mode, disabled, onAction, receipt }) {
+  function ResearchDrafts({ pipeline, planName, mode, disabled, onAction, receipt }) {
     const [listing, setListing] = React.useState(null)
     const [busy, setBusy] = React.useState(null)
     const [readError, setReadError] = React.useState(null)
@@ -86,7 +89,30 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       mounted.current = true
       return () => { mounted.current = false }
     }, [])
-    const account = mode === 'paper' ? '插件模拟盘' : '长桥模拟盘'
+    const account = mode === 'paper' ? t('panel.research.local','插件模拟盘') : t('panel.research.broker','长桥模拟盘')
+    const slot = listing?.schedule
+    const canStop = ['armed','dispatching'].includes(slot?.state) && Number.isSafeInteger(slot.slotMs) &&
+      slot.slotMs > 0 && slot.slotMs <= 8640000000000000 && typeof slot.stopRef === 'string' && !!slot.stopRef
+    const stopLabel = t('panel.research.stopOne','停止本次定时研究')
+    const boundary = t('panel.research.stopScope','只停止这一次，迟到的结果不会写入草稿。已发送的请求无法收回。不暂停试点，不撤单。')
+
+    async function stopSlot() {
+      if (!canStop || disabled || pending.current) return
+      const time = new Date(slot.slotMs).toLocaleString(undefined,{timeZoneName:'short'})
+      if (!window.confirm([stopLabel + '?', [account, planName, pipeline].filter(Boolean).join(' · '), time, boundary].join('\n'))) return
+      pending.current = true
+      setBusy(t('panel.research.stopping','正在停止…'))
+      setReadError(null)
+      setListing(null)
+      try { await onAction('research-slot-stop',mode,pipeline,slot) }
+      catch {
+        if (mounted.current) setReadError({error:true,text:t('panel.research.stopUnknown','停止结果未确认。请重新读取定时计划，重启前核对原任务，不要直接重试。')})
+      }
+      finally {
+        pending.current = false
+        if (mounted.current) setBusy(null)
+      }
+    }
 
     async function act(row, review) {
       if (disabled || pending.current) return
@@ -121,10 +147,12 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
     return h('section', { className: 'lbt-collab', 'aria-label': '研究草稿', 'aria-busy': Boolean(busy) },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h4', null, '研究草稿'),
-          h('p', null, `${account} · ${pipeline}。仅更新草稿状态，不授权、不创建交易提案、不下单。`)),
-        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.readHistory', '查看草稿与复盘')))),
+          h('p', null, [account,planName,pipeline].filter(Boolean).join(' · '))),
+        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.loadSlot','查看定时计划与草稿')))),
       listing ? h(ScheduleStatus, { schedule: listing.schedule })
         : !notice && !busy ? h('p', { className: 'lbt-muted' }, t('panel.research.hintHistory', '查看一次性计划、研究结果和待审草稿。只读取记录，不会启动任务。')) : null,
+      canStop ? h('div',{className:'lbt-pilot-actions'},h('p',{className:'lbt-muted'},boundary),
+        h('button',{type:'button',className:'lbt-btn lbt-btn-danger-ghost',disabled:disabled || !!busy,onClick:stopSlot},stopLabel)) : null,
       listing ? h(ResearchFeedback, { data: listing.feedback }) : null,
       notice ? h('p', { className: notice.error ? 'lbt-banner lbt-error' : 'lbt-operator-receipt', role: notice.error ? 'alert' : 'status' }, notice.text) : null,
       listing && !listing.drafts.length && !listing.more ? h('p', { className: 'lbt-muted', role: 'status' }, '当前没有待审研究草稿。') : null,

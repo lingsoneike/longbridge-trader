@@ -314,7 +314,8 @@ s.test('loadSdk: the vendored SDK loads once and is cached', () => {
 s.test('getContexts: one credential set maps to one cached context pair', () => {
   const creds = { appKey: 'cache-key', appSecret: 's', accessToken: 'token-1' }
   const first = getContexts(creds)
-  assert.equal(first.key, 'cache-key\u0000token-1')
+  assert.match(first.key, /^[a-f0-9]{64}$/)
+  for (const field of Object.keys(creds)) assert.notEqual(getContexts({ ...creds, [field]:'different' }), first)
   assert.equal(first.sdk, loadSdk())
   assert.equal(getContexts({ ...creds }), first)
   clearContextCache()

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { suite } from './_harness.mjs'
 import { createCancelOrder } from '../../lib/tools/cancel-order.js'
+import { paperJournalRef } from '../../lib/paper-journal-scope.js'
+
+const creds = { appKey:'fixture', appSecret:'local', accessToken:'test' }
+const paperRef = paperJournalRef(creds)
 
 const s = suite('tool-cancel-order')
 
@@ -35,7 +39,7 @@ function harness({ mode = 'paper', paperOnly = false, tokenCrew = null, crews = 
     persisted: { liveOrders },
     liveIntentFor: (rows, orderId) => rows.find((row) => String(row.orderId) === orderId) || null,
     isOurLiveOrder: (rows, orderId) => rows.some((row) => String(row.orderId) === orderId),
-    brokerPaperAccount: async () => ({ creds: { token: 'paper' } }),
+    brokerPaperAccount: async () => ({ creds }),
     contexts: () => ({ trade: { cancelOrder: async (id) => { calls.push(['broker.cancel', id]); if (failCancel) throw new Error('boom') } } }),
     requireCredentials: async () => ({ token: 'live' }),
     withTimeout: async (p) => await p,
@@ -108,13 +112,23 @@ s.test('our live order is cancelled with an audit intent first', async () => {
 })
 
 s.test('broker-paper only cancels its own recorded order', async () => {
-  const h = harness({ mode: 'broker-paper', liveOrders: [{ orderId: 'B1', venue: 'broker-paper', pipeline: null }] })
+  const h = harness({ mode: 'broker-paper', liveOrders: [{ orderId: 'B1', venue: 'broker-paper', paperRef, pipeline: null }] })
   const text = await h.execute({ orderId: 'B1' })
   assert.match(text, /已向长桥模拟账户提交撤单请求：B1/)
   const other = harness({ mode: 'broker-paper', liveOrders: [{ orderId: 'B1', venue: 'live', pipeline: null }] })
   await assert.rejects(() => other.execute({ orderId: 'B1' }), /ORDER_NOT_OURS/)
 })
 
+
+s.test('a legacy, different credential, duplicate or paper-only id cannot authorize a cancellation', async () => {
+  const row = { orderId:'B1', venue:'broker-paper', paperRef }
+  for (const [mode, liveOrders] of [['live',[row]], ['broker-paper',[{...row,paperRef:null}]],
+    ['broker-paper',[{...row,paperRef:'b'.repeat(64)}]], ['broker-paper',[row,{...row}]]]) {
+    const h = harness({ mode, liveOrders })
+    await assert.rejects(h.execute({ orderId:'B1' }), /ORDER_NOT_OURS/)
+    assert.deepEqual(h.calls, [])
+  }
+})
 
 s.test('a closed crew token is refused with CREW_CLOSED', async () => {
   const h = harness({ closedCrew: true })
@@ -130,7 +144,7 @@ s.test('a crew token from another pipeline is refused', async () => {
 })
 
 s.test('a broker-paper cancel failure is reported and audited', async () => {
-  const h = harness({ mode: 'broker-paper', liveOrders: [{ orderId: 'B1', venue: 'broker-paper', pipeline: null }], failCancel: true })
+  const h = harness({ mode: 'broker-paper', liveOrders: [{ orderId: 'B1', venue: 'broker-paper', paperRef, pipeline: null }], failCancel: true })
   await assert.rejects(() => h.execute({ orderId: 'B1' }), /explained: boom/)
   assert.ok(h.audits.some(([, e]) => e.event === 'cancel.broker-paper' && e.ok === false))
 })

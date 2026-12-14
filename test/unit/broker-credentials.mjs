@@ -77,4 +77,38 @@ s.test('brokerPaperAccount returns the paper trade context and rejects anything 
   await assert.rejects(() => c.brokerPaperAccount(null), /\[PAPER_TOKEN_REQUIRED\] 长桥模拟盘需要 OpenAPI 模拟盘凭证/)
 })
 
+s.test('observe fresh paper lookups only, including missing and unreadable credentials', async () => {
+  const { base, paperCreds } = make({ settings: { paperCredentialsFile:'paper.json' } })
+  const seen = []
+  const c = createBrokerCredentials({ ...base, onPaperResolved: creds => seen.push(creds) })
+  const old = await c.paperCredentials()
+  await c.brokerPaperAccount()
+  base.settings.paperCredentialsFile = null
+  assert.equal(await c.paperCredentials(), null)
+  await c.brokerPaperAccount(old)
+  assert.deepEqual(seen, [paperCreds, paperCreds, null])
+  const broken = createBrokerCredentials({ ...base, settings: { paperCredentialsFile:'broken' },
+    readCredentialsFile() { throw new Error('read failed') }, onPaperResolved: creds => seen.push(creds) })
+  await assert.rejects(broken.brokerPaperAccount(), /read failed/)
+  assert.deepEqual(seen, [paperCreds, paperCreds, null, null])
+})
+
+s.test('passive scope refresh discards delayed resolutions and treats read failure as missing, never creates an SDK context',async()=>{
+  const {base,paperCreds}=make()
+  const seen=[]
+  let finish,active=true
+  const c=createBrokerCredentials({...base,resolveCredentials:()=>new Promise(resolve=>{finish=resolve}),
+    contexts:()=>assert.fail('no account request'),onPaperResolved:v=>seen.push(v)})
+  const late=c.refreshPaperSession(()=>active,()=>assert.fail('late sample'))
+  active=false;finish({creds:paperCreds})
+  assert.equal(await late,false);assert.deepEqual(seen,[])
+  let samples=0
+  const good=c.refreshPaperSession(()=>true,()=>{assert.deepEqual(seen,[paperCreds]);samples++});finish({creds:paperCreds})
+  assert.equal(await good,true);assert.deepEqual(seen,[paperCreds])
+  assert.equal(samples,1)
+  const broken=createBrokerCredentials({...base,settings:{paperCredentialsFile:'bad'},
+    readCredentialsFile(){throw new Error('private')},onPaperResolved:v=>seen.push(v)})
+  assert.equal(await broken.refreshPaperSession(()=>true),true)
+  assert.deepEqual(seen,[paperCreds,null])
+})
 await s.run()

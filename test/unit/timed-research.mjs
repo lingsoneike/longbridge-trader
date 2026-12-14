@@ -9,6 +9,7 @@ import { createKnowledgeReferences } from '../../lib/team/knowledge-references.j
 import { createKnowledgeStore } from '../../lib/team/knowledge-store.js'
 import { createResearchDrafts } from '../../lib/team/research-drafts.js'
 import { createTimedResearch } from '../../lib/team/timed-research.js'
+import { recordResearchStop, researchStopped } from '../../lib/team/research-stop.js'
 
 const pipeline = 'PL000001'
 const mode = 'paper'
@@ -81,6 +82,26 @@ test('only a private durable claim conveys one attempt, with no authority passed
   assert.equal(first.state, 'dispatched')
   assert.equal(first.outcome.status, 'pending')
   assert.deepEqual(f.pending(), [{ runId: first.outcome.runId, ...dto }])
+})
+
+test('another armed host checks the exact durable veto after claiming and before authorization', async t=>{
+  const f=fixture(t)
+  const plan={taskId:'test-slot',slotMs:1100,pipeline,mode}
+  let calls=0
+  const timer=f.armable(()=>{calls++;return output})
+  assert(timer.arm())
+  recordResearchStop(f.dbPath,plan,false)
+  assert.equal(researchStopped(f.dbPath,plan),true)
+  for(const change of [{taskId:'other'},{slotMs:1101},{mode:'broker-paper'},{pipeline:'PL000002'}]) {
+    assert.equal(researchStopped(f.dbPath,{...plan,...change}),false)
+  }
+  f.advance(100)
+  f.timers[0].wake()
+  await settle()
+  assert.equal(timer.outcome.code,'RESEARCH_STOPPED')
+  assert.equal(calls,0)
+  assert.equal(f.grants(),0)
+  assert.throws(()=>recordResearchStop(f.dbPath,{...plan,mode:'broker-paper'},false),/STOP_UNCONFIRMED/)
 })
 
 test('scope drift before the slot consumes the claim without launching the worker', async t => {

@@ -5,7 +5,7 @@ import { suite } from './_harness.mjs'
 const s = suite('workbench')
 const read = file => readFileSync(new URL('../../'+file, import.meta.url), 'utf8')
 const modules = new Map()
-for (const name of ['core/locale','core/taskState','components/ReviewInbox']) {
+for (const name of ['core/locale','core/format','core/taskState','components/ReviewInbox','components/PeriodReport']) {
   new Function('define',read(`ui/${name}.js`))((key,deps,factory)=>modules.set(key, factory(...deps.map(dep=>modules.get(dep)))))
 }
 const { project, uncertain, cost } = modules.get('core/taskState')
@@ -95,12 +95,38 @@ s.test('one-shot timer work is not inferred from team enablement, a slot, or a p
   }
   row.schedule={state:'dispatching'}
   assert.equal(project(input,options).teams[0].status,'unknown')
+  row.schedule={state:'denied',reason:'stop-unconfirmed',slotMs:92,stopRef:'private'}
+  assert.deepEqual(project(input,options).first,{kind:'stopUnknown',topic:'research',pipeline})
+  assert.doesNotMatch(JSON.stringify(project(input,options)),/private/)
+  assert.equal(project({...input,reconcile:{unknown:1}},options).first.kind,'unknown')
+  row.schedule={state:'stopped',slotMs:92}
+  assert.equal(project(input,options).first,null)
+})
+s.test('report highlights only trading gaps, prioritizes order issues and scopes the unsent review',()=>{
+  const {coverageView}=modules.get('components/PeriodReport')
+  const hk={market:'HK',open:245,checked:205}, us={market:'US',open:0,checked:0}
+  const value={start:'2026-12-14',missing:610,markets:[hk,us],note:'private'}
+  const {heading,options}=coverageView(value,'day')
+  assert.equal(heading,'港股盘中缺少检查记录：40 分钟')
+  assert.equal(options.whenDraftExists,'keep')
+  assert.match(options.prompt,/只读.*不要切换模式、重试、授权或交易。\n.*今日 · 2026-12-14 · HK$/)
+  assert.doesNotMatch(options.prompt,/610|private|US/)
+  const several=coverageView({...value,flagged:1,markets:[hk,{...us,open:10}]},'week')
+  assert.match(several.heading,/^曾发现订单状态需核对.*港股.*40 分钟.*美股.*10 分钟/)
+  assert.match(several.options.prompt,/本周 · 2026-12-14 · HK · US$/)
+  assert.equal(coverageView({...value,markets:[{...hk,checked:245}]},'day').heading,'非交易时段有检查记录缺口')
+  assert.equal(coverageView({...value,markets:[us],missing:0,failed:1},'day').heading,'检查曾中断或读取失败')
+  assert.doesNotMatch(coverageView({...value,start:'private',markets:[{...hk,market:'private'}]},'week').options.prompt,/private/)
 })
 s.test('new bilingual labels are consistent between host dictionaries and client fallback',()=>{
   const zh=JSON.parse(read('locale/zh.json')).panel, en=JSON.parse(read('locale/en.json')).panel
   const keys=Object.keys(zh).filter(k=>/^(desk|operator|plan|advanced|period|watch|research|trial|team)\./.test(k))
+  for (const file of ['components/ResearchDrafts','pages/TradePage','pages/WorkspacePage','pages/Workbench']) {
+    for(const [,key,text] of read(`ui/${file}.js`).matchAll(/t\('panel\.(research\.\w+)','([^']+)'\)/g)) assert.equal(zh[key],text,key)
+  }
   for (const [,key,text] of read('ui/pages/Workbench.js').matchAll(/t\('panel\.(team\.\w+)','([^']+)'\)/g)) assert.equal(zh[key],text,key)
   for (const [,key,text] of read('ui/components/PaperTrial.js').matchAll(/t\('panel\.(trial\.\w+)','([^']+)'\)/g)) assert.equal(zh[key],text,key)
+  for (const [,key,text] of read('ui/components/PeriodReport.js').matchAll(/t\('panel\.(period\.\w+)',\s*'([^']+)'\)/g)) assert.equal(zh[key],text,key)
   assert.ok(keys.length>160)
   for(const key of keys){assert.ok(zh[key] && en[key],key);assert.equal(modules.get('core/locale').EN_PANEL['panel.'+key],en[key])}
 })

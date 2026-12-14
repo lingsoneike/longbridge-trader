@@ -100,4 +100,14 @@ s.test('teams require the locked simulator and a matching source',async()=>{
   const mixed=createObserveTool({...base(),settings:{paperOnly:true},teams:()=>({mode:'broker-paper'})})
   await assert.rejects(()=>mixed({view:'teams',format:'json'}),/尚未核实/)
 })
+s.test('a previous report never falls back to today from an older provider or another mode', async()=>{
+  let calls=0
+  const report=()=>{calls++;return {available:true,day:{},week:{}}}
+  for(const mode of ['broker-paper','live','paper']) {
+    const tool=createObserveTool({...base(),effectiveMode:()=>mode,settings:{paperOnly:true},report})
+    for(const format of ['json','text']) await assert.rejects(()=>tool({view:'report',period:'previous',format}),
+      mode==='paper'?/上期报告尚未核实/:/仅支持本地模拟/)
+  }
+  assert.equal(calls,2)
+})
 await s.run()

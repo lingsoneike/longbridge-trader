@@ -387,11 +387,23 @@
   },
   {
     "name": "lb_observe",
-    "description": "运行观测（只读）。view=health（默认）看模式、对账、保护锁、未解决实盘意图、巡检与调用计数；view=events 看本次启动最近几次工具调用与错误（limit、since）；view=teams 区分已启用团队、一次性定时研究和本地试点；view=trial 查看本地模拟评分试用（仅复盘，不能批准、回滚或改变交易模型）；view=evaluation 看本地模拟相对现金、空仓回撤、费用侵蚀和团队试点当前配置的已核实回合；view=watch 看模拟时段与订单记录检查（非实时行情）；view=report 看本地模拟今日/本周按币种与计划汇总的成交、费用与已实现盈亏；view=learning 看学习样本、弱样本、模型代与最近一次 apply。",
+    "description": "运行观测（只读）。view=health（默认）看模式、对账、保护锁、未解决实盘意图、巡检与调用计数；view=events 看本次启动最近几次工具调用与错误（limit、since）；view=teams 查看团队、研究进度和本地试点，指定 pipeline 可诊断未运行原因；view=tape 只读长桥逐笔成交与时效，不触发撮合；view=trial 查看本地模拟评分试用（仅复盘，不能批准、回滚或改变交易模型）；view=evaluation 看本地模拟相对现金、空仓回撤、费用侵蚀和团队试点当前配置的已核实回合；view=watch 看模拟时段、订单检查与缺口，JSON 含本周及上周分时记录（非行情）；view=report 看本地模拟日周检查覆盖和按币种与计划汇总的成交、费用与已实现盈亏；view=learning 看学习样本、弱样本、模型代与最近一次 apply。",
     "parameters": {
       "view": {
         "type": "string",
-        "description": "health（默认）/ events / learning / teams / watch（teams 和 watch 仅锁定实盘的模拟环境） / report / evaluation / trial（后三项仅本地模拟）。"
+        "description": "health（默认）/ events / learning / teams / tape / watch（中间三项仅锁定实盘的模拟环境） / report / evaluation / trial（后三项仅本地模拟）。"
+      },
+      "pipeline": {
+        "type": "string",
+        "description": "teams 可选：诊断一个已启用团队的计划编号。tape 必填：仅含一只港股的团队计划编号。"
+      },
+      "period": {
+        "type": "string",
+        "enum": [
+          "current",
+          "previous"
+        ],
+        "description": "仅 report：current（默认）今日和本周，previous 昨日和上周（须锁定实盘），按北京时间。"
       },
       "limit": {
         "type": "number",
@@ -443,11 +455,11 @@
   },
   {
     "name": "lb_outlook",
-    "description": "审计视图：长短线两池的实际业绩（胜率、已实现盈亏、佣金）+ 各角色预判的命中率与 Brier 分数 + 「高置信度但判错」的条数 + 当前证据强度能支撑多高的置信度。策略调度 Agent 调整权重前应该先看这里。",
+    "description": "仅本地模拟模式只读复盘：按币种看模拟损益和费用，按角色对比预判命中率、申报与采用概率的 Brier 误差及高把握误判，列出未计分原因和当前证据强度。不是团队业绩或交易授权。",
     "parameters": {
       "days": {
         "type": "number",
-        "description": "统计窗口天数，默认 30，最多 365。"
+        "description": "成交和预判结算窗口天数，默认 30，最多 365。未结预判看全部。"
       }
     }
   },

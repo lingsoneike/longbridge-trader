@@ -244,11 +244,26 @@ s.test('reconcileLiveIntents reports a freshly submitted, unreported intent as t
     ],
     matched: 0,
     settled: 0,
-    unknown: 0,
+    unknown: 1,
     stale: 0,
     examined: 1,
     at: NOW,
   })
+  assert.match(describeReconcile(result), /尚未核实回报.*不要重复提交/)
+  assert.match(reconcileGateRefusal({ checked: true, unknown: result.unknown }), /RECONCILE_PENDING/)
+})
+
+s.test('unknown status never binds an id or overwrites earlier valid evidence', () => {
+  for (const status of [undefined, '', 'Unknown', 999]) {
+    for (const orderId of [null, 'O7']) {
+      const intent = { clientRequestId: 'c7', orderId, ticketId: 'T7', state: orderId ? 'partial' : 'unknown', at: NOW }
+      const result = reconcileLiveIntents({ intents: [intent], orders: [{ orderId: 'O7', remark: 'lbt:T7', status }], now: NOW })
+      assert.equal(result.unknown, 1)
+      assert.equal(result.matched, 0)
+      assert.equal(result.unresolved[0].reason, 'UNKNOWN_STATUS')
+      assert.deepEqual(result.patches, [])
+    }
+  }
 })
 
 s.test('reconcileLiveIntents reports an overdue, absent order as a real unknown', () => {
@@ -456,7 +471,7 @@ s.test('reconcileLiveIntents tolerates non-array and dirty list entries', () => 
     ],
     matched: 0,
     settled: 0,
-    unknown: 0,
+    unknown: 1,
     stale: 0,
     examined: 1,
     at: NOW,
@@ -509,7 +524,7 @@ s.test('describeReconcile stays explicit when there is nothing to reconcile', ()
 
 s.test('describeReconcile leads with the unknown count and points at the broker statement', () => {
   const line = describeReconcile({ examined: 2, unknown: 1, settled: 1, stale: 0 })
-  assert.equal(line, '1 笔提交结果未知（券商委托里找不到），不要当没成交，先查券商流水。')
+  assert.equal(line, '1 笔提交结果未知（未能核实唯一有效的券商回报），不要重复提交，先查券商流水。')
   assert.match(line, /结果未知/)
   assert.match(line, /券商流水/)
 })

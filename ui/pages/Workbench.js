@@ -32,6 +32,7 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
       portfolio: [t('panel.desk.portfolio', '共享模拟额度待审核'), t('panel.desk.portfolioHint', '检查各计划共用的限额。审核额度不会提交订单。')],
       resume: [t('panel.desk.resume', '模拟任务已中断'), t('panel.desk.resumeHint', '先核对订单和剩余时间，再决定是否恢复。')],
       failed: [t('panel.desk.failed', '上次团队研究未完成'), t('panel.desk.failedHint', '这是只读研究，不会下单。请检查中断原因。')],
+      stopUnknown: [t('panel.research.verifyStop','请核对研究停止结果'),t('panel.research.stopFault','停止记录未确认。重启前请核对原任务配置，不要直接重试。')],
       running: [t('panel.desk.running', '团队正在研究'), t('panel.desk.runningHint', '只读分析，不会提交交易。进度来自团队最近一次回报。')],
       timed: [t('panel.team.active','正在处理定时研究'), t('panel.team.scope','定时研究只运行一次，不会下单。模拟试点另行管理。')],
       cycle: [t('panel.desk.cycle', '本地模拟轮次已开启'), t('panel.desk.cycleHint', '开启轮次不代表 Agent 正在下单。可查看待办、结束轮次或暂停。')],
@@ -47,7 +48,7 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
     const open = () => topic === 'refresh' ? onRefresh() : onOpen(topic, requestId, false, pipeline, ticket?.id)
     const buy = ['buy','Buy'].includes(ticket?.side)
     const side = buy ? t('panel.desk.buy', '买入') : ['sell','Sell'].includes(ticket?.side) ? t('panel.desk.sell', '卖出') : '—'
-    const warning = ['unknown','stale','watchStale','watchIssue','overdue','orders','partial','budget','risk','failed','resume'].includes(kind)
+    const warning = ['unknown','stale','watchStale','watchIssue','overdue','orders','partial','budget','risk','failed','resume','stopUnknown'].includes(kind)
     return h('article', { className: 'lbw-task' + (warning ? ' lbw-warning' : '') },
       h('div', { className: 'lbw-copy' },
         pipeline ? h('small', null, name(data,pipeline), ' · ', pipeline) : null,
@@ -95,7 +96,8 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
         mark('crews'),h('span',null,h('strong',null,name(data,row.pipeline)),
           h('small',null,t('panel.team.timer','定时研究：'),labels[row.status] || unknown,row.slot!==null ? ' · '+new Date(row.slot).toLocaleString() : ''),
           row.missing && h('small',null,t('panel.team.missing','尚未设置研究标的')),
-          data.mode==='paper' && h('small',null,t('panel.team.pilot','本地试点：'),pilots[row.pilot] || unknown)),t('panel.team.details','查看研究'),mark('next'))),
+          data.mode==='paper' && h('small',null,t('panel.team.pilot','本地试点：'),pilots[row.pilot] || unknown)),
+          ['armed','dispatching'].includes(row.status) ? t('panel.research.manageSlot','查看或停止本次研究') : t('panel.team.details','查看研究'),mark('next'))),
       onDraft && group(b(t('panel.team.ask','请 Agent 检查团队（草稿）'),()=>ask(()=>onDraft({whenDraftExists:'keep',prompt:t('panel.team.prompt','请只读核对 lb_status、lb_observe 的 teams 和 watch，逐队说明研究是否在运行、模拟试点是否开启、还缺什么。不要切换模式、设置定时任务、重跑、授权或交易。')})))))
   }
   function Watch({ data, stale, onOpen, onRefresh }) {
@@ -156,12 +158,14 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
           hasWork && !model.first && !planning ? h('section',{className:'lbw-task'},h('div',null,h('h2',null,t('panel.desk.daily','查看投资近况')),h('p',null,t('panel.desk.dailyHint','先核对持仓和订单。需要新的分析时，可随时新建需求。'))), b(t('panel.desk.assets','我的投资'),()=>select('assets'),true)) : null,
           data.mode === 'paper' && !planning && !guard.length ? b(t('panel.period.open','查看今日与本周复盘'), () => select('assets')) : null,
           hasWork ? h(Activity,{p,model}) : null) : null,
-        page === 'assets' ? h(React.Fragment,null,h(PeriodReport,{data,stale}),trial,h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.account','资金与持仓')),group(link('account',t('panel.desk.positions','查看持仓和盈亏')),link('orders'),link('proposals'),link('pipelines'))),h(Activity,{p,model})) : null,
+        page === 'assets' ? h(React.Fragment,null,h(PeriodReport,{data,stale,draft:onDraft}),trial,h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.account','资金与持仓')),group(link('account',t('panel.desk.positions','查看持仓和盈亏')),link('orders'),link('proposals'),link('pipelines'))),h(Activity,{p,model})) : null,
         page === 'agent' ? h(React.Fragment,null,
           h(Teams,{p,ask}),
           h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.control','权限与人工接管')),
             h('p',null,data.mode === 'paper' ? t('panel.desk.local','本地模拟只写本地账本。暂停任务不会撤销已有订单。') : data.mode === 'broker-paper' && data.brokerPaperReadOnly ? t('panel.home.readhint','可以帮你查账户和订单，不能下单或撤单。') : t('panel.desk.scope','仅在已有权限内操作。撤销授权不会取消已提交的订单。')),
-            group(data.mode === 'paper' ? link('pilots',t('panel.desk.pause','查看或暂停模拟任务')) : null, data.agentPaperPairingAvailable ? link('pairing',t('panel.desk.revoke','查看或撤销授权')) : null,link('orders'),link('diagnostics'))),
+            group(data.mode === 'paper' ? link('pilots',t('panel.research.pausePilot','查看或暂停本地试点')) : null,
+              ...(model.teams || []).filter(x=>['armed','dispatching'].includes(x.status)).map(x=>b(t('panel.research.manageSlot','查看或停止本次研究'),()=>onOpen('research',null,false,x.pipeline),false,{key:x.pipeline})),
+              data.agentPaperPairingAvailable ? link('pairing',t('panel.desk.revoke','查看或撤销授权')) : null,link('orders'),link('diagnostics'))),
           trial,
           h(Watch,{data,stale,onOpen,onRefresh:p.onRefresh}),h(Activity,{p,model}),h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.assist','分析与研究')),
             h('p',null,t('panel.home.draftHint','检查请求只生成草稿，由你发送。已有草稿会保留。')),

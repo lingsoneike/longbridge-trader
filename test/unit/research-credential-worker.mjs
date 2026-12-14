@@ -5,7 +5,8 @@ import { createCredentialResearchWorker, pinResearchCredentials, researchCredent
 const runtime = { endpoint: 'https://no-network.invalid/v1/chat/completions', model: 'offline', sha256: 'a'.repeat(64), release: 'b'.repeat(32) }
 const target = { mode: 'paper', pipeline: 'PL000001' }
 const scope = researchCredentialScope(runtime, target)
-const request = { ...target, context: { orderAuthority: false }, ensureCurrent() {}, signal: new AbortController().signal }
+const context = { schema:'longbridge-research-input-v1', symbols:['700.HK'], factsAvailable:false, rules:[], orderAuthority:false }
+const request = { ...target, context, ensureCurrent() {}, signal: new AbortController().signal }
 const unavailable = { code: 'RESEARCH_CREDENTIAL_UNAVAILABLE', message: 'RESEARCH_CREDENTIAL_UNAVAILABLE' }
 
 test('credential address pins mode, pipeline, build, model and destination independently', () => {
@@ -56,6 +57,48 @@ test('pin detects provider and method replacement, and rejects unknown wrappers'
   assert(!pin.current(service))
   assert.throws(() => pin.readRecord(scope.key), unavailable)
   assert.equal(reads, 0)
+})
+
+test('tape requires its own record pinned to one instrument and never falls back to rules only', async () => {
+  const pin = tapeSymbol => researchCredentialScope({ ...runtime, tapeSymbol }, target)
+  const scoped = pin('700.HK')
+  assert.equal(new Set([scope.key, scoped.key, pin('2801.HK').key]).size, 3)
+  for (const bad of [undefined, null, 'AAPL.US', '700.HK\n', '700.HK --help', ['700.HK']]) assert.throws(() => pin(bad))
+  let reads = 0, queries = 0
+  const store = { async readRecord(key) {
+    assert.equal(key,scoped.key)
+    return ++reads === 1 ? null : { kind:'api-key', key:'fixture-only' }
+  } }
+  const worker = createCredentialResearchWorker(store, scoped, async (pipeline, mode) => {
+    queries++
+    return { pipeline, mode, symbol:'700.HK', state:'closed', orderAuthority:false }
+  })
+  for (const symbols of [['2801.HK'], ['700.HK','2801.HK']]) {
+    await assert.rejects(worker.runResearch({ ...request, context:{ ...context, symbols } }), unavailable)
+  }
+  assert.equal(reads,0)
+  await assert.rejects(worker.runResearch(request), unavailable)
+  assert.equal(queries,0)
+  await assert.rejects(worker.runResearch(request), {code:'RESEARCH_TAPE_UNAVAILABLE'})
+  assert.equal(queries,1)
+  assert.equal(reads,2)
+})
+
+test('a rule expiring during credential I/O prevents tape reads and process launch for both versions', async t => {
+  let clock, reads = 0, queries = 0
+  t.mock.method(Date,'now',()=>clock)
+  const input = { ...context, rules:[{ id:'K-00000000-0000-0000-0000-000000000001', version:1,
+    effect:'deny', symbol:null,conditions:[{key:'fixture',equals:true,maxAgeMs:100}], expiresAt:2000 }] }
+  for (const pin of [scope,researchCredentialScope({...runtime,tapeSymbol:'700.HK'},target)]) {
+    clock = 1999
+    const worker = createCredentialResearchWorker({ async readRecord() {
+      reads++; clock = 2000
+      return {kind:'api-key',key:'fixture-only'}
+    } },pin,()=>{ queries++ })
+    await assert.rejects(worker.runResearch({...request,context:input}),{code:'RESEARCH_SCOPE_CHANGED'})
+  }
+  assert.equal(reads,2)
+  assert.equal(queries,0)
 })
 
 test('revocation while reading a credential prevents release startup', async () => {

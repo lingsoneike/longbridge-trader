@@ -23,7 +23,7 @@ const writeCreds = (file, appKey, kind) => writeFileSync(file, JSON.stringify({ 
 writeCreds(liveFile, 'fixture-live-key', 'live')
 writeCreds(paperFile, paperKey, 'paper')
 let paperSubmits = 0, liveWrites = 0, orderReads = 0, previewOrders, dropSubmitReply = false
-let paperReplaces = 0, acknowledgeReplace = false
+let paperReplaces = 0, acknowledgeReplace = false, beforeReply
 const baseTrade = fake.contexts.trade
 const paperTrade = {
   ...baseTrade,
@@ -45,6 +45,7 @@ const paperTrade = {
     // Resting fake order, so the authenticated cancellation path is testable.
     Object.assign(fake.state.orders.at(-1), { status: 'New', executedQuantity: 0, executedPrice: 0 })
     if (dropSubmitReply) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+    if (beforeReply) await beforeReply()
     return result
   },
 }
@@ -58,7 +59,7 @@ setContextsProvider(creds => ({ ...fake.contexts, trade: creds.appKey.startsWith
 
 const app = await boot({ mode: 'live', paperOnly: true, allowBrokerPaperOrders: true, allowAgentPaperPairing: true,
   credentialsFile: liveFile, paperCredentialsFile: paperFile, stateFile, verifyEvidence: false,
-  toolExposure: 'custom', toolsets: { intel: true }, liveFillWaitMs: 0, watchdogEnabled: false,
+  toolExposure: 'custom', toolsets: { intel: true, market: true }, useCli: false, liveFillWaitMs: 0, watchdogEnabled: false,
 })
 const call = (route, body, headers) => app.call(`${path}/${route}`, body === undefined ? {} : { method: 'POST', body, headers })
 const marker = { origin: undefined, 'x-longbridge-operator': '1' }
@@ -190,17 +191,10 @@ s.test('preflight checks the exact signed paper ticket and account without leavi
   await reject('action', { ...body, pipeline: 'PL000099' }, 'BROKER_PAPER_TICKET_SCOPE', marker)
   gate.browser = false
   try { await reject('action', body, 'BROWSER_OPERATOR_REQUIRED', marker) } finally { gate.browser = true }
-  writeCreds(paperFile, `${paperKey}-changed`, 'paper')
-  try { await reject('action', body, 'BROKER_PAPER_TICKET_SCOPE', marker) } finally { writeCreds(paperFile, paperKey, 'paper') }
   previewOrders = () => [{ orderId: 'bad-status', status: 'InvalidStatus' }]
   try { await reject('action', body, 'BROKER_PAPER_PREFLIGHT_RECONCILE', marker) } finally { previewOrders = null }
   previewOrders = () => [{ orderId: 'duplicate', status: 'New' }, { orderId: 'duplicate', status: 'New' }]
   try { await reject('action', body, 'BROKER_PAPER_PREFLIGHT_RECONCILE', marker) } finally { previewOrders = null }
-  previewOrders = () => { writeCreds(paperFile, `${paperKey}-changed`, 'paper'); return [] }
-  try { await reject('action', body, 'PAPER_ACCOUNT_CHANGED', marker) } finally {
-    previewOrders = null
-    writeCreds(paperFile, paperKey, 'paper')
-  }
   const result = await ok('action', body, marker)
   assert.deepEqual(result, { ticketId, pipeline, venue: 'broker-paper', checksPassed: true, reconcileChecked: true,
     readOnly: true, authorized: false, submitted: false })
@@ -225,12 +219,33 @@ s.test('preflight checks the exact signed paper ticket and account without leavi
   assert.ok(opened.crew.id)
 })
 s.test('one signed paper submit and scoped cancellation, with credential and auth rejection', async () => {
+  const execute = app.tools.get('lb_agent_paper_execute_submit')
+  const pair = async () => JSON.parse(await app.tools.get('lb_agent_paper_pairing').execute({}, { agent: fixtureActor })).requestId
+  const bind = requestId => ({ action:'agent-paper-pairing-bind', pipeline, requestId, confirm:'BIND_AGENT_PAPER_TRADE_REQUEST' })
+  const pending = await pair()
   writeCreds(paperFile, `${paperKey}-changed`, 'paper')
   await reject('action', phase('execute', ticketId), 'BROKER_PAPER_TICKET_SCOPE', marker)
   writeCreds(paperFile, paperKey, 'paper')
+  const returned = await ok('snapshot')
+  const scope = await ok('action', { ...pairingList, pipeline }, marker)
+  assert.deepEqual(returned.brokerPaperOperatorTickets, [])
+  assert.deepEqual(scope, { pipeline, grants:[], pending:[] })
+  await reject('action', bind(pending), 'AGENT_PAIRING_EXPIRED', marker)
+  await reject('action', phase('execute',ticketId), 'BROKER_PAPER_TICKET_SCOPE', marker)
+  await assert.rejects(execute.execute({ pipeline,ticketId }, { agent:fixtureActor }), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  await ok('action', bind(await pair()), marker)
+  await assert.rejects(execute.execute({ pipeline,ticketId }, { agent:fixtureActor }), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  // A fresh grant alone does not suffice. Use a distinct order, not a retry.
+  const fresh = await ok('action', { ...proposal, clientRequestId:'fresh-after-rotation', price:409.8 }, marker)
+  assert.notEqual(fresh.ticketId, ticketId)
+  ticketId = fresh.ticketId
+  await ok('action', phase('review',ticketId), marker)
+  await assert.rejects(execute.execute({ pipeline,ticketId }, { agent:fixtureActor }), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  const freshRequest = JSON.parse(await app.tools.get('lb_agent_paper_request_submit').execute({ pipeline,ticketId }, { agent:fixtureActor }))
+  await ok('action', { action:'agent-paper-request-approve', requestId:freshRequest.requestId, pipeline, confirm:'AUTHORIZE_ONE_PAPER_SUBMIT' }, marker)
+  assert.equal(paperSubmits + liveWrites, 0)
   gate.browser = false
   try { await reject('action', phase('execute', ticketId), 'BROWSER_OPERATOR_REQUIRED', marker) } finally { gate.browser = true }
-  const execute = app.tools.get('lb_agent_paper_execute_submit')
   await assert.rejects(execute.execute({ pipeline, ticketId }, { agent: { id: fixtureActor.id } }), /AGENT_PAPER_APPROVAL_REQUIRED/)
   const done = JSON.parse(await execute.execute({ pipeline, ticketId }, { agent: fixtureActor }))
   await assert.rejects(execute.execute({ pipeline, ticketId }, { agent: fixtureActor }), /AGENT_PAPER_APPROVAL_REQUIRED/)
@@ -245,10 +260,6 @@ s.test('one signed paper submit and scoped cancellation, with credential and aut
   assert.notEqual(duplicate.status, 200, duplicate.text)
   assert.equal(paperSubmits, 1)
   await reject('action', { action: 'order-cancel', orderId }, 'CONFIRM_REQUIRED', marker)
-  const cancel = { action: 'order-cancel', orderId, confirm: 'CANCEL_BROKER_PAPER' }
-  writeCreds(paperFile, `${paperKey}-changed`, 'paper')
-  await reject('action', cancel, 'BROKER_PAPER_ORDER_SCOPE', marker)
-  writeCreds(paperFile, paperKey, 'paper')
   const cancelArgs = { pipeline, orderId }
   const executeCancel = app.tools.get('lb_agent_paper_execute_cancel')
   await assert.rejects(executeCancel.execute(cancelArgs, { agent: fixtureActor }), /AGENT_PAPER_APPROVAL_REQUIRED/)
@@ -384,7 +395,7 @@ s.test('isolated schedule receipt wakes one fixture Actor proposal; one authoriz
 
 s.test('manual browser replace is exact, less aggressive and dispatched only once', async () => {
   const submit = async (suffix) => {
-    const { ticketId } = await ok('action', { ...proposal, clientRequestId: `manual-replace-${suffix}` }, marker)
+    const { ticketId } = await ok('action', { ...proposal, price:409.6, clientRequestId: `manual-replace-${suffix}` }, marker)
     await ok('action', phase('review', ticketId), marker)
     await ok('action', phase('execute', ticketId), marker)
     return fake.state.orders.at(-1)
@@ -411,16 +422,6 @@ s.test('manual browser replace is exact, less aggressive and dispatched only onc
   }
   previewOrders = () => { gate.browser = false; return [row] }
   try { await reject('action', replace, 'BROWSER_OPERATOR_REQUIRED', marker) } finally { gate.browser = true; previewOrders = null }
-  writeCreds(paperFile, `${paperKey}-changed`, 'paper')
-  try {
-    assert.equal(await canReplace(), false)
-    await reject('action', replace, 'BROKER_PAPER_ORDER_SCOPE', marker)
-  } finally { writeCreds(paperFile, paperKey, 'paper') }
-  previewOrders = () => { writeCreds(paperFile, `${paperKey}-changed`, 'paper'); return [row] }
-  try { await reject('action', replace, 'PAPER_ACCOUNT_CHANGED', marker) } finally {
-    previewOrders = null
-    writeCreds(paperFile, paperKey, 'paper')
-  }
   assert.equal(paperReplaces, before)
   assert.ok(orderReads >= orderReadBefore + 10, 'replace checks fresh broker rows, not the snapshot cache')
   const responses = await Promise.all([call('action', replace, marker), call('action', replace, marker)])
@@ -457,8 +458,113 @@ s.test('manual browser replace is exact, less aggressive and dispatched only onc
   } finally { previewOrders = null; resumeRead([third]) }
   assert.equal((await duringModeChange).json.error.code, 'MODE_CHANGED')
   assert.equal(await canReplace(third.orderId), false)
+  const fourth = await submit('credential-change')
+  const changed = { ...replace, orderId:fourth.orderId }
+  const cancel = { action:'order-cancel', orderId:fourth.orderId, confirm:'CANCEL_BROKER_PAPER' }
+  assert.equal(await canReplace(fourth.orderId), true)
+  previewOrders = () => { writeCreds(paperFile, `${paperKey}-changed`, 'paper'); return [fourth] }
+  try {
+    await reject('action', changed, 'PAPER_ACCOUNT_CHANGED', marker)
+    previewOrders = null
+    assert.equal(await canReplace(fourth.orderId), false)
+    await reject('action', changed, 'BROKER_PAPER_ORDER_SCOPE', marker)
+    await reject('action', cancel, 'BROKER_PAPER_ORDER_SCOPE', marker)
+  } finally { previewOrders = null; writeCreds(paperFile, paperKey, 'paper') }
+  const restored = (await ok('snapshot')).orders.rows.find(o => o.id === fourth.orderId)
+  assert.deepEqual([restored.ours,restored.cancelable,restored.replaceable], [true,false,false])
+  await reject('action', changed, 'BROKER_PAPER_ORDER_SCOPE', marker)
+  await reject('action', cancel, 'BROKER_PAPER_ORDER_SCOPE', marker)
+  assert.deepEqual(fake.state.cancelled, cancellations)
   assert.equal(paperReplaces, before + 2)
   assert.equal(liveWrites, 0)
+})
+
+s.test('observed rotation during read-only preflight invalidates the ticket even on return', async () => {
+  const before = paperSubmits
+  const preview = async (price, name) => {
+    const {ticketId} = await ok('action', { ...proposal, price, clientRequestId:name }, marker)
+    await ok('action', phase('review',ticketId), marker)
+    return { action:'broker-paper-preflight', confirm:'CHECK_BROKER_PAPER', pipeline, ticketId }
+  }
+  const body = await preview(407.8,'preflight-rotation')
+  previewOrders = () => { writeCreds(paperFile, `${paperKey}-changed`, 'paper'); return [] }
+  try { await reject('action', body, 'PAPER_ACCOUNT_CHANGED', marker) } finally {
+    previewOrders = null
+    writeCreds(paperFile, paperKey, 'paper')
+  }
+  await ok('snapshot')
+  await reject('action', body, 'BROKER_PAPER_TICKET_SCOPE', marker)
+  const waiting = await preview(407.6,'preflight-return')
+  let resume, started
+  const reading = new Promise(resolve => { started = resolve })
+  const delayed = new Promise(resolve => { resume = resolve })
+  previewOrders = () => { started(); return delayed }
+  const inFlight = call('action', waiting, marker)
+  try {
+    await reading
+    previewOrders = null
+    writeCreds(paperFile, `${paperKey}-changed`, 'paper')
+    await ok('snapshot')
+    await reject('action', waiting, 'BROKER_PAPER_TICKET_SCOPE', marker)
+    writeCreds(paperFile, paperKey, 'paper')
+    await ok('snapshot')
+  } finally { previewOrders = null; writeCreds(paperFile, paperKey, 'paper'); resume([]) }
+  assert.equal((await inFlight).json.error.code, 'MODE_CHANGED')
+  assert.equal(paperSubmits, before)
+})
+
+s.test('late broker acceptance is journaled without recreating cancel or replace authority', async () => {
+  const issued = await ok('action', { ...proposal, price:407.4, clientRequestId:'late-acceptance' }, marker)
+  await ok('action', phase('review', issued.ticketId), marker)
+  const before = paperSubmits
+  assert.ok(app.tools.has('lb_observe'))
+  const health = async () => JSON.parse(await app.tools.get('lb_observe').execute({view:'health',format:'json'},{})).data
+  let observations
+  beforeReply = async () => {
+    writeCreds(paperFile, `${paperKey}-changed`, 'paper')
+    const other = await health()
+    writeCreds(paperFile, paperKey, 'paper')
+    const original = await health()
+    observations = [other.reconcile.checked, original.reconcile.checked]
+  }
+  try { await ok('action', phase('execute', issued.ticketId), marker) }
+  finally { beforeReply = null; writeCreds(paperFile, paperKey, 'paper') }
+  assert.deepEqual(observations,[false,false])
+  const accepted = fake.state.orders.at(-1)
+  const view = await ok('snapshot')
+  const order = view.orders.rows.find(row => row.id === accepted.orderId)
+  assert.deepEqual([order.ours,order.cancelable,order.replaceable],[true,false,false])
+  assert.deepEqual(view.brokerPaperOperatorTickets, [])
+  await reject('action', phase('execute',issued.ticketId), 'BROKER_PAPER_TICKET_SCOPE', marker)
+  assert.equal(paperSubmits, before+1)
+})
+
+s.test('invalid token clears management drafts, pending requests and direct grants without switching mode', async () => {
+  const operator = { id:'management-before-rotation' }, direct = { id:'direct-before-rotation' }
+  const pair = async (agent,confirm) => {
+    const {requestId} = JSON.parse(await app.tools.get('lb_agent_paper_pairing').execute({}, {agent}))
+    await ok('action', { action:'agent-paper-pairing-bind', requestId, pipeline, confirm }, marker)
+  }
+  await pair(operator,'BIND_AGENT_PAPER_MANAGE')
+  await pair(direct,'BIND_AGENT_PAPER_DIRECT')
+  const operation = 'pause-pipeline'
+  const management = app.tools.get('lb_agent_paper_request_management')
+  const draft = JSON.parse(await management.execute({ pipeline,operation }, { agent:operator }))
+  const requests = { action:'agent-paper-management-list', pipeline }
+  assert.equal((await ok('action', requests, marker)).pending.length,1)
+  const before = paperSubmits
+  writeCreds(paperFile, paperKey, 'live')
+  try {
+    await reject('action', requests, 'MODE_CHANGED', marker)
+    await assert.rejects(app.tools.get('lb_agent_paper_pairing').execute({}, {agent:direct}), /PAPER_PAIRING_UNAVAILABLE/)
+  } finally { writeCreds(paperFile, paperKey, 'paper') }
+  assert.equal((await ok('snapshot')).mode, 'broker-paper')
+  assert.deepEqual((await ok('action',requests,marker)).pending,[])
+  await assert.rejects(management.execute({pipeline,operation}, {agent:direct}), /AGENT_PAPER_SCOPE/)
+  await pair(operator,'BIND_AGENT_PAPER_MANAGE')
+  await reject('action', { action:'agent-paper-management-apply', requestId:draft.id, pipeline, operation, confirm:'APPLY_AGENT_PAPER_MANAGEMENT' }, 'AGENT_PAPER_REQUEST_EXPIRED', marker)
+  assert.equal(paperSubmits,before)
+  assert.equal(liveWrites,0)
 })
 
 s.test('knowledge needs a separate scoped grant and produces no tickets', async () => {

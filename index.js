@@ -81,6 +81,7 @@ import {
 } from './lib/tools/crew.js'
 import { createPerformanceReport } from './lib/performance-report.js'
 import { createOutlookReport } from './lib/outlook-report.js'
+import { createReviewProblem } from './lib/review-sources.js'
 import { createLearningReport } from './lib/learning-report.js'
 import { pendingTicketsFor as collectPendingTicketsFor } from './lib/pending-tickets.js'
 import { prospectiveNotionalOf } from './lib/order-notional.js'
@@ -110,7 +111,7 @@ import { FEED_SOURCE, fetchPublicQuotes, quoteAgeMs } from './lib/feed.js'
 // Line separator kept as a constant so multi-line tool output stays readable
 // without escape-heavy literals all over the file.
 const NL = String.fromCharCode(10)
-import { PaperLedger, currencyOf, SHORT_MARGIN_RATIO } from './lib/paper.js'
+import { PaperLedger, currencyOf, matchesPaperReplay, SHORT_MARGIN_RATIO } from './lib/paper.js'
 import { validateOrder, describeOrder, marketOf, currencyOfSymbol, limitFor } from './lib/risk.js'
 // Kelly / payoff-math cross-check. Pure functions: they never place or size an
 // order by themselves; lb_propose only uses them to flag a size that is out of
@@ -176,8 +177,10 @@ import { ORDERS_DESCRIPTION, ORDERS_PARAMETERS, createOrdersTool } from './lib/t
 import { STATUS_DESCRIPTION, STATUS_PARAMETERS, createStatusTool } from './lib/tools/status.js'
 import { GUARD_DESCRIPTION, GUARD_PARAMETERS, createGuardTool } from './lib/tools/guard.js'
 import { createSimulationWatch } from './lib/simulation-watch.js'
+import { createWatchHistory } from './lib/watch-history.js'
 import { paperPeriodReport } from './lib/paper-period-report.js'
 import { teamActivity } from './lib/team/activity.js'
+import { createResearchTape } from './lib/team/research-tape.js'
 import { createPaperTrial } from './lib/paper-trial.js'
 import { paperEvaluation } from './lib/paper-evaluation.js'
 import { OBSERVE_DESCRIPTION, OBSERVE_PARAMETERS, createObserveTool } from './lib/tools/observe.js'
@@ -211,7 +214,6 @@ import { createUsage } from './lib/usage.js'
 import { TOOL_CATALOG, visibleToolNames, paperOnlyRefusal } from './lib/tool-catalog.js'
 import { saveOrThrow, stateSnapshot, restoreSnapshot, commitPanelState } from './lib/persistence.js'
 import {
-  confidenceAudit,
   createForecast,
   forecastStats,
   loadForecasts,
@@ -265,6 +267,7 @@ import {
   pruneLiveIntents,
   upsertLiveIntent,
 } from './lib/live-journal.js'
+import { journalScope, paperJournalRef } from './lib/paper-journal-scope.js'
 import { credentialsHint } from './lib/credentials-hint.js'
 import { matchUnresolvedIntents, isUnresolvedIntent } from './lib/live-sync.js'
 import { marketClock, marketOfCurrency, normalizeMarket, sessionState, tradingDayKey, boardLot, describeSession } from './lib/market.js'
@@ -496,11 +499,43 @@ export function apply(ctx, config) {
         ? persisted.mode
         : settings.mode
   let modeEpoch = 0
-  const simulationWatch = paperOnly ? createSimulationWatch({
-    scope: () => ({ mode: effectiveMode(), epoch:modeEpoch }), now:sessionNow,
+  let observedPaperRef
+  const testClock = Number.isFinite(settings.testNow)
+  const history = paperOnly ? createWatchHistory({
+    file: `${teamExpandHome(stateFile)}.watch${testClock ? '.test' : ''}.sqlite`, testClock,
     markets:settings.allowedMarkets, holidays:settings.marketHolidays,
-    localLedger:() => paper, brokerJournal:() => persisted.liveOrders,
+    // No migration of the former shared intent-journal bucket: it cannot
+    // establish which credential was checked at the time.
+    identity: mode => mode === 'broker-paper' ? (observedPaperRef ? ['intent-journal',observedPaperRef] : null) :
+      (Number.isFinite(Date.parse(paper.state.createdAt)) ? [paper.file,paper.state.createdAt] : null),
   }) : null
+  if (history) ctx.effect(() => history.close, 'longbridge-trader: simulation check history')
+  const simulationWatch = paperOnly ? createSimulationWatch({
+    scope: () => ({ mode: effectiveMode(), epoch:modeEpoch, paperRef:observedPaperRef, localRef:paper.state.createdAt }), now:sessionNow,
+    markets:settings.allowedMarkets, holidays:settings.marketHolidays, history,
+    localLedger:checkedLocalLedger, brokerJournal:() => persisted.liveOrders,
+  }) : null
+  // Never reload, repair or adopt another writer's state during a check. A
+  // failed read can invalidate an earlier observation, but can't add a tick.
+  function checkedLocalLedger() {
+    if (!paper.loadProblem && !paper.recovered && matchesPaperReplay(paper)) return paper
+    paperTrial.invalidate()
+    simulationWatch?.invalidateLocal()
+    return null
+  }
+  function localReport(period = 'current') {
+    const ledger = checkedLocalLedger()
+    const now = sessionNow(), report = paperPeriodReport(ledger, { now, period })
+    if (!ledger) report.notes = ['本地模拟账本无法核对，暂停显示成交和盈亏。请先核对账本，不要按零成交处理。']
+    if (history && effectiveMode() === 'paper') {
+      const coverage = history.read('paper', now, period)
+      for (const name of period === 'previous' ? ['previousDay','previousWeek'] : ['day','week']) {
+        const part = coverage[name]
+        report[name].coverage = part ? { ...part, markets:part.markets.map(({periods,...totals}) => totals) } : null
+      }
+    }
+    return report
+  }
   const panelHandoff = createAgentPanelHandoff({
     scope: () => ({ mode: effectiveMode(), epoch: modeEpoch }), output: TEXT_OUTPUT,
   })
@@ -865,7 +900,24 @@ export function apply(ctx, config) {
   // proposals stay closed. Paper mode has no broker rows to reconcile.
   const bootId = randomUUID()
   let reconcileGate = initialReconcileGate(bootId)
+  let reconciledPaperRef = null
   let reconcileInFlight = null
+  async function journalForDisplay() {
+    const venue = effectiveMode(), epoch = modeEpoch, previousRef = observedPaperRef
+    const paperRef = venue === 'broker-paper' ? paperJournalRef((await paperCredentials())?.creds) : null
+    if (modeEpoch !== epoch) {
+      // The read itself can be the first observation of a rotation. Returning
+      // only a closed gate avoids reporting the previous account as checked.
+      if (venue !== 'broker-paper' || effectiveMode() !== venue || modeEpoch !== epoch + 1 ||
+          previousRef === paperRef || paperRef !== observedPaperRef) {
+        throw new Error('账户模式已切换，请重新读取状态。')
+      }
+      return { gate: initialReconcileGate(bootId), ...journalScope(persisted.liveOrders, venue, paperRef) }
+    }
+    const gate = venue !== 'broker-paper' || (paperRef && paperRef === reconciledPaperRef)
+      ? reconcileGate : initialReconcileGate(bootId)
+    return { gate, ...journalScope(persisted.liveOrders, venue, paperRef) }
+  }
   const idempotency = createIdempotency({ directory: `${teamExpandHome(stateFile)}.proposal-keys` })
 
   /** Persist an intent before the broker call; returns false if state.json failed. */
@@ -886,7 +938,7 @@ export function apply(ctx, config) {
   }
 
   /** Remember a broker order so lb_cancel_order can tell ours from everyone else's. */
-  function rememberLiveOrder({ orderId, symbol, pipeline, clientRequestId, ticketId, venue }) {
+  function rememberLiveOrder({ orderId, symbol, pipeline, clientRequestId, ticketId, venue, paperRef }) {
     const id = String(orderId || '').trim()
     if (!id) return false
     const patch = {
@@ -895,6 +947,7 @@ export function apply(ctx, config) {
       pipeline: pipeline || null,
       ticketId: ticketId || null,
       venue: venue === 'broker-paper' ? 'broker-paper' : 'live',
+      ...(venue === 'broker-paper' ? { paperRef } : {}),
       state: 'accepted',
     }
     if (clientRequestId) patch.clientRequestId = String(clientRequestId)
@@ -906,8 +959,9 @@ export function apply(ctx, config) {
    * OrderDetail does not expose clientRequestId, so the remark marker is the only
    * durable join key available to both sides. The join itself is pure and lives in
    * lib/live-sync.js; this wrapper only fetches and persists. */
-  async function syncLiveIntents(trade, orders = null, venue = effectiveMode()) {
+  async function syncLiveIntents(trade, orders = null, venue = effectiveMode(), paperRef = null) {
     if (!['broker-paper', 'live'].includes(venue) || venue !== effectiveMode()) return 0
+    if (venue === 'broker-paper' && paperOnly && !allowBrokerPaperOrders) return 0
     const liveOrders = persisted.liveOrders || []
     if (!liveOrders.some(isUnresolvedIntent)) return 0
     let rows = orders
@@ -919,7 +973,7 @@ export function apply(ctx, config) {
       }
     }
     if (venue !== effectiveMode() || liveOrders !== persisted.liveOrders) return 0
-    const result = matchUnresolvedIntents(liveOrders, rows, { upsertLiveIntent, venue })
+    const result = matchUnresolvedIntents(liveOrders, rows, { upsertLiveIntent, venue, paperRef, statusName: brokerStatusName })
     persisted.liveOrders = result.liveOrders
     if (result.changed) persistState()
     return result.changed
@@ -984,7 +1038,20 @@ export function apply(ctx, config) {
     }
   }
 
-  const { credentials, requireCredentials, paperCredentials, brokerPaperAccount } = createBrokerCredentials({
+  function observePaperSession(creds) {
+    const next = paperJournalRef(creds)
+    const previous = observedPaperRef
+    observedPaperRef = next
+    if (previous === undefined || previous === next || effectiveMode() !== 'broker-paper') return
+    // Returning to an earlier key permits read-only reconciliation, never
+    // restoring the grants, pending decisions or capabilities of that session.
+    modeEpoch++
+    clearBrokerSession()
+    panelHandoff.clear()
+    audit(auditFile, { event: 'broker-paper.session.invalidated', available: Boolean(next) })
+  }
+  const { credentials, requireCredentials, paperCredentials, brokerPaperAccount, refreshPaperSession } = createBrokerCredentials({
+    onPaperResolved: observePaperSession,
     ctx,
     settings,
     readCredentialsFile,
@@ -1195,11 +1262,13 @@ export function apply(ctx, config) {
     const mode = effectiveMode()
     if (mode !== 'live' && mode !== 'broker-paper') return null
     let trade = null
+    let paperRef = null
     let positions = []
     try {
       if (mode === 'broker-paper') {
         const resolved = await brokerPaperAccount()
         trade = resolved.trade
+        paperRef = paperJournalRef(resolved.creds)
         positions = await brokerPaperPositions(resolved)
       } else {
         const resolved = await credentials()
@@ -1212,7 +1281,7 @@ export function apply(ctx, config) {
     if (!trade) return { exposure: null, gate: null, note: '读不到券商账户，未计算敞口。' }
     let orders
     try {
-      orders = await brokerOrdersFor(trade, mode === 'broker-paper' ? 'broker-paper' : 'live')
+      orders = await brokerOrdersFor(trade, mode, paperRef)
     } catch (error) {
       return { exposure: null, gate: null, note: `读不到券商未成交委托：${explainError(error)}` }
     }
@@ -1285,8 +1354,6 @@ export function apply(ctx, config) {
   const outlookReport = createOutlookReport({
     money,
     table,
-    forecastStats,
-    confidenceAudit,
     aggregate,
   })
 
@@ -1599,6 +1666,8 @@ export function apply(ctx, config) {
     const ticketId = meta.ticketId || null
     const marker = liveIntentMarker(ticketId, clientRequestId)
     const brokerRemark = buildBrokerRemark(remark, marker)
+    const identity = venue === 'broker-paper' ? { venue, paperRef: paperJournalRef(creds) } : { venue }
+    if (venue === 'broker-paper' && !identity.paperRef) throw Object.assign(new Error('[PAPER_TOKEN_REQUIRED] 无法绑定模拟凭证。'), { definitive: true })
     const intent = newLiveIntent(
       {
         clientRequestId,
@@ -1609,7 +1678,7 @@ export function apply(ctx, config) {
         currency: order.currency,
         notional: order.notional,
         pipeline: meta.pipeline,
-        venue,
+        ...identity,
         state: 'submitting',
       },
       Date.now(),
@@ -1646,7 +1715,7 @@ export function apply(ctx, config) {
       // `definitive: false` (timeout, socket reset) means the request may have been
       // received: the caller keeps the ticket burnt and does not re-submit.
       const { unknown } = classifySubmitError(error, { isNetworkError })
-      const marked = markLiveIntent(clientRequestId, { state: unknown ? 'unknown' : 'rejected' })
+      const marked = markLiveIntent(clientRequestId, { ...identity, state: unknown ? 'unknown' : 'rejected' })
       // A lost response may hide a new order from the last preflight snapshot.
       if (unknown) ordersFetcher.invalidate()
       audit(auditFile, {
@@ -1676,6 +1745,7 @@ export function apply(ctx, config) {
     const detail = await trackLiveOrder(trade, response.orderId)
     const fill = liveFillSummary(detail, brokerStatusName)
     const journalSaved = markLiveIntent(clientRequestId, {
+      ...identity,
       orderId: response.orderId,
       state: 'accepted',
     })
@@ -1760,18 +1830,14 @@ export function apply(ctx, config) {
 
   const ordersFetcher = createCachedFetcher({
     ttlMs: BROKER_ORDERS_TTL_MS,
-    modeOf: (_trade, venue) => venue,
+    modeOf: (_trade, venue, paperRef) => venue === 'broker-paper' ? `paper:${paperRef}` : venue,
     accountOf: trade => trade,
     load: async (trade, venue) => {
       const listed = await withTimeout(trade.todayOrders({}), settings.quoteTimeoutMs, '拉取今日委托')
-      const owned = new Set((persisted.liveOrders || []).filter(intent => intent.orderId &&
-        (venue === 'broker-paper' ? intent.venue === 'broker-paper' : intent.venue !== 'broker-paper'))
-        .map(intent => String(intent.orderId).trim()))
-      const rows = (listed || []).map(order => brokerOrderRow(order, {
-        venue, statusName: brokerStatusName, ours: owned.has(String(order.orderId || '').trim()),
-      }))
-      return { ...mergeBrokerOrders({ rows, intents: persisted.liveOrders || [], venue }),
-        replaceSource: venue === 'broker-paper' ? listed : null }
+      if (!Array.isArray(listed)) throw new Error('券商未返回有效委托列表')
+      // Reconcile against broker evidence, not display defaults (missing side
+      // renders as Buy) or synthetic unknown rows from the local journal.
+      return { reconcileSource: listed, at: Date.now(), note: null }
     },
     errorMessage: (error) => `今日委托读取失败：${error?.message || error}`,
     staleNote: (ageMs) => `（显示 ${Math.max(0, Math.round(ageMs / 1000))} 秒前的数据）`,
@@ -1780,7 +1846,7 @@ export function apply(ctx, config) {
 
   const performanceFetcher = createCachedFetcher({
     ttlMs: BROKER_PERF_TTL_MS,
-    modeOf: (_trade, venue) => venue,
+    modeOf: (_trade, venue, paperRef) => venue === 'broker-paper' ? `paper:${paperRef}` : venue,
     accountOf: trade => trade,
     load: async (trade) => {
       const now = Date.now()
@@ -1805,8 +1871,21 @@ export function apply(ctx, config) {
     fallback: (note, at) => ({ stats: null, note, at }),
   })
 
-  function brokerOrdersFor(trade, venue) {
-    return ordersFetcher(trade, venue)
+  // Only broker rows belong in the TTL cache. A reconciliation may remove
+  // a local placeholder during the very read that returned its broker id.
+  function withCurrentIntents(view, venue, paperRef) {
+    if (!view?.reconcileSource) return view
+    const { rows: intents } = journalScope(persisted.liveOrders, venue, paperRef)
+    const owned = new Set(intents.filter(row => row.orderId).map(row => String(row.orderId).trim()))
+    const rows = view.reconcileSource.map(order => brokerOrderRow(order, {
+      venue, statusName: brokerStatusName, ours: owned.has(String(order.orderId || '').trim()),
+    }))
+    const merged = mergeBrokerOrders({ rows, intents, venue, now: view.at })
+    return { ...view, ...merged, note: view.note }
+  }
+
+  async function brokerOrdersFor(trade, venue, paperRef) {
+    return withCurrentIntents(await ordersFetcher(trade, venue, paperRef), venue, paperRef)
   }
 
   /**
@@ -1825,9 +1904,12 @@ export function apply(ctx, config) {
     const skipped = { skipped: '对账期间账户模式已切换' }
     const promise = (async () => {
       let trade = null
+      let paperRef = null
       try {
         if (modeNow === 'broker-paper') {
-          trade = (await brokerPaperAccount()).trade
+          const account = await brokerPaperAccount()
+          trade = account.trade
+          paperRef = paperJournalRef(account.creds)
         } else {
           trade = (await liveChannels()).trade()
         }
@@ -1851,7 +1933,10 @@ export function apply(ctx, config) {
       }
       let orders
       try {
-        orders = await brokerOrdersFor(trade, modeNow)
+        orders = await brokerOrdersFor(trade, modeNow, paperRef)
+        if (modeNow === 'broker-paper' && (!paperRef || paperJournalRef((await paperCredentials())?.creds) !== paperRef)) {
+          throw new Error('模拟凭证已变更，本次对账作废。')
+        }
       } catch (error) {
         if (obsolete()) return skipped
         reconcileGate = advanceReconcileGate(reconcileGate, {
@@ -1874,8 +1959,9 @@ export function apply(ctx, config) {
         brokerLike: true,
         brokerTrade: trade,
         venue: modeNow,
+        paperRef,
         intents: persisted.liveOrders,
-        orders: orders.all || orders.rows || [],
+        orders: orders.reconcileSource,
         now: Date.now(),
         statusName: brokerStatusName,
         previousUnknown: reconcileGate.unknown,
@@ -1886,6 +1972,7 @@ export function apply(ctx, config) {
       }
       if (reconciled.audit) audit(auditFile, { event: 'live.reconcile', mode: modeNow, ...reconciled.audit })
       lastReconcile = { unknown: reconciled.result.unknown, at: reconciled.result.at }
+      reconciledPaperRef = paperRef
       reconcileGate = advanceReconcileGate(reconcileGate, {
         checked: true,
         unknown: reconciled.result.unknown,
@@ -1903,8 +1990,8 @@ export function apply(ctx, config) {
     }
   }
 
-  function brokerPerformanceFor(trade, venue) {
-    return performanceFetcher(trade, venue)
+  function brokerPerformanceFor(trade, venue, paperRef) {
+    return performanceFetcher(trade, venue, paperRef)
   }
 
   function guardRowsFor(priceMap) {
@@ -1939,7 +2026,8 @@ export function apply(ctx, config) {
     const focus = [...(pools.directives?.short?.focus || []), ...(pools.directives?.long?.focus || [])]
     // The live book is read before quotes so its symbols are priced too; otherwise
     // the live tab renders "—" for every market value it could have computed.
-    const read = await readLiveAccount(mode, live)
+    const paperRef = mode === 'broker-paper' ? paperJournalRef(qualifiedPaper?.creds) : null
+    const read = await readLiveAccount(mode, live, qualifiedPaper)
     const liveAccount = read.liveAccount
     let brokerTrade = read.brokerTrade
 
@@ -1968,14 +2056,13 @@ export function apply(ctx, config) {
       }
     }
     const brokerLike = mode === 'live' || mode === 'broker-paper'
-    const brokerView = await loadBrokerViews(mode, brokerTrade)
-    const replaceCreds = brokerPaperOperator ? (await paperCredentials())?.creds : null
-    const replaceAccount = replaceCreds && paperAccountKey(replaceCreds) === paperAccountKey(qualifiedPaper.creds)
-      ? paperAccountKey(replaceCreds) : null
+    const brokerView = await loadBrokerViews(mode, brokerTrade, paperRef)
+    if (mode === 'broker-paper' && paperJournalRef((await paperCredentials())?.creds) !== paperRef) return null
+    const replaceAccount = brokerPaperOperator ? paperAccountKey(qualifiedPaper.creds) : null
     // Never let a result from a previous account generation update reconciliation.
     if (epoch !== modeEpoch) return null
     brokerTrade = brokerView.brokerTrade
-    const brokerOrders = brokerView.brokerOrders
+    let brokerOrders = brokerView.brokerOrders
     const brokerPerf = brokerView.brokerPerf
     // ---- reconcile what we submitted against what the broker reports -------
     // An intent without an orderId is the "did that order land?" case. Until this
@@ -1986,8 +2073,9 @@ export function apply(ctx, config) {
       brokerLike: brokerLike && !brokerPaperReadOnly && !brokerOrders?.note,
       brokerTrade,
       venue: mode,
+      paperRef,
       intents: persisted.liveOrders,
-      orders: brokerOrders?.all || brokerOrders?.rows || [],
+      orders: brokerOrders?.reconcileSource,
       now: Date.now(),
       statusName: brokerStatusName,
       previousUnknown: lastReconcile.unknown,
@@ -1999,6 +2087,7 @@ export function apply(ctx, config) {
       }
       if (reconciled.audit) audit(auditFile, { event: 'live.reconcile', mode, ...reconciled.audit })
       lastReconcile = { unknown: reconciled.result.unknown, at: reconciled.result.at }
+      reconciledPaperRef = paperRef
       reconcileGate = advanceReconcileGate(reconcileGate, {
         checked: true,
         unknown: reconciled.result.unknown,
@@ -2007,6 +2096,7 @@ export function apply(ctx, config) {
         reason: 'ui-snapshot',
       })
       reconcileBlock = { ...reconciled.block, revision: reconcileGate.revision, source: reconcileGate.source, lastError: reconcileGate.lastError }
+      brokerOrders = withCurrentIntents(brokerOrders, mode, paperRef)
     }
 
     const guardRows = brokerLike
@@ -2023,7 +2113,7 @@ export function apply(ctx, config) {
             ...row,
             cancelable: !brokerPaperReadOnly && (!brokerPaperOperator || brokerPaperCancelable.get(row.id) === paperAccountKey(qualifiedPaper.creds)) && row.cancelable,
             replaceable: Boolean(row.cancelable && replaceAccount && !brokerOrders.note && typeof brokerTrade?.replaceOrder === 'function' &&
-              manualPaperReplaceTarget(brokerOrders.replaceSource, row.id, replaceAccount, epoch)),
+              manualPaperReplaceTarget(brokerOrders.reconcileSource, row.id, replaceAccount, epoch)),
           })),
           counts: brokerOrders?.counts || null,
           note: brokerOrders?.note || null,
@@ -2084,6 +2174,8 @@ export function apply(ctx, config) {
 
     const localPaperOperator = mode === 'paper'
     const localPaperOperatorPipelines = localPaperOperator ? eligibleLocalPipelines() : []
+    // Validate once, before projecting the cached watch in the same response.
+    const paperReport = localPaperOperator ? localReport() : null
     return {
       mode,
       modeOptions,
@@ -2126,7 +2218,7 @@ export function apply(ctx, config) {
 
       paperTrialAvailable: mode === 'paper' && paperOnly === true,
       teamActivity: currentTeamActivity(mode),
-      ...(mode === 'paper' ? { paperReport: paperPeriodReport(paper, { now: sessionNow() }) } : {}),
+      ...(paperReport ? { paperReport } : {}),
       teamPortfolio: teamPilot.portfolioStatus(),
       teamPilots: teamPilot.list().map(row => {
         const deployment = teamPilot.inspect(row.pipeline, teamActual(row.pipeline))
@@ -2243,17 +2335,26 @@ export function apply(ctx, config) {
       }
     } else save()
     if (!committed.ok) throw uiError(committed.error.status, committed.error.code, committed.error.message)
-    brokerPaperTickets.clear()
-    brokerPaperCancelable.clear()
-    brokerPaperRequestScopes.clear()
-    reconcileGate = initialReconcileGate(bootId)
-    lastReconcile = { unknown: 0, at: 0 }
-    ordersFetcher.invalidate()
-    performanceFetcher.invalidate()
+    clearBrokerSession()
     audit(auditFile, { event: 'mode.switched', from, to: next })
     simulationWatch?.tick()
     researchTimer?.modeChanged()
     return { mode, changed: true, from }
+  }
+
+  function clearBrokerSession() {
+    brokerPaperTickets.clear()
+    brokerPaperCancelable.clear()
+    brokerPaperRequestScopes.clear()
+    agentPaperOwnedOrders.clear()
+    agentPaperBindings.clear()
+    agentPaperConfirmation.clear()
+    managementDrafts.clear()
+    reconcileGate = initialReconcileGate(bootId)
+    reconciledPaperRef = null
+    lastReconcile = { unknown: 0, at: 0 }
+    ordersFetcher.invalidate()
+    performanceFetcher.invalidate()
   }
 
   /** Reset the local paper venue's daily counters. Broker paper is already unlimited. */
@@ -2625,9 +2726,9 @@ export function apply(ctx, config) {
       if (input.confirm !== 'CANCEL_BROKER_PAPER') throw uiError(400, 'CONFIRM_REQUIRED', '请确认仅撤销这笔长桥模拟委托。')
     }
     const resolved = cancelTarget({
-      mode,
+      mode: expectedMode,
       orderId: input?.orderId,
-      liveOrders: persisted.liveOrders,
+      liveOrders: (persisted.liveOrders || []).filter(row => (row.venue || 'live') === expectedMode),
       paperOrders: paper.state.orders,
     })
     if (resolved.refusal) throw uiError(resolved.refusal.status, resolved.refusal.code, resolved.refusal.message)
@@ -2637,6 +2738,10 @@ export function apply(ctx, config) {
     if (target.kind === 'broker-paper' || target.kind === 'live') {
       if (target.kind === 'broker-paper') {
         const { trade, creds } = await brokerPaperAccount()
+        const candidates = journalScope(persisted.liveOrders, 'broker-paper', paperJournalRef(creds)).rows
+        if (epoch !== modeEpoch || candidates.filter(row => row.orderId === orderId).length !== 1) {
+          throw uiError(409, 'BROKER_PAPER_ORDER_SCOPE', '不能确认这笔委托属于当前模拟凭证。')
+        }
         if (scoped) {
           assertBrokerOperator(signal, admitted, epoch)
           if (brokerPaperCancelable.get(orderId) !== paperAccountKey(creds)) {
@@ -2803,7 +2908,8 @@ export function apply(ctx, config) {
     const symbols = scope.symbols.slice(0, 20)
     const evidence = evidenceState.items.filter(row => row.pipelineId === id && symbols.includes(row.symbol)).slice(-12)
       .map(({ id, symbol, publishedAt, verified }) => ({ id, symbol, publishedAt, verified: verified === true }))
-    const journal = scope.mode === 'paper' ? paper.state.orders || [] : persisted.liveOrders || []
+    const journal = scope.mode === 'paper' ? paper.state.orders || []
+      : journalScope(persisted.liveOrders, 'broker-paper', paperJournalRef((await paperCredentials())?.creds)).rows
     const rows = journal.filter(row => row.pipeline === id && symbols.includes(row.symbol) &&
       (scope.mode === 'paper' || row.venue === 'broker-paper'))
     const orderSummary = rows.slice(-15).map(({ symbol, side, quantity, status, state }) => ({
@@ -2984,7 +3090,7 @@ export function apply(ctx, config) {
     if (!allowBrokerPaperOrders) throw uiError(409, 'PAPER_ONLY', '券商订单写入已锁定。')
     if (signal?.aborted) throw uiError(499, 'CANCELLED', '请求已取消。')
     if (!admitted?.()) throw uiError(403, 'BROWSER_OPERATOR_REQUIRED', '须从已登录的同源 DSH 面板操作。')
-    if (effectiveMode() !== 'broker-paper' || epoch !== modeEpoch) throw uiError(409, 'MODE_CHANGED', '请在当前长桥模拟盘会话中操作，或刷新后重新提案。')
+    if (effectiveMode() !== 'broker-paper' || epoch !== modeEpoch) throw uiError(409, 'MODE_CHANGED', '长桥模拟账户会话已变化。请刷新后核对委托和授权，不要重复提交。')
   }
 
   function manualPaperReplaceTarget(rows, orderId, account, epoch) {
@@ -3028,10 +3134,10 @@ export function apply(ctx, config) {
       throw uiError(502, 'BROKER_REPLACE_CHECK_FAILED', '无法核对券商委托，未发送改价。')
     }
     const latest = await paperCredentials()
-    assertBrokerOperator(signal, admitted, epoch)
     if (!latest?.creds || paperAccountKey(latest.creds) !== account) {
       throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '模拟凭证已变更，未发送改价。')
     }
+    assertBrokerOperator(signal, admitted, epoch)
     const target = manualPaperReplaceTarget(rows, orderId, account, epoch)
     if (!target || agentPaperOwnedOrders.get(orderId) !== owned) throw denied()
     const terms = agentPaperReplaceTerms(target, price)
@@ -3165,7 +3271,7 @@ export function apply(ctx, config) {
         throw uiError(409, 'PAPER_ACCOUNT_CHANGED', '预检期间模拟凭证已变更。')
       }
       authorize()
-      const reconcile = inspectBrokerPaperOrders({ intents, orders, now: Date.now(), statusName: brokerStatusName })
+      const reconcile = inspectBrokerPaperOrders({ intents, orders, paperRef: paperJournalRef(paperAccount.creds), now: Date.now(), statusName: brokerStatusName })
       if (intents !== persisted.liveOrders || !reconcile.clean) throw uiError(409, 'BROKER_PAPER_PREFLIGHT_RECONCILE', '模拟委托对账未能确认；不会修改台账。')
       if (entryProtections(ticket.fields.symbol, 'broker').length) {
         throw uiError(409, 'BROKER_PAPER_PREFLIGHT_PROTECTION', '当前存在保护锁，预检不通过。')
@@ -3243,6 +3349,7 @@ export function apply(ctx, config) {
           if (authorize().crewToken !== crewToken) throw uiError(409, 'AUTH_CHANGED', '管线团队授权已变更。')
         },
         proposed: created => {
+          authorizeCaller(account)
           if (created.mode !== 'broker-paper' || created.book) throw uiError(409, 'BROKER_PAPER_TICKET_SCOPE', '票据不属于长桥模拟盘。')
           result = created
           brokerPaperTickets.set(created.id, account)
@@ -3705,6 +3812,12 @@ export function apply(ctx, config) {
       agentPaperBindings.revokePipeline(input.pipeline)
       return { revoked: true, pipeline: input.pipeline }
     }
+    if (['agent-paper-management-list', 'agent-paper-request-list'].includes(input.action) ||
+        (input.action === 'agent-paper-pairing-list' && input.pipeline === undefined)) {
+      const resolved = await paperCredentials()
+      assertBrokerOperator(signal, admitted, epoch)
+      if (!resolved?.creds) throw uiError(409, 'PAPER_TOKEN_REQUIRED', '没有可用的长桥模拟盘专用凭证。')
+    }
     if (input.action === 'agent-paper-pairing-list') {
       if (input.pipeline === undefined) return { pending: agentPaperBindings.list(epoch) }
       const credentials = await paperCredentials()
@@ -3826,6 +3939,14 @@ export function apply(ctx, config) {
       throw uiError(409, 'RESEARCH_MODE_CHANGED', '只能在锁定的当前模拟模式处理研究草稿，请刷新。')
     }
     const id = requirePipeline(input).id
+    if (input.action === 'research-slot-stop') {
+      if (input.confirm !== 'STOP_RESEARCH_SLOT') throw uiError(400, 'CONFIRM_REQUIRED', '请确认停止本次研究。')
+      let stopped
+      try { stopped = researchTimer?.stopSlot(input) }
+      catch { throw uiError(503, 'RESEARCH_STOP_UNCONFIRMED', '未能确认停止记录，请在重启前核对原任务。') }
+      if (!stopped) throw uiError(409, 'RESEARCH_SLOT_CHANGED', '任务已变化，请重新读取核对。')
+      return { pipeline:id, mode, slotMs:input.slotMs, status:'operator-stopped' }
+    }
     const list = input.action === 'research-draft-list'
     if (!list && !['acknowledge', 'dismiss'].includes(input.review)) {
       throw uiError(400, 'RESEARCH_REVIEW_INVALID', '只能标为已阅或忽略，不能授权交易。')
@@ -3836,7 +3957,7 @@ export function apply(ctx, config) {
     try {
       const drafts = getResearchDrafts()
       if (list) {
-        const schedule = researchTimer?.status(id, mode)
+        const schedule = researchTimer?.operatorStatus(id, mode)
         return { pipeline: id, mode, ...drafts.list(id, mode), ...(schedule ? { schedule } : {}) }
       }
       return drafts.review(drafts.capture(id, mode), input.runId, input.review)
@@ -4041,7 +4162,7 @@ export function apply(ctx, config) {
     if (Object.hasOwn(brokerOperatorActions, input?.action)) return uiBrokerPaper(input, signal, isBrowserOperator)
     if (['pipeline-agent-policy-get', 'pipeline-agent-policy-save'].includes(input?.action)) return uiPipelineAgentPolicy(input, isBrowserOperator)
     if (['knowledge-reference-list', 'knowledge-reference-pin', 'knowledge-reference-remove', 'knowledge-shared-list', 'knowledge-shared-withdraw', 'knowledge-shared-dismiss', 'knowledge-shared-inbox', 'knowledge-shared-preview', 'knowledge-shared-add', 'knowledge-list', 'knowledge-preview', 'knowledge-distill', 'knowledge-draft', 'knowledge-publish', 'knowledge-withdraw'].includes(input?.action)) return uiKnowledge(input, isBrowserOperator)
-    if (input?.action === 'research-draft-list' || input?.action === 'research-draft-review') return uiResearchDrafts(input, isBrowserOperator)
+    if (['research-draft-list','research-draft-review','research-slot-stop'].includes(input?.action)) return uiResearchDrafts(input, isBrowserOperator)
     const picked = pickPanelAction(PANEL_ACTIONS, input?.action)
     if (picked.kind === 'error') throw uiError(picked.error.status, picked.error.code, picked.error.message)
     if (picked.kind === 'refresh') return uiSnapshot()
@@ -4056,6 +4177,19 @@ export function apply(ctx, config) {
   // Independent deterministic supervisor; no order placement or DSH scheduling.
   ctx.effect(()=>{
     if(!paperOnly && !teamPilot.list().length) return ()=>{}
+    let disposed = false, checking = false
+    async function brokerCheck() {
+      if (checking) return
+      checking = true
+      const epoch = modeEpoch, started = performance.now()
+      try {
+        await refreshPaperSession(
+          () => !disposed && modeEpoch === epoch && effectiveMode() === 'broker-paper',
+          () => { if (performance.now() - started < 15_000) simulationWatch.tick() },
+        )
+      } catch { if (!disposed && effectiveMode() === 'broker-paper') simulationWatch.reset() }
+      finally { checking = false }
+    }
     const run = () => {
       try {
         for (const alert of teamPilot.supervise(teamActual)) audit(auditFile, { event: 'team.supervisor.paused', ...alert })
@@ -4063,7 +4197,8 @@ export function apply(ctx, config) {
         try { teamPilot.pauseAll() } catch {}
         audit(auditFile, { event: 'team.supervisor.error', code: error.code || 'TEAM_SUPERVISOR' })
       }
-      simulationWatch?.tick()
+      if (simulationWatch && effectiveMode() === 'broker-paper') void brokerCheck()
+      else if (simulationWatch?.tick() === false) return
       if (effectiveMode() !== 'paper' || paper.loadProblem) return
       try {
         teamPilot.runLearning(paper.state)
@@ -4071,7 +4206,7 @@ export function apply(ctx, config) {
         audit(auditFile, { event: 'team.learning.error', code: error.code || 'TEAM_EXPERIMENT' })
       }
     }
-    run();const handle=setInterval(run,15000);handle.unref?.();return ()=>clearInterval(handle)
+    run();const handle=setInterval(run,15000);handle.unref?.();return ()=>{disposed=true;clearInterval(handle)}
   },'longbridge-trader: team supervisor')
   // ---- standing risk watchdog ---------------------------------------------
   // The guard used to run only when someone asked: panel poll or `lb_guard`.
@@ -4455,7 +4590,8 @@ export function apply(ctx, config) {
   })
 
   const performanceHandler = createPerformanceHandler({
-    effectiveMode,
+    scope: () => ({ mode:effectiveMode(), epoch:modeEpoch }),
+    checkedLocalLedger,
     optionalQuotes,
     performanceOf,
     performanceReport,
@@ -4542,6 +4678,7 @@ export function apply(ctx, config) {
 
   const ordersHandler = createOrdersTool({
     epochOf: () => modeEpoch,
+    currentPaperRef: async () => paperJournalRef((await paperCredentials())?.creds),
     modeOf: () => mode,
     brokerPaperAccount,
     paper,
@@ -4567,6 +4704,7 @@ export function apply(ctx, config) {
   })
 
   const statusHandler = createStatusTool({
+    journalForDisplay,
     epoch: () => modeEpoch,
     credentials,
     tokenAudience,
@@ -4627,17 +4765,27 @@ export function apply(ctx, config) {
         return teamPilot.cycleWindow(row,diagnosis)?.state === 'running' ? 'running' : 'registered'
       } })
   }
+  const researchTape = createResearchTape({ settings, resolve(id, mode) {
+    if (effectiveMode() !== mode) return null
+    return { plan: pipelineById(pipelines, id), crew: pipelineCrew(id), epoch: modeEpoch }
+  } })
   const observeHandler = createObserveTool({
+    tape: visibleTools.has('lb_brief') ? researchTape : undefined,
     teams:currentTeamActivity,
-    watch: simulationWatch?.snapshot,
-    report: () => paperPeriodReport(paper, { now: sessionNow() }),
-    trial: () => paperTrial.inspect(),
-    evaluation: () => paperEvaluation(paper, {
-      now: +sessionNow(), pilots: teamPilot,
-      roster:enabledRoster,
+    watch: simulationWatch && (() => {
+      if (effectiveMode() === 'paper') checkedLocalLedger()
+      return simulationWatch.snapshot()
     }),
+    report: localReport,
+    trial: () => paperTrial.inspect(),
+    evaluation: () => {
+      const result = paperEvaluation(paper, { now: +sessionNow(), pilots:teamPilot, roster:enabledRoster })
+      if (result.code === 'DIVERGED' || result.code === 'LEDGER') paperTrial.invalidate()
+      return result
+    },
     bootId: () => bootId,
     effectiveMode,
+    journalForDisplay,
     startedAt: pluginStartedAt,
     now: () => Date.now(),
     reconcile: () => reconcileGate,
@@ -4702,6 +4850,9 @@ export function apply(ctx, config) {
   })
 
   const outlookTool = createOutlookTool({
+    scope: () => ({ mode:effectiveMode(), epoch:modeEpoch }),
+    checkedLocalLedger,
+    reviewProblem: createReviewProblem(loadedForecasts, loadedEvidence),
     optionalQuotes,
     performanceOf,
     paper,
@@ -4854,8 +5005,8 @@ export function apply(ctx, config) {
       description: OBSERVE_DESCRIPTION,
       parameters: OBSERVE_PARAMETERS,
       output: TEXT_OUTPUT,
-      async execute(args) {
-        return observeHandler(args)
+      async execute(args, context) {
+        return observeHandler(args, context?.signal)
       },
     }),
 
@@ -5048,6 +5199,8 @@ export function apply(ctx, config) {
         // not know what it already has at the broker. Opening more risk first is
         // how a retry storm becomes a double position. Closing stays allowed.
         const gateMode = effectiveMode()
+        const proposalRef = gateMode === 'broker-paper' ? paperJournalRef((await paperCredentials())?.creds) : null
+        if (gateMode !== effectiveMode()) throw new Error('[MODE_CHANGED] 账户模式已变更，请重新核对。')
         const gate = createProposalGate({
           reconcileGateRefusal,
           entryProtections: (symbol) => entryProtections(symbol, gateMode === 'live' ? 'broker' : 'local'),
@@ -5058,7 +5211,8 @@ export function apply(ctx, config) {
           fields,
           riskReducing,
           directive,
-          reconcileGate,
+          reconcileGate: gateMode !== 'broker-paper' || (proposalRef && proposalRef === reconciledPaperRef)
+            ? reconcileGate : initialReconcileGate(bootId),
           gateMode,
           snapshot,
           reconcileThreshold: settings.reconcileUnknownThreshold,
@@ -5362,7 +5516,8 @@ export function apply(ctx, config) {
           riskReducing,
           locks: entryProtections(pending.fields.symbol, liveLike ? 'broker' : 'local'),
           lockReason,
-          reconcileChecked: liveLike ? Boolean(reconcileGate.checked) : true,
+          reconcileChecked: !liveLike || (Boolean(reconcileGate.checked) &&
+            (mode !== 'broker-paper' || Boolean(reconciledPaperRef && reconciledPaperRef === paperJournalRef(creds)))),
           reconcileUnknown: liveLike ? reconcileGate.unknown : 0,
           reconcileThreshold: settings.reconcileUnknownThreshold,
           mode,
@@ -5619,7 +5774,7 @@ export function apply(ctx, config) {
     if (pairingEnabled) {
       const tool = agentTool
       registered.push(
-      tool({ ...createAgentPaperPairingTool({ bindings: agentPaperBindings, scopeIsAvailable: pairingAvailable, epoch: () => modeEpoch }), output: TEXT_OUTPUT }),
+      tool({ ...createAgentPaperPairingTool({ bindings: agentPaperBindings, scopeIsAvailable: pairingAvailable, epoch: () => modeEpoch, paperCredentials }), output: TEXT_OUTPUT }),
       tool({ name: 'lb_agent_paper_request_management', description: 'Ask the operator to disable the bound simulation pipeline or close its team; never applies changes.',
         parameters: { type: 'object', properties: { pipeline: { type: 'string' }, operation: { type: 'string', enum: ['pause-pipeline', 'close-team'] } }, required: ['pipeline', 'operation'], additionalProperties: false },
         output: TEXT_OUTPUT, execute: agentPaperRequestManagement }),
@@ -5683,7 +5838,8 @@ export function apply(ctx, config) {
 
   // Opt-in research only. The Host service is not exposed to HTTP or model tools.
   const researchTimer = bindTimedResearchHost(ctx, { rawPlan: config?.timedResearch, researchRuntime: config?.researchRuntime, paperOnly: settings.paperOnly,
-    effectiveMode, dbPath: `${teamExpandHome(stateFile)}.research-claims.sqlite`, getDrafts: getResearchDrafts })
+    effectiveMode, dbPath: `${teamExpandHome(stateFile)}.research-claims.sqlite`, getDrafts: getResearchDrafts,
+    readTape: visibleTools.has('lb_brief') && visibleTools.has('lb_observe') ? researchTape : undefined })
 
   // Startup reconcile is best-effort: a slow or dead broker must not delay the
   // plugin loading, and a failed attempt is recorded on the gate instead of

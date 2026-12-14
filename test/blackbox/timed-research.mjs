@@ -1,70 +1,15 @@
 import assert from 'node:assert/strict'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import { EventEmitter } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { boot, cleanup, gate, home } from './_env.mjs'
-import { fakeToken, installFakeBroker } from './_fake.mjs'
+import { prefix, key, fake, dto, action, ok, dispose, seed, plan, draftList, activity, waitFor, runtime } from './_timed-research.mjs'
 import { suite } from '../unit/_harness.mjs'
 
 const s = suite('blackbox-timed-research')
-const prefix = '/api/longbridge-trader'
-const key = 'longbridgeIsolatedResearchWorker'
-const fake = installFakeBroker()
-const creds = join(home(), 'research-paper.json')
-writeFileSync(creds, JSON.stringify({ appKey: 'fixture-paper', appSecret: 'fixture-secret', accessToken: fakeToken('paper') }))
-const dto = { symbol: '2801.HK', thesis: 'Synthetic draft only; this is not trade authorization.', confidence: 0.2 }
-const headers = { origin: undefined, 'x-longbridge-operator': '1' }
-const action = (app, body) => app.call(`${prefix}/action`, { method: 'POST', headers, body })
-async function ok(response) {
-  const res = await response
-  assert.equal(res.status, 200, res.text)
-  return res.json.data
-}
-async function dispose(app) { await app.stop(); await app.close() }
-
-async function seed(name) {
-  const config = { paperOnly: true, toolExposure: 'read-only', allowBrokerPaperReadOnly: true, paperCredentialsFile: creds,
-    stateFile: join(home(), `${name}-state.json`), pipelinesFile: join(home(), `${name}-pipelines.json`),
-    crewsFile: join(home(), `${name}-crews.json`), paperFile: join(home(), `${name}-paper.json`) }
-  const app = await boot(config)
-  try {
-    const { pipeline } = await ok(action(app, { action: 'pipeline-create', pipeline: {
-      name, theme: 'offline research', pool: 'short', currency: 'HKD', capital: 60000, symbols: [dto.symbol], markets: ['HK'],
-    } }))
-    await ok(action(app, { action: 'crew-open', pipeline: pipeline.id }))
-    return { config, pipeline: pipeline.id, claims: `${config.stateFile}.research-claims.sqlite` }
-  } finally { await dispose(app) }
-}
-function plan(pipeline, mode, delayMs = 700) {
-  return { pipeline, mode, taskId: 'host-research-test', slotMs: Date.now() + delayMs, maxLagMs: 5000 }
-}
-const draftList = (pipeline, mode) => ({ action: 'research-draft-list', pipeline, mode })
-async function activity(app, mode, pipeline, state) {
-  const observe = format => app.tools.get('lb_observe').execute({ view:'teams',format },{})
-  const { data } = JSON.parse(await observe('json'))
-  assert.equal(data.mode,mode)
-  assert.equal(data.manualHost,false)
-  assert.equal(data.rows.length,1)
-  const [row]=data.rows
-  assert.equal(row.pipeline,pipeline)
-  assert.equal(row.schedule.state,state)
-  assert.equal(row.pilot,mode==='paper'?'absent':undefined)
-  assert.doesNotMatch(JSON.stringify(data),/fixture|thesis|token|host-research-test|runId|2801|timed:/)
-  assert.match(await observe('text'),/定时研究仅运行一次，不下单/)
-  return data
-}
-async function waitFor(app, list, state) {
-  const deadline = Date.now() + 5000
-  do {
-    const data = await ok(action(app, list))
-    if (data.schedule?.state === state) return data
-    await delay(20)
-  } while (Date.now() < deadline)
-  assert.fail(`timed research did not reach ${state}`)
-}
-
 for (const mode of ['paper', 'broker-paper']) s.test(`${mode}: the Host timer reaches authenticated draft review only`, async () => {
   const { config, pipeline, claims } = await seed(mode)
   const timedResearch = plan(pipeline, mode)
@@ -91,12 +36,28 @@ for (const mode of ['paper', 'broker-paper']) s.test(`${mode}: the Host timer re
       await ok(app.call(`${prefix}/mode`, { method: 'POST', body: { mode } }))
     }
     await activity(app,mode,pipeline,'armed')
+    const observe = app.tools.get('lb_observe')
+    const query = { view:'tape', pipeline }
+    const { data: tape } = JSON.parse(await observe.execute({ ...query, format:'json' },{}))
+    assert.equal(tape.mode,mode)
+    assert.equal(tape.symbol,dto.symbol)
+    assert.equal(tape.state,'disabled')
+    assert.equal(tape.diagnosis.usable,false)
+    assert.ok(tape.diagnosis.blockers.includes('disabled'))
+    assert.equal(tape.diagnosis.remainingMs,null)
+    assert.equal(tape.orderAuthority,false)
+    assert.match(await observe.execute(query,{}),/长桥 CLI 未启用/)
+    await assert.rejects(observe.execute({ ...query, pipeline:'PL999999' },{}),/团队计划/)
     const premature = await action(app, { action: 'timed-research-run', pipeline, mode, slotMs: timedResearch.slotMs })
     assert.equal(premature.json?.ok, false)
     assert.equal(calls, 0)
-    assert.deepEqual(await ok(action(app, list)), { pipeline, mode, drafts: [], more: false, feedback: null,
-      schedule: { slotMs: timedResearch.slotMs, state: 'armed' } })
+    const armed = await ok(action(app, list))
+    const { stopRef } = armed.schedule
+    assert.match(stopRef,/^[0-9a-f-]{36}$/)
+    assert.deepEqual(armed, { pipeline, mode, drafts: [], more: false, feedback: null,
+      schedule: { slotMs: timedResearch.slotMs, state: 'armed', stopRef } })
     const data = await waitFor(app, list, 'draft-recorded')
+    assert.equal((await action(app, stopRequest(armed))).status,409)
     assert.equal(data.drafts.length, 1)
     assert.equal(data.feedback.total, 1)
     assert.equal(data.feedback.unclassified, 1)
@@ -122,10 +83,220 @@ for (const mode of ['paper', 'broker-paper']) s.test(`${mode}: the Host timer re
   const restarted = await boot({ ...config, timedResearch }, { services })
   try {
     if (mode === 'broker-paper') await ok(restarted.call(`${prefix}/mode`, { method: 'POST', body: { mode } }))
-    assert.deepEqual((await ok(action(restarted, list))).schedule, { slotMs: timedResearch.slotMs, state: 'stale' })
-    await activity(restarted,mode,pipeline,'stale')
+    assert.deepEqual((await ok(action(restarted, list))).schedule, { slotMs: timedResearch.slotMs, state: 'duplicate' })
+    await activity(restarted,mode,pipeline,'duplicate')
     assert.equal(calls, 1)
   } finally { await dispose(restarted) }
+})
+
+// A real process dies after authorization, with no DTO, abandon or unload.
+// The only path passed back is inside the parent's disposable test root.
+if (process.argv[2] === '--crash-during-research') {
+  const { config, pipeline } = await seed('crash')
+  const timedResearch = plan(pipeline,'paper')
+  const services = new Map([[key, { runResearch(request) {
+    request.ensureCurrent()
+    assert.equal(request.context.orderAuthority,false)
+    writeFileSync(join(process.env.TEMP,'started.json'),JSON.stringify({config,timedResearch}),{flag:'wx'})
+    process.exit(74)
+  } }]])
+  await boot({...config,timedResearch},{services})
+  await delay(8000)
+  assert.fail('worker did not start')
+}
+
+s.test('cold restart after worker process loss: claim survives clock reversal, expired result stays unknown', async () => {
+  const root=home()
+  const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--crash-during-research'],{
+    timeout:20000,stdio:'inherit',windowsHide:true,env:{ELECTRON_RUN_AS_NODE:'1',SystemRoot:process.env.SystemRoot,
+      HOME:root,USERPROFILE:root,TMP:root,TEMP:root,TMPDIR:root},
+  })
+  assert.equal(child.status,74)
+  const {config,timedResearch}=JSON.parse(readFileSync(join(root,'started.json'),'utf8'))
+  const {pipeline,slotMs}=timedResearch
+  const path=`${config.stateFile}.research-claims.sqlite`
+  const before=readFileSync(path)
+  const original=Date.now
+  let calls=0
+  const services=new Map([[key,{runResearch(){ calls++; return JSON.stringify(dto) }}]])
+  try {
+    for (const [shift,worker] of [[1000,true],[-60000,true],[240000,false],[240000,true]]) {
+      Date.now=()=>slotMs+shift
+      const app=await boot({...config,timedResearch},worker?{services}:{})
+      try {
+        const data=await activity(app,'paper',pipeline,'duplicate')
+        assert.deepEqual((await ok(app.call(`${prefix}/snapshot`))).teamActivity,data)
+        const report=await ok(action(app,draftList(pipeline,'paper')))
+        assert.deepEqual(report.schedule,{slotMs,state:'duplicate'})
+        assert.deepEqual(report.drafts,[])
+        assert.equal(report.feedback.total,1)
+        assert.deepEqual([report.feedback.awaiting,report.feedback.unknown],[0,1])
+        assert.equal(report.feedback.noTrade+report.feedback.insufficientData+report.feedback.failed,0)
+      } finally { await dispose(app) }
+    }
+  } finally { Date.now=original }
+  assert.equal(calls,0)
+  assert.deepEqual(readFileSync(path),before)
+})
+
+s.test('a different task or slot is not recovered; an unreadable claim never arms or leaks details',async()=>{
+  const {config,pipeline,claims}=await seed('unreadable')
+  const past=plan(pipeline,'paper',-1000)
+  const db=new DatabaseSync(claims)
+  let calls=0
+  const services=new Map([[key,{runResearch(){calls++;return JSON.stringify(dto)}}]])
+  try {
+    db.exec('CREATE TABLE one_shot_claim (task_id TEXT, slot_ms INTEGER, claimed_at_ms INTEGER, PRIMARY KEY(task_id,slot_ms)) STRICT')
+    const insert=db.prepare('INSERT INTO one_shot_claim VALUES(?,?,?)')
+    insert.run(past.taskId,past.slotMs-1,past.slotMs-1)
+    insert.run('other',past.slotMs,past.slotMs)
+    const app=await boot({...config,timedResearch:past},{services})
+    try { await activity(app,'paper',pipeline,'stale') } finally { await dispose(app) }
+    db.exec('BEGIN EXCLUSIVE')
+    const blocked=await boot({...config,timedResearch:plan(pipeline,'paper',10000)},{services})
+    db.exec('ROLLBACK')
+    try {
+      await activity(blocked,'paper',pipeline,'unknown','unverified')
+      const result=await ok(action(blocked,draftList(pipeline,'paper')))
+      assert.equal(result.schedule.state,'unknown')
+      assert.equal(result.schedule.stopRef,undefined)
+      assert.equal(result.feedback,null)
+    } finally { await dispose(blocked) }
+    assert.equal(db.prepare('SELECT count(*) AS n FROM one_shot_claim').get().n,2)
+    assert.equal(calls,0)
+  } finally { db.close() }
+})
+
+function stopRequest({mode,pipeline,schedule:{slotMs,stopRef}}) {
+  return {action:'research-slot-stop',mode,pipeline,slotMs,stopRef,confirm:'STOP_RESEARCH_SLOT'}
+}
+for (const mode of ['paper','broker-paper']) s.test(`${mode}: scoped operator veto survives restart without a claim or order`, async () => {
+  const {config,pipeline,claims}=await seed(`veto-${mode}`)
+  const timedResearch=plan(pipeline,mode,10000), list=draftList(pipeline,mode)
+  let calls=0
+  const services=new Map([[key,{runResearch(){calls++;return JSON.stringify(dto)}}]])
+  const open=async()=>{
+    const app=await boot({...config,timedResearch},{services})
+    if(mode==='broker-paper') await ok(app.call(`${prefix}/mode`,{method:'POST',body:{mode}}))
+    return app
+  }
+  const first=await open()
+  let stale
+  try { stale=stopRequest(await ok(action(first,list))) } finally { await dispose(first) }
+  const app=await open()
+  try {
+    const request=stopRequest(await ok(action(app,list)))
+    assert.notEqual(stale.stopRef,request.stopRef)
+    const report=await activity(app,mode,pipeline,'armed')
+    assert(!JSON.stringify(report).includes(request.stopRef))
+    const snapshot=await ok(app.call(`${prefix}/snapshot`))
+    assert(!JSON.stringify(snapshot).includes(request.stopRef))
+    gate.browser=false
+    try { assert.equal((await action(app,request)).status,403) } finally { gate.browser=true }
+    assert.equal((await action(app,{...request,confirm:null})).status,400)
+    for(const altered of [stale,{slotMs:request.slotMs+1},{mode:'live'},{stopRef:null}]) {
+      assert.equal((await action(app,{...request,...altered})).status,409)
+    }
+    assert.equal(existsSync(claims),false)
+    const result=await Promise.all([action(app,request),action(app,request)])
+    assert.deepEqual(result.map(r=>r.status).sort(),[200,409])
+    assert.deepEqual(result.find(r=>r.status===200).json.data,{mode,pipeline,slotMs:request.slotMs,status:'operator-stopped'})
+    await activity(app,mode,pipeline,'stopped')
+  } finally { await dispose(app) }
+  const restarted=await open()
+  try {
+    assert.ok(Date.now()<timedResearch.slotMs)
+    await activity(restarted,mode,pipeline,'stopped')
+    const record=await ok(action(restarted,list))
+    assert.deepEqual(record.schedule,{slotMs:timedResearch.slotMs,state:'operator-stopped'})
+    assert.equal(record.feedback,null)
+    assert.equal(calls,0)
+    assert.deepEqual((await ok(restarted.call(`${prefix}/snapshot`))).orders.rows,[])
+    const db=new DatabaseSync(claims,{readOnly:true})
+    try {
+      assert.equal(db.prepare('SELECT dispatching FROM research_stop').get().dispatching,0)
+      assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='one_shot_claim'").get(),undefined)
+    } finally { db.close() }
+  } finally { await dispose(restarted) }
+})
+
+s.test('operator stop while worker is pending aborts, keeps claim and rejects the late draft',async()=>{
+  const {config,pipeline,claims}=await seed('stop-during')
+  const timedResearch=plan(pipeline,'paper'), list=draftList(pipeline,'paper')
+  let signal
+  const late=Promise.withResolvers()
+  const services=new Map([[key,{runResearch(req){signal=req.signal;return late.promise}}]])
+  const app=await boot({...config,timedResearch},{services})
+  try {
+    const running=await waitFor(app,list,'dispatching')
+    assert.deepEqual([running.feedback.awaiting,running.feedback.unknown],[1,0])
+    const request=stopRequest(running)
+    await ok(action(app,request))
+    assert.equal(signal.aborted,true)
+    late.resolve(JSON.stringify(dto))
+    const result=await waitFor(app,list,'operator-stopped')
+    assert.deepEqual(result.drafts,[])
+    assert.equal(result.feedback.stopped,1)
+    const db=new DatabaseSync(claims,{readOnly:true})
+    try {
+      assert.equal(db.prepare('SELECT dispatching FROM research_stop').get().dispatching,1)
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM one_shot_claim').get().n,1)
+    } finally { db.close() }
+  } finally { late.resolve(''); await dispose(app) }
+  const restarted=await boot({...config,timedResearch})
+  try {
+    await activity(restarted,'paper',pipeline,'stopped')
+    assert.equal((await ok(action(restarted,list))).feedback.stopped,1)
+  } finally { await dispose(restarted) }
+})
+
+s.test('failure recording blocked before BEGIN leaves no live receiver or invented technical failure',async()=>{
+  const {config,pipeline}=await seed('failed-log')
+  const timedResearch=plan(pipeline,'paper'), list=draftList(pipeline,'paper')
+  const db=new DatabaseSync(`${config.stateFile}.knowledge.sqlite`)
+  let calls=0
+  const response=Promise.withResolvers()
+  const services=new Map([[key,{runResearch(){ calls++; return response.promise }}]])
+  const app=await boot({...config,timedResearch},{services})
+  try {
+    assert.equal((await waitFor(app,list,'dispatching')).feedback.awaiting,1)
+    db.exec('BEGIN IMMEDIATE')
+    response.reject(new Error('PRIVATE_FAILURE'))
+    // Keep the writer lock through the timer catch and best-effort abandon.
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(db.prepare('SELECT count(*) AS n FROM research_feedback').get().n,0)
+    db.exec('ROLLBACK')
+    const result=await ok(action(app,list))
+    assert.equal(result.schedule.state,'denied')
+    assert.deepEqual(result.drafts,[])
+    assert.deepEqual([result.feedback.total,result.feedback.awaiting,result.feedback.failed,result.feedback.unknown],[1,0,0,1])
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE_FAILURE|grant_hash|timed:/)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM research_feedback').get().n,0)
+  } finally { db.close(); response.resolve(''); await dispose(app) }
+  const restarted=await boot({...config,timedResearch},{services})
+  try {
+    const after=await ok(action(restarted,list))
+    assert.equal(after.schedule.state,'duplicate')
+    assert.equal(after.feedback.unknown,1)
+    assert.equal(calls,1)
+  } finally { await dispose(restarted) }
+})
+
+s.test('storage contention cancels in memory but cannot report durable success',async()=>{
+  const {config,pipeline,claims}=await seed('stop-busy')
+  const timedResearch=plan(pipeline,'paper',10000), list=draftList(pipeline,'paper')
+  const services=new Map([[key,{runResearch(){assert.fail('must not dispatch')}}]])
+  const app=await boot({...config,timedResearch},{services})
+  const db=new DatabaseSync(claims)
+  try {
+    const request=stopRequest(await ok(action(app,list)))
+    db.exec('BEGIN IMMEDIATE')
+    assert.equal((await action(app,request)).status,503)
+    db.exec('ROLLBACK')
+    assert.equal((await ok(action(app,list))).schedule.state,'stop-unconfirmed')
+    await activity(app,'paper',pipeline,'denied','stop-unconfirmed')
+    assert.equal((await action(app,request)).status,409)
+  } finally { db.close(); await dispose(app) }
 })
 
 s.test('missing worker, unreviewed plan fields, and unload never claim a slot', async () => {
@@ -166,13 +337,10 @@ s.test('a replaced worker cannot persist the output of the old worker', async ()
     finish(JSON.stringify(dto))
     const data = await waitFor(app, list, 'denied')
     assert.equal(data.schedule.code, 'RESEARCH_SCOPE_UNAVAILABLE')
-    await activity(app,'paper',pipeline,'denied')
+    await activity(app,'paper',pipeline,'denied','scope')
     assert.deepEqual(data.drafts, [])
   } finally { await dispose(app) }
 })
-
-const runtime = { endpoint: 'https://no-network.invalid/chat/completions', model: 'fixture-model',
-  release: 'a'.repeat(32), sha256: 'b'.repeat(64) }
 
 s.test('a dedicated release never falls back to an ambient worker or environment reference', async () => {
   const { config, pipeline, claims } = await seed('private-worker')
@@ -188,41 +356,21 @@ s.test('a dedicated release never falls back to an ambient worker or environment
   assert.equal(calls, 0)
 })
 
-for (const failure of ['missing', 'revoke', 'store-error']) s.test(`dedicated record ${failure} denies after claim without leaking details`, async () => {
-  const { config, pipeline, claims } = await seed(`private-${failure}`)
-  const list = draftList(pipeline, 'paper')
-  const events = new EventEmitter()
-  let reads = 0, other = 0, observed
-  const services = new Map([[key, { runResearch() { other++ } }], ['credentials', {
-    resolve() { other++ },
-    async readRecord(address) {
-      reads++
-      observed = address
-      if (failure === 'store-error') throw Error('private-store-error')
-      if (failure === 'revoke') {
-        events.emit('credentials/record-updated', address)
-        return { kind: 'api-key', key: 'fixture-only' }
-      }
-    },
-  }]])
-  const timedResearch = plan(pipeline, 'paper', 300)
-  const app = await boot({ ...config, researchRuntime: runtime, timedResearch }, { services, events })
+for (const kind of ['rules','tape']) s.test(`unverified ${kind} release is rejected before arming, without a claim, credential lookup or ambient worker`, async () => {
+  const { config, pipeline, claims } = await seed(`wrong-${kind}-release`)
+  let calls = 0
+  const services = new Map([[key, { runResearch() { calls++ } }], ['credentials', { readRecord() { calls++ } }]])
+  const app = await boot({ ...config, researchRuntime:kind === 'rules' ? runtime : { ...runtime, tapeSymbol:dto.symbol },
+    timedResearch:plan(pipeline, 'paper', 5000) }, { services })
   try {
-    events.emit('credentials/record-updated', 'unrelated/plugin')
-    const result = await waitFor(app, list, 'denied')
-    assert.deepEqual(result.drafts, [])
-    assert.equal(result.feedback.total, 1)
-    assert.equal(result.feedback[failure === 'revoke' ? 'stopped' : 'failed'], 1)
-    assert(!JSON.stringify(result).includes('private-store-error'))
-    assert.equal(result.schedule.code, failure === 'revoke' ? 'RESEARCH_STOPPED' : 'RESEARCH_CREDENTIAL_UNAVAILABLE')
-    assert.equal(reads, 1)
-    assert.equal(other, 0)
-    assert.match(observed, /^longbridge-trader\/research-paper-pl\d{6,32}-[a-f0-9]{64}$/u)
-    assert(!JSON.stringify(result).includes(observed))
-    const db = new DatabaseSync(claims, { readOnly: true })
-    try { assert.equal(db.prepare('SELECT count(*) AS n FROM one_shot_claim').get().n, 1) } finally { db.close() }
+    await activity(app,'paper',pipeline,'denied','release')
+    const data = await ok(action(app, draftList(pipeline, 'paper')))
+    assert.equal(data.schedule.code, 'RESEARCH_RELEASE_UNAVAILABLE')
+    assert.equal(data.feedback, null)
+    assert.deepEqual(data.drafts, [])
+    assert.equal(existsSync(claims), false)
+    assert.equal(calls, 0)
   } finally { await dispose(app) }
-  assert.equal(events.listenerCount('credentials/record-updated'), 0)
 })
 
 try {

@@ -154,6 +154,33 @@ test('projects only current applicable rules and rejects stale or oversized work
   assert.throws(() => scoped.workerContext(scoped.capture(pipeline, 'paper')), { code: 'RESEARCH_CONTEXT_INVALID' })
 }))
 
+for (const mode of ['paper','broker-paper']) test(`${mode}: observing knowledge expiry burns reception even if the clock rolls back`, () => fixture(({a,b,options,setTime})=>{
+  let mono = 0
+  const plan = { id:pipeline,enabled:true,crewRequired:true,symbols:[dto.symbol] }
+  const crew = { id:'CR000005',enabled:true,pipeline }
+  const rules = [null,1800,1500,900].map((expiresAt,i)=>({ id:`K-00000000-0000-0000-0000-00000000000${i}`,
+    state:'published',version:1,card:{...card,symbol:null,expiresAt} }))
+  const drafts = createResearchDrafts(a,{ ...options,monotonicNow:()=>mono,
+    resolve:(_id,_mode,at)=>researchDraftBinding(plan,crew,rules,at) })
+  const snapshot = drafts.capture(pipeline,mode)
+  const grant = drafts.authorize(snapshot,'expired',2000)
+  assert.equal(b.prepare('SELECT expires_at AS deadline FROM research_draft_runs WHERE run_id=?').get('expired').deadline,1500)
+  assert.equal(drafts.workerContext(snapshot).rules.length,3)
+  setTime(1500)
+  assert.throws(()=>drafts.workerContext(snapshot),{code:'RESEARCH_SCOPE_CHANGED'})
+  setTime(1499)
+  assert.throws(()=>drafts.record(snapshot,'expired',grant,dto),{code:'RESEARCH_GRANT_UNAVAILABLE'})
+  assert.equal(row(b,'expired').symbol,null)
+  setTime(1000)
+  const delayed = drafts.authorize(snapshot,'delayed',2000)
+  const timely = drafts.authorize(snapshot,'timely',2000)
+  mono = 499
+  assert.equal(drafts.record(snapshot,'timely',timely,dto).status,'pending')
+  mono = 500
+  assert.throws(()=>drafts.record(snapshot,'delayed',delayed,dto),{code:'RESEARCH_GRANT_UNAVAILABLE'})
+  assert.equal(row(b,'delayed').symbol,null)
+}))
+
 test('uses a serialized write snapshot, rolls back a failed write and denies expiry or config drift', () => fixture(({ drafts, b, setScope, setTime }) => {
   const local = drafts.capture(pipeline, 'paper')
   const grant = drafts.authorize(local, 'rollback', 2000)

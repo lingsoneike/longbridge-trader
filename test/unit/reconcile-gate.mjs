@@ -47,3 +47,5 @@ s.test('the same patch applied twice is still two distinct completed runs', () =
   const again = advanceReconcileGate(base, { checked: true, unknown: 0, at: 2 })
   assert.equal(again.revision, base.revision + 1)
 })
+
+await s.run()

@@ -56,19 +56,20 @@ define('pages/WorkspacePage', [
         h('label', { className: 'lbt-inline-form' },
           h('span', { className: 'lbt-field-label' }, '当前管线'),
           h('select', { className: 'lbt-sel', value: selectedPipeline, disabled: busy || pilot.reviewingResearch || !!pilot.focusedId, onChange: event => onSelectPipeline(event.target.value) },
-            options.size > 1 ? h('option', { value: '' }, '全部团队管线') : null,
+            !selectedPipeline && options.size === 1 ? h('option',{value:'',disabled:true},t('panel.operator.choose','请选择计划')) :
+              options.size > 1 ? h('option', { value: '' }, '全部团队管线') : null,
             ...[...options].map(([id, name]) => h('option', { key: id, value: id }, [id, name].filter(Boolean).join(' ')))))),
       visibleTeams.length ? h('ul', { className: 'lbt-attention' },
         ...visibleTeams.map(({ crew, pipeline }) => h('li', { className: 'lbt-attention-item', key: crew.id },
           h('strong', null, crew.name || pipeline.name || crew.id), `${pipeline.id} · 团队${crew.enabled === false ? '已关闭' : '已启用'}`))) : null,
+      (!topic || topic === 'research') && researchDrafts && researchPipelines.includes(selectedPipeline) ? h(research.ResearchDrafts, {
+        ...researchDrafts, key: `research:${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline, mode: data.mode, planName:options.get(selectedPipeline),
+      }) : null,
       topic && topic !== 'research' ? null : selectedPipeline ? h(TeamCollaboration, {
         ...collaboration, key: `${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline,
         collaboration: Object.hasOwn(data.teamCollaboration || {}, selectedPipeline) ? data.teamCollaboration[selectedPipeline] : undefined,
       }) : h('p', { className: 'lbt-muted lbt-pilot-error' }, researchPipelines.length
         ? t('panel.research.historySelect', '选择一项计划查看团队协作。即使没有待审草稿，也可查看该计划下的研究复盘。') : '选择一条团队管线，查看只读协作。'),
-      (!topic || topic === 'research') && researchDrafts && researchPipelines.includes(selectedPipeline) ? h(research.ResearchDrafts, {
-        ...researchDrafts, key: `research:${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline, mode: data.mode,
-      }) : null,
       report?.error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, report.error) : null,
       saved && existingPilot?.status !== 'active' ? h('p', { className: 'lbt-operator-receipt', role: 'status' }, '已保存配置，未激活。请在本页单独人工激活试点。') : null,
       !saved && draft?.status === 'ready' && draft.draft ? h(PilotDraftForm, { key: draft.pipeline, row: draft, busy, report, onTeamReport }) : null,
@@ -279,9 +280,11 @@ define('pages/WorkspacePage', [
       }
     }
     const selectedPipeline = options.has(pilot.selectedPipeline) ? pilot.selectedPipeline
-      : options.size === 1 ? options.keys().next().value : ''
+      : options.size === 1 && !pilot.selectedPipeline ? options.keys().next().value : ''
     const operator = { focusedId: p.focusedId, blocked: !!p.blocked, selectedPipeline: pilot.selectedPipeline || selectedPipeline, onAdjust: p.focusedId ? null : p.onAdjust }
     return h('div', { className: 'lbt-workspace' },
+      topic === 'research' && pilot.selectedPipeline && !selectedPipeline ? h('p',{className:'lbt-banner lbt-warn',role:'status'},
+        t('panel.research.reselect','原计划已不可用，请重新选择，不会自动切换到其他计划。')) : null,
       p.focusedId ? h(Decision,{p}) : null,
       show('pairing', 'proposals') && p.blocked && (!p.focusedId || p.focusedTicket) ? h('p', { className:'lbt-banner lbt-warn', role:'status' },
         t('panel.operator.block', '数据已过期或委托结果待核对。请刷新并检查委托，暂不能新下单或授予直接下单权限。')) : null,

@@ -381,6 +381,28 @@ define('core/locale', [], () => {
     'panel.watch.late': "Overdue: ",
     'panel.watch.invalid': "Inconsistent records: ",
     'panel.period.title': "Local simulation review",
+    'panel.period.noChecks': "Check history is unavailable. Coverage cannot be verified.",
+    'panel.period.checkIssue': "An earlier check flagged an order issue",
+    'panel.period.tradingGap': " trading time without check records: ",
+    'panel.period.minutes': " min",
+    'panel.period.tradingLongest': "Longest trading-hours gap (Beijing time): ",
+    'panel.period.offHours': "Some checks are missing outside trading hours",
+    'panel.period.focus': "Review trading-hours gaps first. Separate closed hours. Period and markets: ",
+    'panel.period.checkBreak': "A check failed or was interrupted",
+    'panel.period.hk': "Hong Kong",
+    'panel.period.us': "US",
+    'panel.period.cn': "Mainland China",
+    'panel.period.ask': "Ask an agent to review checks (draft)",
+    'panel.period.prompt': "First use lb_status to confirm local simulation; otherwise stop. Read only lb_observe report and watch. Explain daily and weekly gaps, earlier issues, and anything still unresolved. Do not switch modes, retry, authorize, or trade.",
+    'panel.period.checkInfo': "View order checks",
+    'panel.period.checkNote': "Only completed minutes count. Gaps before activation or during closed hours do not indicate missing orders. Check history does not affect fill totals.",
+    'panel.period.checked': "Trading minutes checked: ",
+    'panel.period.noOpen': "No trading minutes have elapsed in this period.",
+    'panel.period.gaps': "Unverified minutes including closed hours: ",
+    'panel.period.failures': "Minutes with read failures: ",
+    'panel.period.flags': "Minutes with issues: ",
+    'panel.period.longest': "Longest gap including closed hours (Beijing time): ",
+    'panel.period.resumed': "Checks resumed after more than one minute: ",
     'panel.period.none': "Unassigned",
     'panel.period.realized': "Realized P&L",
     'panel.period.fees': "Fees",
@@ -724,6 +746,20 @@ define('core/locale', [], () => {
     'panel.mode.live': 'Live',
     'panel.research.credential': 'Research model credential unavailable. Check the dedicated pipeline key, not your broker credentials.',
     'panel.research.timeout': 'Research timed out. Check the draft records.',
+    'panel.research.halted': "You stopped this research slot. It will not run after a restart.",
+    'panel.research.stopFault': "The stop record is unconfirmed. Check the original task configuration before restarting. Do not retry.",
+    'panel.research.claiming': "Claim in progress. Read the status again shortly.",
+    'panel.research.local': "Local simulator",
+    'panel.research.broker': "Longbridge simulator",
+    'panel.research.stopOne': "Stop this scheduled research run",
+    'panel.research.stopScope': "Only this run will stop. Late results will not be saved as drafts. Sent requests cannot be recalled. Pilots and orders are unaffected.",
+    'panel.research.stopping': "Stopping…",
+    'panel.research.loadSlot': "View schedule and drafts",
+    'panel.research.stopUnknown': "Stop not confirmed. Read the schedule again and check the original task before restarting. Do not retry.",
+    'panel.research.reselect': "The original plan is no longer available. Select another plan explicitly.",
+    'panel.research.manageSlot': "View or stop this research run",
+    'panel.research.pausePilot': "View or pause local pilot",
+    'panel.research.verifyStop': "Check whether research stopped",
     'panel.research.stopped': 'Task stopped. Check for changes to the account mode, research service or credentials.',
     'panel.research.scope': 'Research scope or authorization unavailable. Check the team, symbols and shared knowledge.',
     'panel.research.duplicate': 'This slot was already claimed. It will not run again.',
@@ -911,6 +947,7 @@ define('core/taskState', [], () => {
       const scheduled = valid && ['armed','claiming','dispatching','draft-recorded','duplicate','stale','denied','stopped','credential','unavailable'].includes(state)
       const status = scheduled || ['absent','invalid'].includes(state) ? state : 'unknown'
       rows.push({pipeline:id, status, slot:scheduled ? slotMs : null, missing:row.hasSymbols===false,
+        stopUnknown:status==='denied' && row.schedule.reason==='stop-unconfirmed',
         pilot:data.mode==='paper' && ['absent','running','registered','blocked'].includes(row.pilot) ? row.pilot : null})
     }
     return rows
@@ -941,6 +978,7 @@ define('core/taskState', [], () => {
     if (stale) add('stale', 'refresh')
     if (uncertain(data)) add('unknown', 'orders')
     else if (data.orders?.note) add('orders', 'orders')
+    for (const row of teams || []) if (row.stopUnknown) add('stopUnknown','research',{pipeline:row.pipeline})
     const watch = data.simulationWatch
     if (!stale && watch && watch.mode === data.mode && data.mode !== 'live') {
       if (outdated(watch, now)) add('watchStale','refresh')
@@ -1847,7 +1885,47 @@ define('components/PaperTrial', ['core/locale'], ({ t }) => {
 
     // ===== ui/components/PeriodReport.js =================================
 define('components/PeriodReport', ['core/locale', 'core/format'], ({ t }, { num }) => {
-  function PeriodReport({ data, stale }) {
+  function coverageView(value, period) {
+    const names = {HK:t('panel.period.hk','港股'),US:t('panel.period.us','美股'),CN:t('panel.period.cn','A 股')}
+    const markets = value.markets.map(x => ({ ...x, name:names[x.market] || x.market, missing:x.open-x.checked }))
+    const gaps = markets.filter(x=>x.missing>0)
+    const titles = gaps.map(x=>x.name + t('panel.period.tradingGap','盘中缺少检查记录：') + x.missing + t('panel.period.minutes',' 分钟'))
+    if (value.flagged) titles.unshift(t('panel.period.checkIssue','曾发现订单状态需核对'))
+    if (!titles.length) titles.push(value.failed || value.interruptions ? t('panel.period.checkBreak','检查曾中断或读取失败') :
+      value.missing ? t('panel.period.offHours','非交易时段有检查记录缺口') : t('panel.period.checkInfo','查看订单检查记录'))
+    const focus = (gaps.length ? gaps : markets).map(x=>x.market).filter(x=>['HK','US','CN'].includes(x))
+    const start = /^\d{4}-\d{2}-\d{2}$/.test(value.start) ? value.start : ''
+    const scope = [period==='week' ? t('panel.period.week','本周') : t('panel.period.today','今日'), start, ...focus].filter(Boolean).join(' · ')
+    return {markets, heading:titles.join(' · '), options:{whenDraftExists:'keep',
+      prompt:t('panel.period.prompt','请先用 lb_status 确认仍为本地模拟，否则停止。只读核对 lb_observe 的 report 和 watch，解释日周检查缺口、历史异常和当前待核对事项。不要切换模式、重试、授权或交易。') + '\n' +
+        t('panel.period.focus','重点核对盘中缺口，休市时间单列。所选周期与市场：') + scope}}
+  }
+  function Coverage({ value, draft, period }) {
+    const [status, setStatus] = React.useState('idle')
+    if (value === undefined) return null
+    if (!value) return h('p',null,t('panel.period.noChecks','暂时无法读取检查记录，不能判断是否有遗漏。'))
+    const issue = value.flagged || value.failed || value.missing || value.interruptions
+    const {heading,markets,options} = coverageView(value,period)
+    const ask = async () => {
+      setStatus('pending')
+      try { await draft(options); setStatus('idle') } catch { setStatus('failed') }
+    }
+    const stamp = ms => new Date(ms).toLocaleString(undefined,{timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+    return h('details',{className:'lbw-tools lbw-checks'},
+      h('summary',null,heading),
+      ...markets.map(x => h('p',{key:x.market},h('strong',null,x.name),' · ',x.open ?
+        [t('panel.period.checked','盘中已检查分钟：'),x.checked,' / ',x.open] : t('panel.period.noOpen','本期尚无已结束的盘中分钟。'),
+        x.longestGap ? h('strong',null,h('br'),t('panel.period.tradingLongest','盘中最长缺口（北京时间）：'),stamp(x.longestGap.from),' – ',stamp(x.longestGap.until)) : null)),
+      h('p',null,t('panel.period.checkNote','只统计已结束的分钟。启用前、休市时也可能没有检查记录，不代表漏单。检查记录不影响成交统计。')),
+      h('p',null,t('panel.period.gaps','未核实分钟（含休市）：'),value.missing,
+        ' · ',t('panel.period.failures','读取失败分钟：'),value.failed,' · ',t('panel.period.flags','发现异常分钟：'),value.flagged),
+      value.longestGap ? h('p',null,t('panel.period.longest','含休市的最长缺口（北京时间）：'),stamp(value.longestGap.from),' – ',stamp(value.longestGap.until)) : null,
+      value.interruptions ? h('p',null,t('panel.period.resumed','间隔超过一分钟后恢复检查的次数：'),value.interruptions) : null,
+      issue && draft ? h('div',null,h('button',{type:'button',className:'lbw-btn',disabled:status==='pending',onClick:ask},t('panel.period.ask','请 Agent 核对检查记录（草稿）')),
+        status==='failed' ? h('p',{role:'alert'},t('panel.home.failed','无法打开对话，请从侧边栏进入会话。')) : null,
+        h('p',null,t('panel.home.draftHint','检查请求只生成草稿，由你发送。已有草稿会保留。'))) : null)
+  }
+  function PeriodReport({ data, stale, draft }) {
     const [period, select] = React.useState('day')
     if (data.mode !== 'paper') return null
     const report = data.paperReport
@@ -1879,6 +1957,7 @@ define('components/PeriodReport', ['core/locale', 'core/format'], ({ t }, { num 
           row.warnings.length ? h('div', { className:'lbw-task lbw-warning' },h('div', { className:'lbw-copy' },h('strong',null,t('panel.period.partial','记录可能不完整')), ...row.warnings.map((line,i) => h('p',{ key:i },line)))) : null,
           row.byCurrency.length ? row.byCurrency.map(totals) : h('p', null, t('panel.period.empty','这段时间没有可计入的成交记录，不代表收益为零。')),
           h('p', null, t('panel.period.explain','成交数和费用统计有成交的订单。已实现盈亏只算已平仓的部分，不含持仓浮动和分红。仅买入时可能显示 0，费用无需再扣。')),
+          h(Coverage,{key:'checks:'+period+row.start,value:row.coverage,draft,period}),
           row.details?.length ? h('details',{className:'lbw-tools',key:'orders:'+period},
             h('summary',null,t('panel.period.orders','核对本期成交明细')),
             h('p',null,t('panel.period.last','每单汇总已成交数量，按最后成交时间排序。')),
@@ -1888,7 +1967,7 @@ define('components/PeriodReport', ['core/locale', 'core/format'], ({ t }, { num 
             h('p',null,t('panel.period.owner','成交和费用计入下单计划，盈亏计入持仓所属计划。所以有的计划本期没下单，也会有盈亏。')),
             ...row.byPipeline.map(totals))))
   }
-  return { PeriodReport }
+  return { PeriodReport, coverageView }
 })
 
     // ===== ui/components/PilotDraftForm.js ===============================
@@ -2560,8 +2639,11 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       }
     }
     switch (state) {
+      case 'operator-stopped': return t('panel.research.halted','本人已停止本次研究。重启后也不会补跑。')
+      case 'stop-unconfirmed': return t('panel.research.stopFault','停止记录未确认。重启前请核对原任务配置，不要直接重试。')
       case 'armed': return t('panel.research.armed', '等待定时触发。')
-      case 'claiming': case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
+      case 'claiming': return t('panel.research.claiming','正在领取，请稍后重新读取任务状态。')
+      case 'dispatching': return t('panel.research.running', '正在处理本轮研究。')
       case 'draft-recorded': return t('panel.research.recorded', '草稿已写入，不代表已批准交易。')
       case 'stale': return t('panel.research.stale', '触发时间已过，不会补跑。请核对已有草稿。')
       case 'duplicate': return t('panel.research.duplicate', '本轮已被领取，不会重复运行。')
@@ -2616,7 +2698,7 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       h('p', { className: 'lbt-muted' }, data.more ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
   }
 
-  function ResearchDrafts({ pipeline, mode, disabled, onAction, receipt }) {
+  function ResearchDrafts({ pipeline, planName, mode, disabled, onAction, receipt }) {
     const [listing, setListing] = React.useState(null)
     const [busy, setBusy] = React.useState(null)
     const [readError, setReadError] = React.useState(null)
@@ -2627,7 +2709,30 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       mounted.current = true
       return () => { mounted.current = false }
     }, [])
-    const account = mode === 'paper' ? '插件模拟盘' : '长桥模拟盘'
+    const account = mode === 'paper' ? t('panel.research.local','插件模拟盘') : t('panel.research.broker','长桥模拟盘')
+    const slot = listing?.schedule
+    const canStop = ['armed','dispatching'].includes(slot?.state) && Number.isSafeInteger(slot.slotMs) &&
+      slot.slotMs > 0 && slot.slotMs <= 8640000000000000 && typeof slot.stopRef === 'string' && !!slot.stopRef
+    const stopLabel = t('panel.research.stopOne','停止本次定时研究')
+    const boundary = t('panel.research.stopScope','只停止这一次，迟到的结果不会写入草稿。已发送的请求无法收回。不暂停试点，不撤单。')
+
+    async function stopSlot() {
+      if (!canStop || disabled || pending.current) return
+      const time = new Date(slot.slotMs).toLocaleString(undefined,{timeZoneName:'short'})
+      if (!window.confirm([stopLabel + '?', [account, planName, pipeline].filter(Boolean).join(' · '), time, boundary].join('\n'))) return
+      pending.current = true
+      setBusy(t('panel.research.stopping','正在停止…'))
+      setReadError(null)
+      setListing(null)
+      try { await onAction('research-slot-stop',mode,pipeline,slot) }
+      catch {
+        if (mounted.current) setReadError({error:true,text:t('panel.research.stopUnknown','停止结果未确认。请重新读取定时计划，重启前核对原任务，不要直接重试。')})
+      }
+      finally {
+        pending.current = false
+        if (mounted.current) setBusy(null)
+      }
+    }
 
     async function act(row, review) {
       if (disabled || pending.current) return
@@ -2662,10 +2767,12 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
     return h('section', { className: 'lbt-collab', 'aria-label': '研究草稿', 'aria-busy': Boolean(busy) },
       h('header', { className: 'lbt-pilot-head' },
         h('div', null, h('h4', null, '研究草稿'),
-          h('p', null, `${account} · ${pipeline}。仅更新草稿状态，不授权、不创建交易提案、不下单。`)),
-        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.readHistory', '查看草稿与复盘')))),
+          h('p', null, [account,planName,pipeline].filter(Boolean).join(' · '))),
+        h('button', { type: 'button', className: 'lbt-btn', disabled: disabled || busy, onClick: () => act() }, busy || (listing ? t('panel.research.historyReload', '重新读取草稿与复盘') : t('panel.research.loadSlot','查看定时计划与草稿')))),
       listing ? h(ScheduleStatus, { schedule: listing.schedule })
         : !notice && !busy ? h('p', { className: 'lbt-muted' }, t('panel.research.hintHistory', '查看一次性计划、研究结果和待审草稿。只读取记录，不会启动任务。')) : null,
+      canStop ? h('div',{className:'lbt-pilot-actions'},h('p',{className:'lbt-muted'},boundary),
+        h('button',{type:'button',className:'lbt-btn lbt-btn-danger-ghost',disabled:disabled || !!busy,onClick:stopSlot},stopLabel)) : null,
       listing ? h(ResearchFeedback, { data: listing.feedback }) : null,
       notice ? h('p', { className: notice.error ? 'lbt-banner lbt-error' : 'lbt-operator-receipt', role: notice.error ? 'alert' : 'status' }, notice.text) : null,
       listing && !listing.drafts.length && !listing.more ? h('p', { className: 'lbt-muted', role: 'status' }, '当前没有待审研究草稿。') : null,
@@ -4741,6 +4848,7 @@ define('pages/TradePage', [
       && state.data?.mode === currentSnapshot.current?.mode ? currentSnapshot.current : null
 
     const runResearchDraftAction = async (action, mode, pipeline, row, review) => {
+      const stopping = action === 'research-slot-stop'
       const startedGeneration = modeTransition.current.generation
       const stillCurrent = () => {
         const current = currentAccount()
@@ -4753,11 +4861,18 @@ define('pages/TradePage', [
       setResearchBusy(action)
       setResearchReceipt(old => old?.mode === mode && old.pipeline === pipeline ? null : old)
       try {
-        const extra = action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
+        const extra = stopping ? { slotMs:row.slotMs, stopRef:row.stopRef, confirm:'STOP_RESEARCH_SLOT' }
+          : action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
         const result = await api('/action', { method: 'POST', headers: operatorHeaders,
           body: JSON.stringify({ action, mode, pipeline, ...extra }) })
         if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
-        if (row) {
+        if (stopping) {
+          if (result?.mode !== mode || result.pipeline !== pipeline || result.slotMs !== row.slotMs || result.status !== 'operator-stopped') {
+            throw new Error('返回状态不匹配。')
+          }
+          setResearchReceipt({mode,pipeline,text:[pipeline,new Date(row.slotMs).toLocaleString(),t('panel.research.halted','本人已停止本次研究。重启后也不会补跑。')].join(' · ')})
+          void load(true)
+        } else if (row) {
           if (result?.runId !== row.runId || result.status !== (review === 'acknowledge' ? 'acknowledged' : 'dismissed')) {
             throw new Error('返回状态不匹配。')
           }
@@ -4765,8 +4880,9 @@ define('pages/TradePage', [
         }
         return result
       } catch (error) {
-        if (row && alive.current) setResearchReceipt({ mode, pipeline, error: true,
-          text: '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
+        if (row && stillCurrent()) setResearchReceipt({ mode, pipeline, error: true,
+          text: stopping ? t('panel.research.stopUnknown','停止结果未确认。请重新读取定时计划，重启前核对原任务，不要直接重试。')
+            : '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
         throw error
       } finally {
         researchPending.current = false
@@ -5193,10 +5309,11 @@ define('pages/TradePage', [
     }, [dialogOpen])
 
     const choices = modeChoices(state.data)
-    const reviewingResearch = researchBusy === 'research-draft-review'
+    const researchWrite = action => action === 'research-draft-review' || action === 'research-slot-stop'
+    const reviewingResearch = researchWrite(researchBusy)
     const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy || reviewingResearch
     const canSwitchMode = (next) => !trialFlight.current && !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
-      && researchPending.current !== 'research-draft-review'
+      && !researchWrite(researchPending.current)
       && !!currentAccount() && next !== state.data.mode && choices.some(option => option.id === next && option.allowed)
 
     const switchMode = async (next, confirm) => {
@@ -5526,7 +5643,7 @@ define('pages/TradePage', [
                     pilot: {
                       busy: pilotBusy || modeBusy, error: pilotError,
                       selectedPipeline: workspacePipeline, reviewingResearch, blocked:workspaceProps.blocked, focusedId,
-                      onSelectPipeline: id => { if (researchPending.current !== 'research-draft-review') setWorkspacePipeline(id) },
+                      onSelectPipeline: id => { if (!researchWrite(researchPending.current)) setWorkspacePipeline(id) },
                       teamContext, teamReport, teamDraftReport,
                       onPilotActivate: row => {
                         if (window.confirm(`激活 ${row.pipeline} 本地模拟盘试点？不包含券商或实盘权限。配置摘要：${row.digest}`)) {
@@ -5669,6 +5786,7 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
       portfolio: [t('panel.desk.portfolio', '共享模拟额度待审核'), t('panel.desk.portfolioHint', '检查各计划共用的限额。审核额度不会提交订单。')],
       resume: [t('panel.desk.resume', '模拟任务已中断'), t('panel.desk.resumeHint', '先核对订单和剩余时间，再决定是否恢复。')],
       failed: [t('panel.desk.failed', '上次团队研究未完成'), t('panel.desk.failedHint', '这是只读研究，不会下单。请检查中断原因。')],
+      stopUnknown: [t('panel.research.verifyStop','请核对研究停止结果'),t('panel.research.stopFault','停止记录未确认。重启前请核对原任务配置，不要直接重试。')],
       running: [t('panel.desk.running', '团队正在研究'), t('panel.desk.runningHint', '只读分析，不会提交交易。进度来自团队最近一次回报。')],
       timed: [t('panel.team.active','正在处理定时研究'), t('panel.team.scope','定时研究只运行一次，不会下单。模拟试点另行管理。')],
       cycle: [t('panel.desk.cycle', '本地模拟轮次已开启'), t('panel.desk.cycleHint', '开启轮次不代表 Agent 正在下单。可查看待办、结束轮次或暂停。')],
@@ -5684,7 +5802,7 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
     const open = () => topic === 'refresh' ? onRefresh() : onOpen(topic, requestId, false, pipeline, ticket?.id)
     const buy = ['buy','Buy'].includes(ticket?.side)
     const side = buy ? t('panel.desk.buy', '买入') : ['sell','Sell'].includes(ticket?.side) ? t('panel.desk.sell', '卖出') : '—'
-    const warning = ['unknown','stale','watchStale','watchIssue','overdue','orders','partial','budget','risk','failed','resume'].includes(kind)
+    const warning = ['unknown','stale','watchStale','watchIssue','overdue','orders','partial','budget','risk','failed','resume','stopUnknown'].includes(kind)
     return h('article', { className: 'lbw-task' + (warning ? ' lbw-warning' : '') },
       h('div', { className: 'lbw-copy' },
         pipeline ? h('small', null, name(data,pipeline), ' · ', pipeline) : null,
@@ -5732,7 +5850,8 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
         mark('crews'),h('span',null,h('strong',null,name(data,row.pipeline)),
           h('small',null,t('panel.team.timer','定时研究：'),labels[row.status] || unknown,row.slot!==null ? ' · '+new Date(row.slot).toLocaleString() : ''),
           row.missing && h('small',null,t('panel.team.missing','尚未设置研究标的')),
-          data.mode==='paper' && h('small',null,t('panel.team.pilot','本地试点：'),pilots[row.pilot] || unknown)),t('panel.team.details','查看研究'),mark('next'))),
+          data.mode==='paper' && h('small',null,t('panel.team.pilot','本地试点：'),pilots[row.pilot] || unknown)),
+          ['armed','dispatching'].includes(row.status) ? t('panel.research.manageSlot','查看或停止本次研究') : t('panel.team.details','查看研究'),mark('next'))),
       onDraft && group(b(t('panel.team.ask','请 Agent 检查团队（草稿）'),()=>ask(()=>onDraft({whenDraftExists:'keep',prompt:t('panel.team.prompt','请只读核对 lb_status、lb_observe 的 teams 和 watch，逐队说明研究是否在运行、模拟试点是否开启、还缺什么。不要切换模式、设置定时任务、重跑、授权或交易。')})))))
   }
   function Watch({ data, stale, onOpen, onRefresh }) {
@@ -5793,12 +5912,14 @@ define('pages/Workbench', ['core/locale', 'core/format', 'core/taskState', 'comp
           hasWork && !model.first && !planning ? h('section',{className:'lbw-task'},h('div',null,h('h2',null,t('panel.desk.daily','查看投资近况')),h('p',null,t('panel.desk.dailyHint','先核对持仓和订单。需要新的分析时，可随时新建需求。'))), b(t('panel.desk.assets','我的投资'),()=>select('assets'),true)) : null,
           data.mode === 'paper' && !planning && !guard.length ? b(t('panel.period.open','查看今日与本周复盘'), () => select('assets')) : null,
           hasWork ? h(Activity,{p,model}) : null) : null,
-        page === 'assets' ? h(React.Fragment,null,h(PeriodReport,{data,stale}),trial,h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.account','资金与持仓')),group(link('account',t('panel.desk.positions','查看持仓和盈亏')),link('orders'),link('proposals'),link('pipelines'))),h(Activity,{p,model})) : null,
+        page === 'assets' ? h(React.Fragment,null,h(PeriodReport,{data,stale,draft:onDraft}),trial,h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.account','资金与持仓')),group(link('account',t('panel.desk.positions','查看持仓和盈亏')),link('orders'),link('proposals'),link('pipelines'))),h(Activity,{p,model})) : null,
         page === 'agent' ? h(React.Fragment,null,
           h(Teams,{p,ask}),
           h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.control','权限与人工接管')),
             h('p',null,data.mode === 'paper' ? t('panel.desk.local','本地模拟只写本地账本。暂停任务不会撤销已有订单。') : data.mode === 'broker-paper' && data.brokerPaperReadOnly ? t('panel.home.readhint','可以帮你查账户和订单，不能下单或撤单。') : t('panel.desk.scope','仅在已有权限内操作。撤销授权不会取消已提交的订单。')),
-            group(data.mode === 'paper' ? link('pilots',t('panel.desk.pause','查看或暂停模拟任务')) : null, data.agentPaperPairingAvailable ? link('pairing',t('panel.desk.revoke','查看或撤销授权')) : null,link('orders'),link('diagnostics'))),
+            group(data.mode === 'paper' ? link('pilots',t('panel.research.pausePilot','查看或暂停本地试点')) : null,
+              ...(model.teams || []).filter(x=>['armed','dispatching'].includes(x.status)).map(x=>b(t('panel.research.manageSlot','查看或停止本次研究'),()=>onOpen('research',null,false,x.pipeline),false,{key:x.pipeline})),
+              data.agentPaperPairingAvailable ? link('pairing',t('panel.desk.revoke','查看或撤销授权')) : null,link('orders'),link('diagnostics'))),
           trial,
           h(Watch,{data,stale,onOpen,onRefresh:p.onRefresh}),h(Activity,{p,model}),h('section',{className:'lbw-box'},h('h2',null,t('panel.desk.assist','分析与研究')),
             h('p',null,t('panel.home.draftHint','检查请求只生成草稿，由你发送。已有草稿会保留。')),
@@ -5869,19 +5990,20 @@ define('pages/WorkspacePage', [
         h('label', { className: 'lbt-inline-form' },
           h('span', { className: 'lbt-field-label' }, '当前管线'),
           h('select', { className: 'lbt-sel', value: selectedPipeline, disabled: busy || pilot.reviewingResearch || !!pilot.focusedId, onChange: event => onSelectPipeline(event.target.value) },
-            options.size > 1 ? h('option', { value: '' }, '全部团队管线') : null,
+            !selectedPipeline && options.size === 1 ? h('option',{value:'',disabled:true},t('panel.operator.choose','请选择计划')) :
+              options.size > 1 ? h('option', { value: '' }, '全部团队管线') : null,
             ...[...options].map(([id, name]) => h('option', { key: id, value: id }, [id, name].filter(Boolean).join(' ')))))),
       visibleTeams.length ? h('ul', { className: 'lbt-attention' },
         ...visibleTeams.map(({ crew, pipeline }) => h('li', { className: 'lbt-attention-item', key: crew.id },
           h('strong', null, crew.name || pipeline.name || crew.id), `${pipeline.id} · 团队${crew.enabled === false ? '已关闭' : '已启用'}`))) : null,
+      (!topic || topic === 'research') && researchDrafts && researchPipelines.includes(selectedPipeline) ? h(research.ResearchDrafts, {
+        ...researchDrafts, key: `research:${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline, mode: data.mode, planName:options.get(selectedPipeline),
+      }) : null,
       topic && topic !== 'research' ? null : selectedPipeline ? h(TeamCollaboration, {
         ...collaboration, key: `${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline,
         collaboration: Object.hasOwn(data.teamCollaboration || {}, selectedPipeline) ? data.teamCollaboration[selectedPipeline] : undefined,
       }) : h('p', { className: 'lbt-muted lbt-pilot-error' }, researchPipelines.length
         ? t('panel.research.historySelect', '选择一项计划查看团队协作。即使没有待审草稿，也可查看该计划下的研究复盘。') : '选择一条团队管线，查看只读协作。'),
-      (!topic || topic === 'research') && researchDrafts && researchPipelines.includes(selectedPipeline) ? h(research.ResearchDrafts, {
-        ...researchDrafts, key: `research:${data.mode}:${selectedPipeline}`, pipeline: selectedPipeline, mode: data.mode,
-      }) : null,
       report?.error ? h('p', { className: 'lbt-banner lbt-error lbt-pilot-error', role: 'alert' }, report.error) : null,
       saved && existingPilot?.status !== 'active' ? h('p', { className: 'lbt-operator-receipt', role: 'status' }, '已保存配置，未激活。请在本页单独人工激活试点。') : null,
       !saved && draft?.status === 'ready' && draft.draft ? h(PilotDraftForm, { key: draft.pipeline, row: draft, busy, report, onTeamReport }) : null,
@@ -6092,9 +6214,11 @@ define('pages/WorkspacePage', [
       }
     }
     const selectedPipeline = options.has(pilot.selectedPipeline) ? pilot.selectedPipeline
-      : options.size === 1 ? options.keys().next().value : ''
+      : options.size === 1 && !pilot.selectedPipeline ? options.keys().next().value : ''
     const operator = { focusedId: p.focusedId, blocked: !!p.blocked, selectedPipeline: pilot.selectedPipeline || selectedPipeline, onAdjust: p.focusedId ? null : p.onAdjust }
     return h('div', { className: 'lbt-workspace' },
+      topic === 'research' && pilot.selectedPipeline && !selectedPipeline ? h('p',{className:'lbt-banner lbt-warn',role:'status'},
+        t('panel.research.reselect','原计划已不可用，请重新选择，不会自动切换到其他计划。')) : null,
       p.focusedId ? h(Decision,{p}) : null,
       show('pairing', 'proposals') && p.blocked && (!p.focusedId || p.focusedTicket) ? h('p', { className:'lbt-banner lbt-warn', role:'status' },
         t('panel.operator.block', '数据已过期或委托结果待核对。请刷新并检查委托，暂不能新下单或授予直接下单权限。')) : null,
@@ -6792,6 +6916,8 @@ define('styles/workbench', [], () => ({css:`
 .lbw-tools summary { cursor:pointer;padding:13px 18px; }
 .lbw-tools summary:focus-visible { outline:2px solid var(--lbt-text); }
 .lbw-tools .lbw-actions {padding:0 18px 16px;}
+.lbw-checks>p,.lbw-checks>div {padding:0 18px 10px;overflow-wrap:anywhere;}
+.lbw-checks strong,.lbw-checks [role=alert] {color:var(--lbt-text);}
 .lbw-trial>p,.lbw-trial>div:not(.lbw-actions) {padding:0 18px 12px;overflow-wrap:anywhere;}
 .lbw-trial>p:empty {display:none;}
 .lbw-trial>div .lbw-actions {padding:10px 0;}

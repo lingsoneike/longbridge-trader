@@ -140,4 +140,13 @@ s.test('a stale account response or filtered result cannot reconcile or escape',
   await read({scope:'today'});assert.equal(sync,1)
 })
 
+s.test('paper credential change drops all read results before journal synchronization', async () => {
+  const creds = { appKey:'a', appSecret:'b', accessToken:'c' }
+  const read = async () => []
+  const tool = make({ modeOf:()=> 'broker-paper', currentPaperRef:async ()=>'b'.repeat(64),
+    brokerPaperAccount: async () => ({creds,trade:{orderDetail:read,todayOrders:read,historyOrders:read}}),
+    syncLiveIntents:()=>assert.fail('must not sync') })
+  for (const scope of ['today','history','detail']) await assert.rejects(tool({scope,orderId:'1'}), /模拟凭证已变更/)
+})
+
 await s.run()

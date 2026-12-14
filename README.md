@@ -1,5 +1,7 @@
 # longbridge-trader
 
+**长桥投资助手 · 当前模拟验证版**：[设计目标与用户体验](docs/investment-goals.md) · [逐步验收记录](docs/investment-acceptance.md)。下文的完整工具目录不代表当前授权；本阶段锁定实盘，长桥模拟只读，不自动交易。
+
 A DeepSeek Harness bundle that gives the model Longbridge (长桥) OpenAPI tools:
 quotes, portfolio, simulated orders, and real orders that can only be placed
 through a reviewed ticket.
@@ -38,7 +40,7 @@ beats the current model on a held-out slice (`lb_learn`).
 | --- | --- | --- | --- | --- |
 | `lb_backtest` | replay ma / rsi / breakout on CLI candles, log the run | market | local | local only |
 | `lb_brief` | compressed portfolio snapshot | market | none | none |
-| `lb_observe` | read-only health / events / learning view for collaborating agents | market | none | none |
+| `lb_observe` | read-only diagnostics, team status, trade prints, simulation reports and learning | market | none | none |
 | `lb_orders` | today / history / one order | market | none | none |
 | `lb_performance` | per-pool fills, win rate, realized P/L, last N days | market | none | none |
 | `lb_positions` | positions + cash (paper ledger, the live account via the CLI, and shadow fills) | market | none | none |

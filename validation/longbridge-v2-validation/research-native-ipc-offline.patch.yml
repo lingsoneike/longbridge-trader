@@ -1,0 +1,7 @@
+# Disposable SDK child only. The IPC credential is a non-secret test marker.
+- id: mcp-resources
+  disabled: true
+- insert:
+    - id: longbridge-research-native-ipc-offline
+      name: ./research-native-ipc-offline.mjs
+      inject: [llm, tools]

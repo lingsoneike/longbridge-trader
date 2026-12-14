@@ -452,8 +452,6 @@ s.test('confidenceAudit: limit keeps the newest rows (limit 0 means no slicing)'
   assert.deepEqual(confidenceAudit(state, { items: [] }, { limit: 0 }).rows.map((r) => r.id), ['F0', 'F1', 'F2', 'F3', 'F4'])
 })
 
-await s.run()
-
 s.test('settleForecast: a settle more than a day late is weak, not evidence', () => {
   const state = defaultForecastState()
   const r = createForecast(state, { symbol: '700.hk', direction: 'up', confidence: 0.7, horizonDays: 1, basePrice: 100, baseSource: 'market', now: NOW })

@@ -298,6 +298,7 @@ define('pages/TradePage', [
       && state.data?.mode === currentSnapshot.current?.mode ? currentSnapshot.current : null
 
     const runResearchDraftAction = async (action, mode, pipeline, row, review) => {
+      const stopping = action === 'research-slot-stop'
       const startedGeneration = modeTransition.current.generation
       const stillCurrent = () => {
         const current = currentAccount()
@@ -310,11 +311,18 @@ define('pages/TradePage', [
       setResearchBusy(action)
       setResearchReceipt(old => old?.mode === mode && old.pipeline === pipeline ? null : old)
       try {
-        const extra = action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
+        const extra = stopping ? { slotMs:row.slotMs, stopRef:row.stopRef, confirm:'STOP_RESEARCH_SLOT' }
+          : action === 'research-draft-review' ? { runId: row.runId, review, confirm: 'REVIEW_RESEARCH_DRAFT' } : {}
         const result = await api('/action', { method: 'POST', headers: operatorHeaders,
           body: JSON.stringify({ action, mode, pipeline, ...extra }) })
         if (!stillCurrent()) throw new Error('账户模式或管线资格已变化，请刷新。')
-        if (row) {
+        if (stopping) {
+          if (result?.mode !== mode || result.pipeline !== pipeline || result.slotMs !== row.slotMs || result.status !== 'operator-stopped') {
+            throw new Error('返回状态不匹配。')
+          }
+          setResearchReceipt({mode,pipeline,text:[pipeline,new Date(row.slotMs).toLocaleString(),t('panel.research.halted','本人已停止本次研究。重启后也不会补跑。')].join(' · ')})
+          void load(true)
+        } else if (row) {
           if (result?.runId !== row.runId || result.status !== (review === 'acknowledge' ? 'acknowledged' : 'dismissed')) {
             throw new Error('返回状态不匹配。')
           }
@@ -322,8 +330,9 @@ define('pages/TradePage', [
         }
         return result
       } catch (error) {
-        if (row && alive.current) setResearchReceipt({ mode, pipeline, error: true,
-          text: '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
+        if (row && stillCurrent()) setResearchReceipt({ mode, pipeline, error: true,
+          text: stopping ? t('panel.research.stopUnknown','停止结果未确认。请重新读取定时计划，重启前核对原任务，不要直接重试。')
+            : '未能确认审核结果。请重新读取待审草稿并核对，不要直接重复操作。' })
         throw error
       } finally {
         researchPending.current = false
@@ -750,10 +759,11 @@ define('pages/TradePage', [
     }, [dialogOpen])
 
     const choices = modeChoices(state.data)
-    const reviewingResearch = researchBusy === 'research-draft-review'
+    const researchWrite = action => action === 'research-draft-review' || action === 'research-slot-stop'
+    const reviewingResearch = researchWrite(researchBusy)
     const accountBusy = cancelling !== null || closeBusy || pilotBusy || limitsBusy || brokerPaperBusy || reviewingResearch
     const canSwitchMode = (next) => !trialFlight.current && !modeBusy && !modeTransition.current.pending && !brokerPaperPending.current && !accountBusy
-      && researchPending.current !== 'research-draft-review'
+      && !researchWrite(researchPending.current)
       && !!currentAccount() && next !== state.data.mode && choices.some(option => option.id === next && option.allowed)
 
     const switchMode = async (next, confirm) => {
@@ -1083,7 +1093,7 @@ define('pages/TradePage', [
                     pilot: {
                       busy: pilotBusy || modeBusy, error: pilotError,
                       selectedPipeline: workspacePipeline, reviewingResearch, blocked:workspaceProps.blocked, focusedId,
-                      onSelectPipeline: id => { if (researchPending.current !== 'research-draft-review') setWorkspacePipeline(id) },
+                      onSelectPipeline: id => { if (!researchWrite(researchPending.current)) setWorkspacePipeline(id) },
                       teamContext, teamReport, teamDraftReport,
                       onPilotActivate: row => {
                         if (window.confirm(`激活 ${row.pipeline} 本地模拟盘试点？不包含券商或实盘权限。配置摘要：${row.digest}`)) {

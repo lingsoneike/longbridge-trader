@@ -15,6 +15,51 @@ const result = (content, messageOverride = {}, choiceOverride = {}) => ({
 })
 const json = value => Response.json(value)
 
+function expiring(at, withTape) {
+  const input = context()
+  input.rules.push({ ...input.rules[0], id:'K-00000000-0000-0000-0000-000000000002', expiresAt:at })
+  if (!withTape) return input
+  const fetchedAt = at - 1000
+  return { ...input, schema:'longbridge-research-input-v2', symbols:['700.HK'], factsAvailable:true,
+    tape:{ source:'longbridge-cli-trades', symbol:'700.HK', fetchedAt, validUntil:at+50000,
+      ticks:[at-3000,at-2000].map(time=>({at:time,price:'80.10',volume:100,regular:true})) } }
+}
+
+for (const tape of [false,true]) {
+  const at = Date.parse('2026-12-14T02:30:00Z')
+  const expired = { code:'RESEARCH_SCOPE_CHANGED', message:'RESEARCH_SCOPE_CHANGED' }
+  await test(`v${tape?2:1}: an expired rule stops the handoff without sending a reduced context`, async t => {
+    let clock = at - 1, calls = 0
+    t.mock.method(Date,'now',()=>clock)
+    const input = expiring(at,tape)
+    const transport = createResearchModelTransport(settings,{ fetchImpl:async () => {
+      calls++
+      return json(result(calls === 1 ? 'no-trade' : JSON.stringify(draft)))
+    } })
+    const readerDecision = await transport.complete(args({context:input}))
+    clock = at
+    await assert.rejects(transport.complete(args({context:input,role:'reviewer',readerDecision})),expired)
+    assert.equal(calls,1)
+    assert.throws(()=>validateResearchModelContext(input),expired)
+    assert.equal(input.rules.length,2)
+  })
+  await test(`v${tape?2:1}: refuse late replies from either role even when evidence is fresh`, async t => {
+    let clock, calls = 0
+    t.mock.method(Date,'now',()=>clock)
+    for (const role of ['reader','reviewer']) {
+      clock = at - 1
+      const transport = createResearchModelTransport(settings,{ fetchImpl:async () => {
+        calls++
+        clock = at
+        return json(result(role === 'reader' ? 'no-trade' : JSON.stringify(draft)))
+      } })
+      await assert.rejects(transport.complete(args({ context:expiring(at,tape),role,
+        readerDecision:role === 'reader' ? null : 'no-trade' })),expired)
+    }
+    assert.equal(calls,2)
+  })
+}
+
 await test('only a detached structured projection and fixed instructions go to the pinned model', async () => {
   const requests = []
   const transport = createResearchModelTransport(settings, { fetchImpl: async (endpoint, req) => {

@@ -7,14 +7,11 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFile
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveResearchCli } from '../lib/team/research-native-sdk-runtime.js'
+import { researchPackage, researchWindowsAssets } from '../lib/team/research-release.js'
 
 const team = fileURLToPath(new URL('../lib/team/', import.meta.url))
 export const researchWindowsSources = Object.freeze(['Job', 'Wire', 'Home', 'Supervisor', 'Entry'].map(part => `ResearchWindows${part}.cs`))
-export const researchWindowsAssets = Object.freeze([
-  'research-windows-broker-entry.js', 'research-windows-sdk-broker.js', 'research-windows-wire.js',
-  'research-native-sdk.patch.yml', 'research-native-sdk-entry.js', 'research-native-sdk-setup.js',
-  'research-native-sdk-runtime.js', 'research-native-bootstrap.js', 'research-native-adapter.js', 'research-model-transport.js',
-])
+export { researchWindowsAssets }
 const hash = (value, encoding) => createHash('sha256').update(value).digest(encoding)
 const reject = () => { throw new Error('RESEARCH_WINDOWS_BUILD') }
 
@@ -35,7 +32,7 @@ export function buildResearchWindows(stage) {
     writeFileSync(join(stage, name), bytes, { flag: 'wx' })
     plan.push(`${name}|${hash(bytes, 'base64')}`)
   }
-  add('package.json', '{"private":true,"type":"module"}\n')
+  add('package.json', researchPackage)
   for (const name of researchWindowsAssets) {
     const source = join(team, name)
     if (!lstatSync(source).isFile()) reject()

@@ -8,7 +8,8 @@ const pipelines = { items: [] }
 
 function make(overrides = {}) {
   return createPerformanceHandler({
-    effectiveMode: () => 'paper',
+    scope: () => ({mode:'paper',epoch:1}),
+    checkedLocalLedger: () => paper,
     optionalQuotes: async () => ({ '700.HK': { lastDone: 400 } }),
     performanceOf: (state, opts) => ({ days: opts.days, pools: {} }),
     performanceReport: (perf, extra) => `days=${perf.days} pips=${extra.pipelines.items.length}`,
@@ -19,7 +20,7 @@ function make(overrides = {}) {
 }
 
 s.test('broker-paper refuses instead of reporting the local ledger as broker truth', async () => {
-  await assert.rejects(make({ effectiveMode: () => 'broker-paper' })(), /MODE_BROKER_PAPER/)
+  await assert.rejects(make({ scope:()=>({mode:'broker-paper',epoch:2}) })(), /MODE_BROKER_PAPER/)
 })
 
 s.test('days defaults to 30 and is clamped into 1..365', async () => {
@@ -47,4 +48,30 @@ s.test('report receives the paper ledger and pipelines unchanged', async () => {
   assert.equal(seen.days, 7)
 })
 
-s.run()
+s.test('a mode change during quotes invalidates the report even when already back in paper',async()=>{
+  for(const mode of ['broker-paper','paper']) {
+    let active={mode:'paper',epoch:1}
+    const run=make({scope:()=>active,optionalQuotes:async()=>{active={mode,epoch:3}}})
+    assert.match(await run(),/已作废/)
+  }
+})
+s.test('an unverifiable ledger stops quotes and a late mismatch stops calculation',async()=>{
+  for (const before of [true,false]) {
+    let changed=before, fetched=false
+    const run=make({checkedLocalLedger:()=>changed?null:paper,optionalQuotes:async()=>{fetched=true;changed=true}})
+    assert.match(await run(),/模拟账本无法核对/)
+    assert.equal(fetched,!before)
+  }
+})
+s.test('a real in-memory replacement during quotes cannot reuse the old price map',async()=>{
+  const local={state:{orders:[],createdAt:'first'}}
+  const run=make({paper:local,checkedLocalLedger:()=>local,optionalQuotes:async()=>{local.state.createdAt='second'}})
+  assert.match(await run(),/账本已更新.*已作废/)
+})
+s.test('unknown mode withholds the report and a live shadow view cannot cross into local paper',async()=>{
+  assert.match(await make({scope:()=>({mode:null}),optionalQuotes:()=>assert.fail('no quotes')})(),/已作废/)
+  let mode='live'
+  const run=make({scope:()=>({mode,epoch:1}),optionalQuotes:async()=>{mode='paper'}})
+  assert.match(await run(),/已作废/)
+})
+await s.run()

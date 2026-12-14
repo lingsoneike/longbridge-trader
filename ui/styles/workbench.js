@@ -68,6 +68,8 @@ define('styles/workbench', [], () => ({css:`
 .lbw-tools summary { cursor:pointer;padding:13px 18px; }
 .lbw-tools summary:focus-visible { outline:2px solid var(--lbt-text); }
 .lbw-tools .lbw-actions {padding:0 18px 16px;}
+.lbw-checks>p,.lbw-checks>div {padding:0 18px 10px;overflow-wrap:anywhere;}
+.lbw-checks strong,.lbw-checks [role=alert] {color:var(--lbt-text);}
 .lbw-trial>p,.lbw-trial>div:not(.lbw-actions) {padding:0 18px 12px;overflow-wrap:anywhere;}
 .lbw-trial>p:empty {display:none;}
 .lbw-trial>div .lbw-actions {padding:10px 0;}

@@ -150,7 +150,11 @@ s.test('operator independently proposes, reviews and executes one ticket; repeat
   await refusal(ticketAction(cycle, 'execute', buy.ticketId), 'ALREADY_USED')
   assert.equal((await snapshot()).account.positions[0].quantity, 100)
   assert.equal((await finish(cycle)).cycle.reason, 'intents-recorded')
-  assert.equal((await evaluation()).pilots.rows[0].code,'NO_CLOSED_EPISODES')
+  const open = await evaluation()
+  assert.equal(open.pilots.rows[0].code,'NO_CLOSED_EPISODES')
+  assert.equal(open.pilots.rows[0].review,undefined)
+  assert.equal(open.byCurrency[0].review.netPnl,null)
+  assert.ok(open.byCurrency[0].unfinishedCycleFees>0)
 })
 s.test('next cycle cannot reuse old tickets and closes one learning episode with no broker submissions', async () => {
   time = Date.parse('2026-11-30T10:30:00+08:00')
@@ -173,6 +177,13 @@ s.test('next cycle cannot reuse old tickets and closes one learning episode with
   assert.equal(row.netPnl,report.episodes[0].netPnl)
   assert.equal(row.fees,report.episodes[0].fees)
   assert.equal(row.sameDay,1)
+  assert.equal(row.review.weeksWithCloses,1)
+  const week = row.review.weeks.at(-1)
+  assert.equal(week.monday,'2026-11-30')
+  assert.equal(week.netPnl,row.netPnl)
+  assert.equal(week.beforeFees,row.netPnl+row.fees)
+  assert.ok(Math.abs(week.netPnl - resultView.byCurrency[0].review.netPnl)<1e-6)
+  assert.equal(resultView.byCurrency[0].unfinishedCycleFees,0)
   assert.equal(readFileSync(paperFile,'utf8'),before)
   assert.ok(!JSON.stringify(resultView).includes(crew))
   assert.doesNotMatch(JSON.stringify(resultView),/T000|P000|digest|ticketKey|9988\.HK/)
@@ -183,6 +194,24 @@ s.test('next cycle cannot reuse old tickets and closes one learning episode with
   for (const path of [auditFile, `${auditFile}.calls`]) {
     if (existsSync(path)) assert.ok(!readFileSync(path, 'utf8').includes(crew), 'crew credential must not reach audit')
   }
+})
+s.test('disk-only changes cannot leave stale team performance marked verified', async () => {
+  const bytes=readFileSync(paperFile,'utf8')
+  const changed=JSON.parse(bytes)
+  changed.orders[0].pipeline='PL000009'
+  const other=JSON.stringify(changed)
+  try {
+    writeFileSync(paperFile,other)
+    const result=await evaluation()
+    assert.equal(result.pilots?.rows?.[0]?.code,'UNVERIFIED','do not credit the old crew after a disk-only reassignment')
+    assert.equal(result.code,'DIVERGED')
+    assert.doesNotMatch(JSON.stringify(result),/netPnl|fees|PL000009|9988\.HK|digest/)
+    const text=await app.tools.get('lb_observe').execute({view:'evaluation'}, {})
+    assert.match(text,/磁盘.*核对/)
+    assert.doesNotMatch(text,/净损益|相对现金|9988\.HK/)
+    assert.equal(readFileSync(paperFile,'utf8'),other)
+  } finally { writeFileSync(paperFile,bytes) }
+  assert.equal((await evaluation()).pilots.rows[0].code,'VERIFIED')
 })
 s.test('browser can resume an empty expiry in the same slot, preserving quotas and fencing old approved tickets', async () => {
   time = Date.parse('2026-11-30T11:00:00+08:00')

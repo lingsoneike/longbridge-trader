@@ -36,6 +36,7 @@
     "README.md",
     "scripts/teamctl.mjs",
     "scripts/build-research-windows.mjs",
+    "scripts/check-research-release.mjs",
     "teams/example.paper.json",
     "docs/team-v2-pilot.md",
     "teams/example.cycle.paper.json",

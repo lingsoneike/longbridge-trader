@@ -29,6 +29,7 @@ define('core/taskState', [], () => {
       const scheduled = valid && ['armed','claiming','dispatching','draft-recorded','duplicate','stale','denied','stopped','credential','unavailable'].includes(state)
       const status = scheduled || ['absent','invalid'].includes(state) ? state : 'unknown'
       rows.push({pipeline:id, status, slot:scheduled ? slotMs : null, missing:row.hasSymbols===false,
+        stopUnknown:status==='denied' && row.schedule.reason==='stop-unconfirmed',
         pilot:data.mode==='paper' && ['absent','running','registered','blocked'].includes(row.pilot) ? row.pilot : null})
     }
     return rows
@@ -59,6 +60,7 @@ define('core/taskState', [], () => {
     if (stale) add('stale', 'refresh')
     if (uncertain(data)) add('unknown', 'orders')
     else if (data.orders?.note) add('orders', 'orders')
+    for (const row of teams || []) if (row.stopUnknown) add('stopUnknown','research',{pipeline:row.pipeline})
     const watch = data.simulationWatch
     if (!stale && watch && watch.mode === data.mode && data.mode !== 'live') {
       if (outdated(watch, now)) add('watchStale','refresh')

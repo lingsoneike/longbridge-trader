@@ -137,4 +137,47 @@ s.test('details match qualifying orders only, newest first with an explicit limi
   assert.doesNotMatch(JSON.stringify(day), /private/)
 })
 
+s.test('previous day and week use Shanghai midnight, including across years, not the most recent trading session',()=>{
+  const monday=Date.parse('2027-01-04T00:00:00+08:00'), sunday=monday-86400000, prior=monday-7*86400000
+  const at=ms=>({createdAt:new Date(ms).toISOString(),filledAt:new Date(ms).toISOString()})
+  const paper=ledger(...[prior-1,prior,sunday-1,sunday,monday-1,monday].map(at))
+  const previous=paperPeriodReport(paper,{now:monday,period:'previous'})
+  assert.equal(previous.period,'previous')
+  const {previousDay:d,previousWeek:w}=previous
+  assert.deepEqual([d.start,d.end,w.start,w.end],['2027-01-03','2027-01-03','2026-12-28','2027-01-03'])
+  assert.deepEqual(d.details.map(x=>x.id),['P5','P4'])
+  assert.deepEqual(w.details.map(x=>x.id),['P5','P4','P3','P2'])
+  assert.deepEqual([...d.warnings,...w.warnings],[])
+  assert.equal(previous.day,undefined)
+  assert.equal(paperPeriodReport(paper,{now:monday}).previousWeek,undefined)
+  assert.throws(()=>paperPeriodReport(paper,{now:monday,period:'rolling'}),/period/)
+})
+s.test('a legacy order possibly crossing the end is withheld, not charged in full or silently ignored',()=>{
+  const paper=ledger({createdAt:monday,partialAt:monday,filledAt:today,feesTotal:8,filledNotional:50},
+    {createdAt:today,partialAt:today,filledAt:today,feesTotal:8,filledNotional:50})
+  const report=paperPeriodReport(paper,{now,period:'previous'})
+  assert.match(report.previousDay?.warnings.join('') ?? '',/跨期/)
+  assert.deepEqual(report.previousDay.details,[])
+  assert.deepEqual(report.previousWeek.warnings,[])
+  const recovered=paperPeriodReport({...paper,recovered:true},{now,period:'previous'})
+  assert.equal(recovered.available,false)
+  assert.deepEqual(recovered.previousDay.details,[])
+})
+s.test('an unknown state, invalid execution or duplicate unfilled row is not silent, even without a positive fill',()=>{
+  for(const bad of [{status:'private',filledQuantity:0},{status:'Cancelled',filledQuantity:-1},
+    {status:'New',filledQuantity:'0'},{status:'Filled',filledQuantity:0},{status:'Expired',filledQuantity:null},
+    {status:'Expired',filledQuantity:0,filledNotional:10}]) {
+    const paper=ledger({},bad), before=structuredClone(paper.state)
+    for(const part of [paperPeriodReport(paper,{now}).day,paperPeriodReport(paper,{now}).week]) {
+      assert.deepEqual(part.details.map(x=>x.id),['P1'])
+      assert.match(part.warnings.join(''),/状态或成交量/)
+      assert.doesNotMatch(JSON.stringify(part),/private/)
+    }
+    assert.deepEqual(paper.state,before)
+    assert.deepEqual(paperPeriodReport(paper,{now,period:'previous'}).previousDay.warnings,[])
+  }
+  const rest={status:'New',id:'P3',filledQuantity:0}
+  assert.match(paperPeriodReport(ledger(rest,rest),{now}).day.warnings.join(''),/重复/)
+  assert.deepEqual(paperPeriodReport(ledger(rest,{...rest,book:'shadow'}),{now}).day.warnings,[])
+})
 await s.run()

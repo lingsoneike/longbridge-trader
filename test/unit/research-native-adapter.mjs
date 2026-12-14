@@ -7,7 +7,7 @@ const draft = JSON.stringify({ symbol: '700.HK', thesis: 'No corroborating facts
 const collect = async function (stream) { const chunks = []; for await (const chunk of stream) chunks.push(chunk); return chunks }
 const denied = { code: 'RESEARCH_NATIVE_DENIED' }
 
-function fixture(override) {
+function fixture(override, inputContext = context) {
   let status, created, guard, adapter, cleanup
   const inventory = { providers: [{ id: researchNativeRoute.provider }], root: [], scoped: [] }
   const calls = [], native = new WeakMap()
@@ -24,7 +24,7 @@ function fixture(override) {
     llm: { listProviders: () => inventory.providers,
       registerAdapter(providers, value) { assert.deepEqual(providers, [researchNativeRoute.provider]); adapter = value; return () => {} } },
     tools: { getAll: agent => agent ? inventory.scoped : inventory.root, guard(handler) { guard = handler } },
-  }, { context, transport, isNativeRequest: (options, agent) => native.get(options) === agent })
+  }, { context:inputContext, transport, isNativeRequest: (options, agent) => native.get(options) === agent })
   const roles = Object.fromEntries(Object.entries(researchNativeRoles).map(([role, { sessionId }]) => [role, { id: sessionId }]))
   function request(role, overrides = {}, owner = roles[role]) {
     const options = { ...researchNativeRoute, sessionId: owner.id, tools: [],
@@ -57,6 +57,26 @@ test('two distinct native invocations receive only one private projection and th
     { role: 'reader', readerDecision: null, input: context }, { role: 'reviewer', readerDecision: 'no-trade', input: context },
   ])
   assert(f.calls.every(({ context: input }) => input !== context && Object.isFrozen(input)))
+})
+
+test('knowledge expiry during SDK streaming ends the handoff without allowing a replay', async t => {
+  let clock = 1999
+  t.mock.method(Date,'now',()=>clock)
+  const f = fixture(undefined, { ...context, rules:[{
+    id:'K-00000000-0000-0000-0000-000000000001', version:1, effect:'deny', symbol:null,
+    conditions:[{ key:'fixture', equals:true, maxAgeMs:100 }], expiresAt:2000,
+  }] })
+  f.emit('reader','running')
+  const stream = f.adapter.stream(f.request('reader'))
+  assert.equal((await stream.next()).value.type,'block-start')
+  clock = 2000
+  await assert.rejects(stream.next(),{code:'RESEARCH_SCOPE_CHANGED'})
+  clock = 1999
+  await assert.rejects(collect(f.adapter.stream(f.request('reader'))),denied)
+  f.emit('reader','idle')
+  f.emit('reviewer','running')
+  await assert.rejects(collect(f.adapter.stream(f.request('reviewer'))),denied)
+  assert.deepEqual(f.calls.map(c=>c.role),['reader'])
 })
 
 test('tool inventory, tool history, carried messages and wrong prompt source spend the attempt without calling transport', async () => {
