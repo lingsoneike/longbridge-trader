@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { boot, cleanup, gate, home } from './_env.mjs'
 import { fakeToken, installFakeBroker } from './_fake.mjs'
@@ -186,6 +186,143 @@ try {
   assert.doesNotMatch(JSON.stringify(rejected),/PRIVATE|700.HK|P000|inputDigest/)
   assert(!existsSync(isolatedModel+'.paper-trial.sqlite'))
   assert.deepEqual(JSON.parse(readFileSync(rejectedFile,'utf8')).orders,bad.orders)
+  // T4: two read entries × two actions, each in its own fresh trial database.
+  // The failure is observed through the entry, then storage is restored BEFORE
+  // submitting the original credential — never a new preview to revoke it.
+  for (const entry of ['panel','tool']) for (const change of ['apply','revert']) {
+    await close()
+    const tag=`${entry}-${change}`, cellPaper=join(home(),`t4-paper-${tag}.json`), cellModel=join(home(),`t4-model-${tag}.json`)
+    const dbPath=cellModel+'.paper-trial.sqlite'
+    writeFileSync(cellPaper,ledger)
+    app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
+    if (change==='revert') {
+      const seed=await ok(preview)
+      assert.equal(seed.canRevert,false)
+      assert.equal((await ok(vote(seed.token,'apply'))).generation,1)
+    }
+    const beforeLearning=await observe('learning')
+    const ticket=await ok(preview)
+    assert.equal(change==='apply'?ticket.canApply:ticket.canRevert,true,`${tag}: preview must offer ${change}`)
+    const saved=existsSync(dbPath)?readFileSync(dbPath):null
+    writeFileSync(dbPath,'bad'.repeat(300))
+    if (entry==='panel') {
+      for (let i=0;i<2;i++) {
+        const failed=await post(read)
+        assert.equal(failed.status,503,`${tag}: damaged trial storage read ${i+1} must report 503`)
+        assert.equal(failed.json.error.code,'TRIAL_UNAVAILABLE')
+      }
+    } else {
+      for (let i=0;i<2;i++) await assert.rejects(()=>app.tools.get('lb_observe').execute({view:'trial',format:'json'},{}),
+        err=>/TRIAL_STORAGE/.test(err.message),`${tag}: damaged trial storage tool read ${i+1} must fail`)
+    }
+    if (saved) writeFileSync(dbPath,saved)
+    else rmSync(dbPath)
+    for (let i=0;i<2;i++) {
+      const stale=await post(vote(ticket.token,change))
+      assert.equal(stale.status,400,`${tag}: restoring storage must not revive the old ${change} confirmation (attempt ${i+1})`)
+      assert.equal(stale.json.error.code,'TRIAL_CONFIRM',`${tag}: stale ${change} confirmation must be rejected as TRIAL_CONFIRM (attempt ${i+1})`)
+    }
+    const after=await observe()
+    assert.equal(after.generation,change==='apply'?0:1,`${tag}: rejected confirmation must not add a generation`)
+    assert.equal(after.token,undefined)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: learning state must stay unchanged`)
+    if (saved) assert.deepEqual(readFileSync(dbPath),saved,`${tag}: existing trial bytes must stay unchanged`)
+    else assert.equal(existsSync(dbPath),false,`${tag}: restoring a nonexistent trial database must not create it`)
+    assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    await close()
+    app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
+    const reopened=await observe()
+    assert.equal(reopened.generation,change==='apply'?0:1,`${tag}: reopening must keep the generation`)
+    assert.equal(reopened.token,undefined,`${tag}: reopening must not issue a token`)
+    const afterReopen=await post(vote(ticket.token,change))
+    assert.equal(afterReopen.status,400,`${tag}: reopening must not revive the old ${change} confirmation`)
+    assert.equal(afterReopen.json.error.code,'TRIAL_CONFIRM',`${tag}: reopened rejection must be TRIAL_CONFIRM`)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: learning state must stay unchanged after reopening`)
+    if (saved) assert.deepEqual(readFileSync(dbPath),saved,`${tag}: trial bytes must stay unchanged after reopening`)
+    else assert.equal(existsSync(dbPath),false,`${tag}: reopening must not create a nonexistent trial database`)
+    assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+  }
+  // T5: after an observed failure and restoration, only a fresh preview works.
+  // The old credential is invalidated by the failed read alone, never by the
+  // new preview. Consistent reads from both entries preserve its replacement.
+  for (const change of ['apply','revert']) {
+    await close()
+    const tag=`t5-${change}`, cellPaper=join(home(),`t5-paper-${tag}.json`), cellModel=join(home(),`t5-model-${tag}.json`)
+    const dbPath=cellModel+'.paper-trial.sqlite'
+    writeFileSync(cellPaper,ledger)
+    app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
+    if (change==='revert') {
+      const seed=await ok(preview)
+      assert.equal(seed.canApply,true)
+      assert.equal((await ok(vote(seed.token,'apply'))).generation,1)
+    }
+    const expectedBefore=change==='apply'?0:1
+    const beforeLearning=await observe('learning')
+    const beforeModel=(await app.call(route+'snapshot')).json.data.learning
+    assert.equal((await observe()).generation,expectedBefore)
+    const old=await ok(preview)
+    assert.equal(change==='apply'?old.canApply:old.canRevert,true,`${tag}: old preview must offer ${change}`)
+    const saved=existsSync(dbPath)?readFileSync(dbPath):null
+    writeFileSync(dbPath,'bad'.repeat(300))
+    if (change==='apply') {
+      const failed=await post(read)
+      assert.equal(failed.status,503,`${tag}: observed storage failure must remain 503`)
+      assert.equal(failed.json.error.code,'TRIAL_UNAVAILABLE')
+    } else {
+      await assert.rejects(()=>app.tools.get('lb_observe').execute({view:'trial',format:'json'},{}),
+        err=>/TRIAL_STORAGE/.test(err.message),`${tag}: observed tool storage failure must keep its error`)
+    }
+    if (saved) writeFileSync(dbPath,saved)
+    else rmSync(dbPath)
+    const fresh=await ok(preview)
+    assert.equal(change==='apply'?fresh.canApply:fresh.canRevert,true,`${tag}: re-preview after restoration must offer ${change}`)
+    assert.notEqual(fresh.token,old.token)
+    assert.equal((await observe()).generation,expectedBefore,`${tag}: preview must not write before confirmation`)
+    const readData=await ok(read)
+    const readTool=await observe()
+    for (const view of [readData,readTool]) {
+      assert.equal(view.generation,expectedBefore)
+      assert.equal(view.token,undefined)
+      assert.equal(view.canApply,change==='apply')
+      assert.equal(view.canRevert,change==='revert')
+      assert.doesNotMatch(JSON.stringify(view),/PRIVATE|P000|700\.HK|inputDigest|token/)
+      assert.equal(JSON.stringify(view).includes(fresh.token),false)
+    }
+    gate.browser=false
+    assert.equal((await post(preview)).status,403,`${tag}: hidden preview must stay forbidden`)
+    assert.equal((await post(vote(fresh.token,change))).status,403,`${tag}: hidden confirmation must stay forbidden`)
+    gate.browser=true
+    const stale=await post(vote(old.token,change))
+    assert.equal(stale.status,400,`${tag}: old credential must stay invalid after restoration and new preview`)
+    assert.equal(stale.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,expectedBefore,`${tag}: rejected old credential must not write`)
+    const applied=await ok(vote(fresh.token,change))
+    assert.equal(applied.change,change)
+    assert.equal(applied.generation,expectedBefore+1,`${tag}: fresh credential must add exactly one generation`)
+    const replay=await post(vote(fresh.token,change))
+    assert.equal(replay.status,400,`${tag}: replay of the new credential must be rejected`)
+    assert.equal(replay.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,expectedBefore+1)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: trading learning state must be unchanged`)
+    assert.deepEqual((await app.call(route+'snapshot')).json.data.learning,beforeModel,`${tag}: trading model view must be unchanged`)
+    assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders,`${tag}: simulated orders must be unchanged`)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    await close()
+    app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
+    const reopened=await observe()
+    assert.equal(reopened.generation,expectedBefore+1,`${tag}: restart must keep exactly one new generation`)
+    assert.equal(reopened.token,undefined)
+    assert.equal((await post(vote(fresh.token,change))).status,400,`${tag}: restart must not revive the consumed credential`)
+    assert.equal((await post(vote(old.token,change))).status,400,`${tag}: restart must not revive the invalid old credential`)
+    assert.equal((await observe()).generation,expectedBefore+1)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: restart must keep trading learning state`)
+    assert.deepEqual((await app.call(route+'snapshot')).json.data.learning,beforeModel,`${tag}: restart must keep trading model view`)
+    assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders,`${tag}: restart must keep simulated orders`)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+  }
+  await close()
   assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0)
-  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; trading scores and orders unchanged')
+  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged')
 } finally { Date.now=wall; await close(); fake.restore(); cleanup() }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { suite } from './_harness.mjs'
 import { createPaperTrial } from '../../lib/paper-trial.js'
@@ -13,6 +13,24 @@ function setup(n=30) {
 }
 const accept = ({token}) => ({ token, change:'apply', confirm:'APPLY_PAPER_TRIAL' })
 const rollback = ({token}) => ({ token, change:'revert', confirm:'REVERT_PAPER_TRIAL' })
+function previewVote(a,change) { return (change==='apply'?accept:rollback)(a.inspect(true)) }
+function seeded(change) {
+  const a=setup()
+  if (change==='revert') assert.equal(a.commit(accept(a.inspect(true))).generation,1)
+  return a
+}
+function dbBytes(a) { return existsSync(a.file)?readFileSync(a.file):null }
+function expectSpent(a,vote,change,label,actor=a) {
+  const saved=dbBytes(a), expected=change==='apply'?0:1
+  for (let i=0;i<2;i++) assert.throws(()=>actor.commit(vote),{code:'TRIAL_CONFIRM'},`${label}: rejection ${i+1} must be TRIAL_CONFIRM`)
+  assert.deepEqual(dbBytes(a),saved,`${label}: rejected confirmations must not change trial bytes`)
+  const reopened=a.open(), view=reopened.inspect()
+  assert.equal(view.generation,expected,`${label}: generation after reopening`)
+  assert.equal(view.token,undefined,`${label}: reopening must not issue a token`)
+  assert.deepEqual(dbBytes(a),saved,`${label}: reopening must not change trial bytes`)
+  assert.throws(()=>reopened.commit(vote),{code:'TRIAL_CONFIRM'},`${label}: reopened instance must not revive the old confirmation`)
+  assert.deepEqual(dbBytes(a),saved,`${label}: reopened rejection must not change trial bytes`)
+}
 s.test('agent preview is read-only; human approval never changes ledger or persists private evidence',()=>{
   const a=setup(), original=structuredClone(a.paper)
   const review=a.inspect(true)
@@ -225,6 +243,266 @@ s.test('count open positions separately, not as losses or exclusions; use the la
   assert.equal(view.quality.reserved,150)
   assert.equal(view.quality.decisionDays,1)
   assert.equal(view.quality.symbols,1)
+})
+s.test('T1: an observed raw round change with the same public counts permanently invalidates old apply and revert confirmations',()=>{
+  for (const change of ['apply','revert']) {
+    const a=seeded(change), original=structuredClone(a.paper.state), vote=previewVote(a,change)
+    a.paper.state.orders[0].claimedConfidence=0.950001
+    const changed=a.inspect()
+    assert.equal(changed.samples,30)
+    assert.equal(changed.token,undefined)
+    if (change==='apply') assert.equal(changed.canApply,true)
+    a.paper.state=structuredClone(original)
+    const restored=a.inspect()
+    assert.equal(restored.samples,30)
+    assert.equal(restored.token,undefined)
+    if (change==='apply') assert.equal(restored.code,'READY')
+    expectSpent(a,vote,change,`observed raw confidence ${change}`)
+  }
+})
+s.test('T1: an extra valid round observed and then removed leaves old apply and revert confirmations unusable',()=>{
+  for (const change of ['apply','revert']) {
+    const a=seeded(change), original=structuredClone(a.paper.state), vote=previewVote(a,change)
+    addPair(a.paper,31,a.env.time+1)
+    a.env.time+=5000
+    const changed=a.inspect()
+    assert.equal(changed.samples,31)
+    assert.equal(changed.token,undefined)
+    a.paper.state=structuredClone(original)
+    const restored=a.inspect()
+    assert.equal(restored.samples,30)
+    assert.equal(restored.token,undefined)
+    if (change==='apply') assert.equal(restored.code,'READY')
+    expectSpent(a,vote,change,`observed extra round ${change}`)
+  }
+})
+s.test('T1: unchanged reads through both entries preserve one valid confirmation without exposing internals',()=>{
+  const a=setup(), preview=a.inspect(true), vote=accept(preview)
+  const first=a.inspect(), second=a.inspect()
+  assert.deepEqual(first,second)
+  assert.equal(first.generation,0)
+  assert.equal(first.samples,30)
+  assert.doesNotMatch(JSON.stringify([first,second]),/token|expiresAt|version|inputDigest|PRIVATE/)
+  assert.equal(existsSync(a.file),false)
+  assert.equal(a.commit(vote).generation,1)
+  assert.throws(()=>a.commit(vote),{code:'TRIAL_CONFIRM'})
+})
+s.test('T1: a change first discovered at submit rejects old apply and revert confirmations once, then restoring the ledger does not revive them',()=>{
+  for (const change of ['apply','revert']) for (const [kind,edit] of [
+    ['raw confidence',a=>{a.paper.state.orders[0].claimedConfidence=0.950001}],
+    ['extra round',a=>{addPair(a.paper,31,a.env.time+1);a.env.time+=5000}],
+  ]) {
+    const a=seeded(change), original=structuredClone(a.paper.state), vote=previewVote(a,change)
+    edit(a)
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CHANGED'},`${change}/${kind}: first submit must be TRIAL_CHANGED`)
+    a.paper.state=structuredClone(original)
+    assert.equal(a.inspect().samples,30)
+    expectSpent(a,vote,change,`submit-first ${change}/${kind}`)
+  }
+})
+s.test('T2: repeated reads before any trial database exists neither create storage nor consume the confirmation',()=>{
+  const a=setup(), vote=accept(a.inspect(true))
+  for (let i=0;i<3;i++) {
+    const view=a.inspect()
+    assert.equal(view.generation,0)
+    assert.equal(view.canRevert,false)
+  }
+  assert.equal(existsSync(a.file),false)
+  assert.equal(a.commit(vote).generation,1)
+  assert.throws(()=>a.commit(vote),{code:'TRIAL_CONFIRM'})
+})
+s.test('T2: a generation committed elsewhere, observed, then removed from storage still invalidates the old apply confirmation',()=>{
+  const a=setup(), other=a.open(), vote=accept(a.inspect(true)), otherVote=accept(other.inspect(true))
+  a.env.time+=1000
+  assert.equal(other.commit(otherVote).generation,1)
+  const seen=a.inspect()
+  assert.equal(seen.generation,1)
+  assert.equal(seen.token,undefined)
+  rmSync(a.file)
+  assert.equal(a.inspect().generation,0)
+  expectSpent(a,vote,'apply','observed other-instance generation apply')
+})
+s.test('T2: a newer generation observed and then restored in storage cannot authorize an old revert',()=>{
+  const a=setup()
+  assert.equal(a.commit(accept(a.inspect(true))).generation,1)
+  const applied=readFileSync(a.file)
+  for (let i=0;i<2;i++) assert.equal(a.inspect().generation,1)
+  assert.deepEqual(readFileSync(a.file),applied)
+  const other=a.open(), vote=rollback(a.inspect(true)), otherVote=rollback(other.inspect(true))
+  a.env.time+=1000
+  assert.equal(other.commit(otherVote).generation,2)
+  const seen=a.inspect()
+  assert.equal(seen.generation,2)
+  assert.equal(seen.canRevert,false)
+  writeFileSync(a.file,applied)
+  assert.equal(a.inspect().generation,1)
+  expectSpent(a,vote,'revert','observed newer generation revert')
+})
+s.test('T2: an existing trial database that disappears and returns during a read invalidates an old revert confirmation',()=>{
+  const a=setup()
+  assert.equal(a.commit(accept(a.inspect(true))).generation,1)
+  const applied=readFileSync(a.file), vote=rollback(a.inspect(true))
+  rmSync(a.file)
+  const hidden=a.inspect()
+  assert.equal(hidden.generation,0)
+  assert.equal(hidden.canRevert,false)
+  writeFileSync(a.file,applied)
+  assert.equal(a.inspect().generation,1)
+  expectSpent(a,vote,'revert','observed missing database revert')
+})
+s.test('T3: observed epoch or account-ledger identity changes invalidate old apply and revert confirmations even after restoration',()=>{
+  for (const change of ['apply','revert']) for (const kind of ['epoch','account ledger']) {
+    const a=seeded(change), original=structuredClone(a.paper.state), vote=previewVote(a,change)
+    if (kind==='epoch') a.env.epoch++
+    else a.paper.state.createdAt='2025-01-02T00:00:00Z'
+    const changed=a.inspect()
+    assert.equal(changed.token,undefined,`${kind}/${change}: changed report must not issue a token`)
+    a.paper.state=structuredClone(original)
+    a.env.epoch=1
+    assert.equal(a.inspect().token,undefined,`${kind}/${change}: restored report must not issue a token`)
+    expectSpent(a,vote,change,`${kind} ${change}`)
+  }
+})
+s.test('T3: out-of-scope checks keep TRIAL_SCOPE and invalidate old apply and revert confirmations for later restore',()=>{
+  for (const change of ['apply','revert']) for (const kind of ['locked','mode']) {
+    const a=seeded(change), vote=previewVote(a,change)
+    if (kind==='locked') a.env.locked=false
+    else a.env.mode='broker-paper'
+    assert.throws(()=>a.inspect(),{code:'TRIAL_SCOPE'},`${kind}/${change}: scope failure must stay TRIAL_SCOPE`)
+    a.env.locked=true
+    a.env.mode='paper'
+    assert.equal(a.inspect().token,undefined,`${kind}/${change}: restored report must not issue a token`)
+    if (change==='apply') assert.equal(a.inspect().code,'READY')
+    expectSpent(a,vote,change,`out of scope ${kind} ${change}`)
+  }
+})
+s.test('T3: a throwing scope callback keeps its original error and still invalidates old apply and revert confirmations',()=>{
+  for (const change of ['apply','revert']) {
+    const a=seeded(change); let failure
+    const trial=createPaperTrial({file:a.file,paper:a.paper,scope:()=>{if(failure) throw failure;return a.env},
+      now:()=>a.env.time,monotonicNow:()=>a.env.elapsed})
+    const vote=previewVote(trial,change)
+    failure=new Error('scope offline')
+    assert.throws(()=>trial.inspect(),err=>err===failure,`${change}: original scope error must be preserved`)
+    failure=null
+    assert.equal(trial.inspect().token,undefined,`${change}: restored report must not issue a token`)
+    expectSpent(a,vote,change,`throwing scope ${change}`,trial)
+  }
+})
+s.test('T3: storage read failures invalidate pending approvals for apply and revert and restoring storage does not revive them',()=>{
+  for (const change of ['apply','revert']) {
+    const a=seeded(change), saved=dbBytes(a), vote=previewVote(a,change)
+    writeFileSync(a.file,'broken storage')
+    assert.throws(()=>a.inspect(),{code:'TRIAL_STORAGE'})
+    if (saved) writeFileSync(a.file,saved)
+    else rmSync(a.file)
+    assert.equal(a.inspect().generation,change==='apply'?0:1)
+    expectSpent(a,vote,change,`storage read failure ${change}`)
+  }
+})
+s.test('T3: consistent reads at 119999ms keep the approval, at 120000ms expire it, and reads never renew the deadline',()=>{
+  for (const field of ['time','elapsed']) {
+    const a=setup(), vote=accept(a.inspect(true)), start=a.env[field]
+    a.env[field]+=60000
+    assert.equal(a.inspect().code,'READY')
+    a.env[field]=start+119999
+    const view=a.inspect()
+    assert.equal(view.code,'READY')
+    assert.equal(view.canApply,true)
+    assert.equal(existsSync(a.file),false)
+    a.env[field]=start+120000
+    assert.equal(a.inspect().code,'READY')
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CONFIRM'})
+    assert.equal(existsSync(a.file),false)
+  }
+})
+s.test('T3: revert confirmations survive consistent reads at 119999ms but direct submission at 120000ms is CHANGED then CONFIRM for both clocks and never rewrites history',()=>{
+  for (const field of ['time','elapsed']) {
+    const valid=seeded('revert'), validStart=valid.env[field], validVote=rollback(valid.inspect(true))
+    valid.env[field]=validStart+119999
+    assert.equal(valid.inspect().canRevert,true,`${field}: consistent read at 119999ms must keep revert`)
+    assert.equal(valid.commit(validVote).generation,2,`${field}: revert inside the window must succeed`)
+
+    const a=seeded('revert'), start=a.env[field], before=readFileSync(a.file), vote=rollback(a.inspect(true))
+    a.env[field]=start+119999
+    const view=a.inspect()
+    assert.equal(view.canRevert,true,`${field}: consistent read at 119999ms`)
+    assert.equal(view.generation,1)
+    assert.equal(view.token,undefined)
+    a.env[field]=start+120000
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CHANGED'},`${field}: direct submit at 120000ms without a read`)
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CONFIRM'},`${field}: repeated submit after expiry`)
+    assert.deepEqual(readFileSync(a.file),before,`${field}: expired submits must not change trial bytes`)
+    const reopened=a.open(), late=reopened.inspect()
+    assert.equal(late.generation,1,`${field}: generation after reopening`)
+    assert.equal(late.token,undefined,`${field}: reopening must not issue a token`)
+    assert.deepEqual(readFileSync(a.file),before,`${field}: reopening must not change trial bytes`)
+    assert.throws(()=>reopened.commit(vote),{code:'TRIAL_CONFIRM'},`${field}: reopening must not revive the expired revert`)
+    assert.deepEqual(readFileSync(a.file),before,`${field}: rejected revert must not change trial bytes`)
+  }
+})
+s.test('binding: an observed filled-input change while outcomes are null invalidates the old revert confirmation and restoring inputs does not revive it',()=>{
+  const masks = {
+    adjustment:a=>a.paper.state.adjustments.push({symbol:'700.HK',kind:'split',ratio:2,at:'2025-01-02T00:00:00.000Z',ordersRescaled:0}),
+    cash:a=>{a.paper.state.cash.HKD++},
+  }
+  for (const [kind,mask] of Object.entries(masks)) {
+    const a=seeded('revert'); mask(a)
+    const preview=a.inspect(true), vote=rollback(preview)
+    assert.equal(preview.samples,null,`${kind}: outcomes must stay null, not empty samples`)
+    assert.equal(preview.canApply,false)
+    assert.equal(preview.canRevert,true)
+    const original=structuredClone(a.paper.state)
+    addPair(a.paper,31,Date.parse('2025-01-03T00:00:00Z'))
+    const changed=a.inspect()
+    assert.equal(changed.samples,null,`${kind}: changed report must keep null outcomes`)
+    assert.equal(changed.canRevert,true,`${kind}: revert eligibility must not change`)
+    assert.equal(changed.token,undefined)
+    a.paper.state=structuredClone(original)
+    const restored=a.inspect()
+    assert.equal(restored.samples,null)
+    assert.equal(restored.token,undefined)
+    expectSpent(a,vote,'revert',`null outcomes observed ${kind}`)
+  }
+})
+s.test('binding: a filled-input change first discovered at submit while outcomes are null is CHANGED, then CONFIRM after restoring inputs',()=>{
+  const masks = {
+    adjustment:a=>a.paper.state.adjustments.push({symbol:'700.HK',kind:'split',ratio:2,at:'2025-01-02T00:00:00.000Z',ordersRescaled:0}),
+    cash:a=>{a.paper.state.cash.HKD++},
+  }
+  for (const [kind,mask] of Object.entries(masks)) {
+    const a=seeded('revert'); mask(a)
+    const preview=a.inspect(true), vote=rollback(preview)
+    assert.equal(preview.samples,null)
+    assert.equal(preview.canRevert,true)
+    const original=structuredClone(a.paper.state), before=readFileSync(a.file)
+    addPair(a.paper,31,Date.parse('2025-01-03T00:00:00Z'))
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CHANGED'},`${kind}: first submit must detect filled-input drift`)
+    assert.deepEqual(readFileSync(a.file),before,`${kind}: rejected submit must not change trial bytes`)
+    a.paper.state=structuredClone(original)
+    assert.equal(a.inspect().samples,null)
+    expectSpent(a,vote,'revert',`null outcomes submit-first ${kind}`)
+  }
+})
+s.test('binding: consistent reads with null outcomes keep a valid revert and allow the normal rollback',()=>{
+  const masks = {
+    adjustment:a=>a.paper.state.adjustments.push({symbol:'700.HK',kind:'split',ratio:2,at:'2025-01-02T00:00:00.000Z',ordersRescaled:0}),
+    cash:a=>{a.paper.state.cash.HKD++},
+  }
+  for (const [kind,mask] of Object.entries(masks)) {
+    const a=seeded('revert'); mask(a)
+    const preview=a.inspect(true)
+    assert.equal(preview.samples,null,`${kind}: null outcomes must not be reported as zero samples`)
+    assert.equal(preview.canApply,false)
+    assert.equal(preview.canRevert,true,`${kind}: revert must still be offered`)
+    const vote=rollback(preview), consistent=a.inspect()
+    assert.equal(consistent.generation,1)
+    assert.equal(consistent.samples,null)
+    assert.equal(consistent.canRevert,true)
+    assert.equal(consistent.token,undefined)
+    assert.equal(a.commit(vote).generation,2,`${kind}: consistent read must keep the valid revert`)
+    assert.equal(a.open().inspect().generation,2)
+  }
 })
 s.test('screen the follow-up cohort again after approval, using Beijing decision dates',()=>{
   const a=setup()
