@@ -3529,11 +3529,13 @@ export function apply(ctx, config) {
     const actor = context?.agent
     const epoch = modeEpoch
     const credentials = pairingAvailable() && actor && !context?.signal?.aborted ? await paperCredentials() : null
+    const account = credentials?.creds ? paperAccountKey(credentials.creds) : null
     const draft = credentials?.creds && !context?.signal?.aborted && managementDrafts.request({
-      actor, epoch, account: paperAccountKey(credentials.creds), pipelineId: input?.pipeline, action: input?.operation,
+      actor, epoch, account, pipelineId: input?.pipeline, action: input?.operation,
+      current: agentPaperBindings.check(actor, { pipelineId: input?.pipeline, account, epoch, permission: 'manage',
+        venue: 'broker-paper', paperOnly }),
     })
     if (!draft) throw new Error('[AGENT_PAPER_SCOPE] 管理申请无效或未授权。')
-    const account = paperAccountKey(credentials.creds)
     if (agentPaperBindings.allows(actor, { pipelineId: input.pipeline, account, epoch, permission: 'paper-direct', venue: 'broker-paper', paperOnly })) {
       const scoped = managementDrafts.take({ id: draft.id, pipelineId: input.pipeline, account, epoch, action: input.operation })
       if (!scoped) throw new Error('[AGENT_PAPER_SCOPE] 管理授权已失效。')
@@ -3679,8 +3681,11 @@ export function apply(ctx, config) {
     const initialAccount = paperAccountKey(credentials.creds)
     const bindingScope = { pipelineId: input.pipeline, account: initialAccount, epoch, venue: 'broker-paper', paperOnly }
     const direct = execute && agentPaperBindings.check(actor, { ...bindingScope, permission: 'paper-direct' })
-    if (!direct && !agentPaperBindings.allows(actor, { ...bindingScope, permission: 'trade' })) throw denied()
+    const tradeCheck = !direct && agentPaperBindings.check(actor, { ...bindingScope, permission: 'trade' })
+    if (!direct && !tradeCheck) throw denied()
+    const original = direct || tradeCheck
     const { target, trade, account, assertTarget } = await readAgentCancelTarget(input, epoch, context?.signal)
+    if (!original() || account !== initialAccount) throw denied()
     const replacing = operation === 'replace'
     const terms = replacing ? agentPaperReplaceTerms(target, input.price) : target
     if (!terms || (replacing && typeof trade.replaceOrder !== 'function')) throw new Error('[BROKER_REPLACE_REFUSED] 只能对未成交模拟限价单作非激进改价。')
@@ -3690,7 +3695,6 @@ export function apply(ctx, config) {
       if (!row) throw denied()
       return JSON.stringify({ requestId: row.id, authorized: false, submitted: false })
     }
-    if (account !== initialAccount) throw denied()
     const permit = direct ? { commit: () => direct() && !context?.signal?.aborted && modeEpoch === epoch } : agentPaperConfirmation.reserve(scope)
     if (!permit) throw denied()
     assertTarget()

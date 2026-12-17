@@ -82,6 +82,88 @@ let ticketId, orderId
 const fixtureActor = { id: 'pairing-fixture' }
 const directFixtureActor = { id: 'proposal-fixture' }
 const pairingList = { action: 'agent-paper-pairing-list' }
+const pairingTool = app.tools.get('lb_agent_paper_pairing')
+const management = app.tools.get('lb_agent_paper_request_management')
+const pair = async (agent, confirm, target = pipeline) => {
+  const { requestId } = JSON.parse(await pairingTool.execute({}, { agent }))
+  await ok('action', { action: 'agent-paper-pairing-bind', requestId, pipeline: target, confirm }, marker)
+}
+const revoke = (target = pipeline) => ok('action', { action: 'agent-paper-pairing-revoke', pipeline: target, confirm: 'REVOKE_AGENT_PAPER_PIPELINE' }, marker)
+const pendingFor = async agent => (await ok('action', { action: 'agent-paper-request-list' }, marker)).pending.filter(row => row.agentId === agent.id)
+const state = async (target = pipeline) => {
+  const row = (await ok('snapshot')).pipelines.find(item => item.id === target)
+  return { enabled: row.enabled, crew: row.crew?.enabled === true }
+}
+const active = async (target = pipeline) => {
+  if (!(await state(target)).enabled) await ok('action', { action: 'pipeline-toggle', pipeline: target, enabled: true }, marker)
+  if (!(await state(target)).crew) await ok('action', { action: 'crew-open', pipeline: target }, marker)
+}
+const submitResting = async (price, clientRequestId) => {
+  const issued = await ok('action', { ...proposal, price, clientRequestId }, marker)
+  await ok('action', phase('review', issued.ticketId), marker)
+  await ok('action', phase('execute', issued.ticketId), marker)
+  return fake.state.orders.at(-1)
+}
+const holdReadFault = process.env.LB_HOLD_READ_FAULT
+const holdFirstRead = async (start, whileRead, { timeoutMs = 1000 } = {}) => {
+  const rows = await baseTrade.todayOrders({})
+  let markRead, resumeRead, first = true, released = false
+  const started = new Promise(resolve => { markRead = resolve })
+  const delayed = new Promise(resolve => { resumeRead = resolve })
+  previewOrders = () => {
+    if (!first) return baseTrade.todayOrders({})
+    first = false
+    markRead()
+    return delayed
+  }
+  const release = () => { previewOrders = null; if (!released) { released = true; resumeRead(rows) } }
+  const bounded = async (work, ms) => {
+    let timer
+    try {
+      return await Promise.race([work, new Promise(resolve => { timer = setTimeout(() => resolve({ boundedTimeout: true }), ms) })])
+    } finally { clearTimeout(timer) }
+  }
+  const invokeStart = holdReadFault === 'missing' ? () => new Promise(() => {})
+    : holdReadFault === 'early' ? async () => 'early-end' : start
+  let outcome
+  let failure
+  try {
+    outcome = Promise.resolve().then(() => invokeStart()).then(value => ({ ok: true, value }), error => ({ ok: false, error }))
+    const gate = await bounded(Promise.race([
+      started.then(() => ({ kind: 'started' })),
+      outcome.then(result => ({ kind: 'finished', result })),
+    ]), timeoutMs)
+    if (gate.boundedTimeout) throw new Error(`holdFirstRead: first order read was not observed within ${timeoutMs}ms`)
+    if (gate.kind === 'finished') {
+      const error = new Error('holdFirstRead: call finished before the first order read')
+      if (!gate.result.ok) error.cause = gate.result.error
+      throw error
+    }
+    if (holdReadFault === 'wait-throw') throw new Error('holdFirstRead: injected wait failure')
+    await whileRead()
+  } catch (error) { failure = error }
+  finally { release() }
+  if (failure) {
+    if (outcome) await bounded(outcome, Math.min(timeoutMs, 250))
+    throw failure
+  }
+  return await outcome
+}
+const writes = () => ({ submits: paperSubmits, cancels: fake.state.cancelled.length, replaces: paperReplaces, live: liveWrites })
+const draft = async (agent, operation, target = pipeline) => JSON.parse(await management.execute({ pipeline: target, operation }, { agent }))
+const managementListBody = target => ({ action: 'agent-paper-management-list', pipeline: target })
+const list = async (target = pipeline) => (await ok('action', managementListBody(target), marker)).pending
+const applyBody = (row, operation, target = pipeline) => ({ action: 'agent-paper-management-apply', pipeline: target, requestId: row.id, operation, confirm: 'APPLY_AGENT_PAPER_MANAGEMENT' })
+const apply = (row, operation, target = pipeline) => ok('action', applyBody(row, operation, target), marker)
+const expired = (row, operation, target = pipeline) => reject('action', applyBody(row, operation, target), 'AGENT_PAPER_REQUEST_EXPIRED', marker)
+const mine = (rows, agent) => rows.filter(row => row.agentId === agent.id)
+const rowKeys = ['id', 'pipelineId', 'agentId', 'action', 'expiresAt']
+const checkRows = (rows, label) => {
+  for (const row of rows) {
+    assert.deepEqual(Object.keys(row), rowKeys, `${label}: row fields`)
+    assert.equal(Object.hasOwn(row, 'account'), false, `${label}: account must not be exposed`)
+  }
+}
 s.test('paper mode is safe at boot; live cannot be switched on and only typed paper creds qualify', async () => {
   assert.equal((await ok('snapshot')).mode, 'paper')
   for (const name of ['lb_propose', 'lb_review', 'lb_execute_ticket', 'lb_cancel']) assert.ok(!app.tools.has(name))
@@ -541,14 +623,9 @@ s.test('late broker acceptance is journaled without recreating cancel or replace
 
 s.test('invalid token clears management drafts, pending requests and direct grants without switching mode', async () => {
   const operator = { id:'management-before-rotation' }, direct = { id:'direct-before-rotation' }
-  const pair = async (agent,confirm) => {
-    const {requestId} = JSON.parse(await app.tools.get('lb_agent_paper_pairing').execute({}, {agent}))
-    await ok('action', { action:'agent-paper-pairing-bind', requestId, pipeline, confirm }, marker)
-  }
   await pair(operator,'BIND_AGENT_PAPER_MANAGE')
   await pair(direct,'BIND_AGENT_PAPER_DIRECT')
   const operation = 'pause-pipeline'
-  const management = app.tools.get('lb_agent_paper_request_management')
   const draft = JSON.parse(await management.execute({ pipeline,operation }, { agent:operator }))
   const requests = { action:'agent-paper-management-list', pipeline }
   assert.equal((await ok('action', requests, marker)).pending.length,1)
@@ -651,6 +728,466 @@ s.test('management is a scoped, single-use operator decision', async () => {
   await assert.rejects(tool.execute({ pipeline: 'PL000099', operation }, { agent: actor }), /AGENT_PAPER_SCOPE/)
   assert.deepEqual(JSON.parse(await tool.execute({ pipeline, operation }, { agent: actor })), { applied: true, pipeline, operation })
   await assert.rejects(tool.execute({ pipeline, operation }, { agent: actor }), /AGENT_PAPER_SCOPE/)
+  assert.equal(liveWrites, 0)
+})
+
+s.test('holdFirstRead bounds a missing read and leaves subsequent reads usable', async () => {
+  const beforeReads = orderReads
+  await assert.rejects(holdFirstRead(async () => new Promise(() => {}), async () => {}, { timeoutMs: 30 }),
+    /holdFirstRead: first order read was not observed within 30ms/)
+  assert.equal(previewOrders, null)
+  assert.equal(orderReads, beforeReads)
+  const rows = await paperTrade.todayOrders({})
+  assert.ok(Array.isArray(rows))
+  assert.equal(orderReads, beforeReads + 1)
+  assert.equal(previewOrders, null)
+})
+
+s.test('in-flight cancel and replace requests fail when their pairing is replaced', async () => {
+  const request = async (operation, agent, args) => await app.tools.get(
+    operation === 'replace' ? 'lb_agent_paper_request_replace' : 'lb_agent_paper_request_cancel').execute(args, { agent })
+  await active()
+  const other = (await ok('action', { action: 'pipeline-create', pipeline: { name: 'fixture-second', theme: 'fixture',
+    pool: 'long', capital: 100000, currency: 'HKD', symbols: ['700.HK'], markets: ['HK'] } }, marker)).pipeline.id
+
+  const first = await submitResting(409.2, 'inflight-revoke-only')
+  const revokeOnly = { id: 'inflight-revoke-only' }
+  await pair(revokeOnly, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const noRepair = await holdFirstRead(
+    () => request('cancel', revokeOnly, { pipeline, orderId: first.orderId }),
+    async () => { await revoke(pipeline) },
+  )
+  assert.equal(noRepair.ok, false)
+  assert.match(String(noRepair.error?.message || noRepair.error), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  assert.deepEqual(await pendingFor(revokeOnly), [])
+  assert.equal(fake.state.orders.find(row => row.orderId === first.orderId).status, 'New')
+  assert.equal(fake.state.cancelled.includes(first.orderId), false)
+
+  const second = await submitResting(409.4, 'inflight-repair')
+  const repaired = { id: 'inflight-repair' }
+  await pair(repaired, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const beforeReplaces = paperReplaces
+  const repairedOutcome = await holdFirstRead(
+    () => request('replace', repaired, { pipeline, orderId: second.orderId, price: 409.2 }),
+    async () => { await revoke(pipeline); await pair(repaired, 'BIND_AGENT_PAPER_TRADE_REQUEST') },
+  )
+  assert.equal(repairedOutcome.ok, false)
+  assert.match(String(repairedOutcome.error?.message || repairedOutcome.error), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  assert.deepEqual(await pendingFor(repaired), [])
+  assert.equal(fake.state.orders.find(row => row.orderId === second.orderId).price, 409.4)
+  assert.equal(paperReplaces, beforeReplaces)
+
+  const third = await submitResting(409.6, 'inflight-direct-rebind')
+  const rebound = { id: 'inflight-direct-rebind' }
+  await pair(rebound, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const reboundOutcome = await holdFirstRead(
+    () => request('cancel', rebound, { pipeline, orderId: third.orderId }),
+    async () => { await pair(rebound, 'BIND_AGENT_PAPER_TRADE_REQUEST') },
+  )
+  assert.equal(reboundOutcome.ok, false)
+  assert.match(String(reboundOutcome.error?.message || reboundOutcome.error), /AGENT_PAPER_APPROVAL_REQUIRED/)
+  assert.deepEqual(await pendingFor(rebound), [])
+  assert.equal(fake.state.cancelled.includes(third.orderId), false)
+
+  const fourth = await submitResting(409.8, 'inflight-other-revoke')
+  const otherRevoked = { id: 'inflight-other-revoke' }
+  await pair(otherRevoked, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const beforeCancels = fake.state.cancelled.length
+  const otherOutcome = await holdFirstRead(
+    () => request('cancel', otherRevoked, { pipeline, orderId: fourth.orderId }),
+    async () => { await revoke(other) },
+  )
+  assert.equal(otherOutcome.ok, true)
+  const normal = JSON.parse(otherOutcome.value)
+  assert.equal(normal.authorized, false)
+  assert.equal(normal.submitted, false)
+  assert.deepEqual((await pendingFor(otherRevoked)).map(row => [row.id, row.operation, row.ticketId]),
+    [[normal.requestId, 'cancel', fourth.orderId]])
+  assert.equal(fake.state.cancelled.length, beforeCancels)
+
+  const fifth = await submitResting(410.2, 'inflight-normal')
+  const normalActor = { id: 'inflight-normal' }
+  await pair(normalActor, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const normalOutcome = await holdFirstRead(
+    () => request('cancel', normalActor, { pipeline, orderId: fifth.orderId }),
+    async () => {},
+  )
+  assert.equal(normalOutcome.ok, true)
+  assert.equal(JSON.parse(normalOutcome.value).submitted, false)
+  assert.equal(fake.state.cancelled.includes(fifth.orderId), false)
+  assert.equal(liveWrites, 0)
+})
+
+s.test('A cancel: A1 approves the new request, A2 rejects the stale execution, A3 cancels once', async () => {
+  const requestCancel = app.tools.get('lb_agent_paper_request_cancel')
+  const executeCancel = app.tools.get('lb_agent_paper_execute_cancel')
+  await active()
+
+  const order = await submitResting(409.4, 'exec-cancel')
+  const agent = { id: 'exec-cancel-fixture' }
+  await pair(agent, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const firstRequest = JSON.parse(await requestCancel.execute({ pipeline, orderId: order.orderId }, { agent }))
+  assert.equal(firstRequest.authorized, false, 'cancel / prepare: request must not execute')
+  assert.equal(firstRequest.submitted, false, 'cancel / prepare: request must not submit')
+  const approvedFirst = await ok('action', { action: 'agent-paper-cancel-approve', requestId: firstRequest.requestId, pipeline,
+    confirm: 'AUTHORIZE_ONE_PAPER_CANCEL' }, marker)
+  assert.deepEqual(approvedFirst, { approved: true, submitted: false }, 'cancel / prepare: old request approved')
+  const writesBefore = writes()
+  assert.equal(fake.state.cancelled.includes(order.orderId), false, 'cancel / prepare: approval must not write')
+  assert.equal(fake.state.orders.find(row => row.orderId === order.orderId).status, 'New', 'cancel / prepare: resting status')
+  let nextRequest
+  const oldExec = await holdFirstRead(
+    () => executeCancel.execute({ pipeline, orderId: order.orderId }, { agent }),
+    async () => {
+      console.log('[cancel / prepare] old execution paused at first order read')
+      await revoke()
+      await pair(agent, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+      nextRequest = JSON.parse(await requestCancel.execute({ pipeline, orderId: order.orderId }, { agent }))
+      assert.notEqual(nextRequest.requestId, firstRequest.requestId, 'cancel / prepare: new request id')
+      assert.equal(nextRequest.authorized, false, 'cancel / prepare: new request must not execute')
+      assert.equal(nextRequest.submitted, false, 'cancel / prepare: new request must not submit')
+      console.log(`[cancel / A1] approve new request ${nextRequest.requestId}`)
+      const res = await call('action', { action: 'agent-paper-cancel-approve', requestId: nextRequest.requestId, pipeline,
+        confirm: 'AUTHORIZE_ONE_PAPER_CANCEL' }, marker)
+      console.log(`[cancel / A1] -> ${res.status} ${res.json?.error?.code ?? 'ok'}`)
+      assert.equal(res.status, 200, `cancel / A1: new approval failed: ${res.text}`)
+      assert.equal(res.json?.data?.approved, true, `cancel / A1: approved flag: ${res.text}`)
+      assert.equal(res.json?.data?.submitted, false, `cancel / A1: approval must not submit: ${res.text}`)
+      assert.deepEqual(writes(), writesBefore, 'cancel / A1: approval must not write')
+    },
+  )
+  console.log(`[cancel / A2] old execution -> ${oldExec.ok ? 'ok' : String(oldExec.error?.message || oldExec.error)}`)
+  console.log(`[cancel / A2] writes before=${JSON.stringify(writesBefore)} after=${JSON.stringify(writes())}`)
+  assert.equal(oldExec.ok, false, 'cancel / A2: old execution must be rejected')
+  assert.match(String(oldExec.error?.message || oldExec.error), /AGENT_PAPER_APPROVAL_REQUIRED/, 'cancel / A2: rejection code')
+  assert.deepEqual(writes(), writesBefore, 'cancel / A2: old execution must not write')
+  assert.equal(fake.state.orders.find(row => row.orderId === order.orderId).status, 'New', 'cancel / A2: order status unchanged')
+  assert.equal(fake.state.cancelled.includes(order.orderId), false, 'cancel / A2: no cancel record')
+  assert.deepEqual(await pendingFor(agent), [], 'cancel / A2: no stale pending request')
+  console.log(`[cancel / A3] execute new request ${nextRequest.requestId}`)
+  assert.deepEqual(JSON.parse(await executeCancel.execute({ pipeline, orderId: order.orderId }, { agent })),
+    { orderId: order.orderId, cancelAcknowledged: true }, 'cancel / A3: new execution acknowledges')
+  const afterA3 = writes()
+  assert.equal(afterA3.cancels, writesBefore.cancels + 1, 'cancel / A3: target cancel delta is one')
+  assert.equal(afterA3.submits, writesBefore.submits, 'cancel / A3: submits unchanged')
+  assert.equal(afterA3.replaces, writesBefore.replaces, 'cancel / A3: replaces unchanged')
+  assert.equal(fake.state.cancelled.filter(id => id === order.orderId).length, 1, 'cancel / A3: single cancel record')
+  console.log('[cancel / A3] repeat execution')
+  await assert.rejects(executeCancel.execute({ pipeline, orderId: order.orderId }, { agent }),
+    /AGENT_PAPER_(ORDER_SCOPE|APPROVAL_REQUIRED)/, 'cancel / A3: repeat must be rejected')
+  assert.deepEqual(writes(), afterA3, 'cancel / A3: repeat must not write')
+
+  // Direct grant keeps its existing behaviour: a rebind still invalidates the
+  // in-flight direct cancel, and the new direct grant can cancel once.
+  const directOrder = await submitResting(409.6, 'exec-direct')
+  const direct = { id: 'exec-direct-fixture' }
+  await pair(direct, 'BIND_AGENT_PAPER_DIRECT')
+  const oldDirect = await holdFirstRead(
+    () => executeCancel.execute({ pipeline, orderId: directOrder.orderId }, { agent: direct }),
+    async () => { await revoke(); await pair(direct, 'BIND_AGENT_PAPER_DIRECT') },
+  )
+  assert.equal(oldDirect.ok, false, 'cancel / direct: stale execution must be rejected')
+  assert.match(String(oldDirect.error?.message || oldDirect.error), /AGENT_PAPER_APPROVAL_REQUIRED/, 'cancel / direct: rejection code')
+  assert.equal(fake.state.cancelled.includes(directOrder.orderId), false, 'cancel / direct: no write')
+  assert.deepEqual(JSON.parse(await executeCancel.execute({ pipeline, orderId: directOrder.orderId }, { agent: direct })),
+    { orderId: directOrder.orderId, cancelAcknowledged: true }, 'cancel / direct: fresh grant cancels once')
+  await assert.rejects(executeCancel.execute({ pipeline, orderId: directOrder.orderId }, { agent: direct }),
+    /AGENT_PAPER_ORDER_SCOPE/, 'cancel / direct: repeat rejected')
+  assert.equal(liveWrites, 0, 'cancel / live writes')
+})
+
+s.test('A replace: A1 approves the new request, A2 rejects the stale execution, A3 replaces once', async () => {
+  const requestReplace = app.tools.get('lb_agent_paper_request_replace')
+  const executeReplace = app.tools.get('lb_agent_paper_execute_replace')
+  await active()
+
+  const order = await submitResting(409.4, 'exec-replace')
+  const replacer = { id: 'exec-replace-fixture' }
+  await pair(replacer, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  const priceOf = () => fake.state.orders.find(row => row.orderId === order.orderId).price
+  const statusOf = () => fake.state.orders.find(row => row.orderId === order.orderId).status
+  const firstReplace = JSON.parse(await requestReplace.execute({ pipeline, orderId: order.orderId, price: 409.2 }, { agent: replacer }))
+  assert.equal(firstReplace.authorized, false, 'replace / prepare: request must not execute')
+  assert.equal(firstReplace.submitted, false, 'replace / prepare: request must not submit')
+  const approvedFirst = await ok('action', { action: 'agent-paper-replace-approve', requestId: firstReplace.requestId, pipeline,
+    confirm: 'AUTHORIZE_ONE_PAPER_REPLACE' }, marker)
+  assert.deepEqual(approvedFirst, { approved: true, submitted: false }, 'replace / prepare: old request approved')
+  const writesBefore = writes()
+  assert.equal(priceOf(), 409.4, 'replace / prepare: original price')
+  assert.equal(statusOf(), 'New', 'replace / prepare: resting status')
+  let nextReplace
+  const oldReplace = await holdFirstRead(
+    () => executeReplace.execute({ pipeline, orderId: order.orderId, price: 409.2 }, { agent: replacer }),
+    async () => {
+      console.log('[replace / prepare] old execution paused at first order read')
+      await revoke()
+      await pair(replacer, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+      nextReplace = JSON.parse(await requestReplace.execute({ pipeline, orderId: order.orderId, price: 409.2 }, { agent: replacer }))
+      assert.notEqual(nextReplace.requestId, firstReplace.requestId, 'replace / prepare: new request id')
+      assert.equal(nextReplace.authorized, false, 'replace / prepare: new request must not execute')
+      assert.equal(nextReplace.submitted, false, 'replace / prepare: new request must not submit')
+      console.log(`[replace / A1] approve new request ${nextReplace.requestId}`)
+      const res = await call('action', { action: 'agent-paper-replace-approve', requestId: nextReplace.requestId, pipeline,
+        confirm: 'AUTHORIZE_ONE_PAPER_REPLACE' }, marker)
+      console.log(`[replace / A1] -> ${res.status} ${res.json?.error?.code ?? 'ok'}`)
+      assert.equal(res.status, 200, `replace / A1: new approval failed: ${res.text}`)
+      assert.equal(res.json?.data?.approved, true, `replace / A1: approved flag: ${res.text}`)
+      assert.equal(res.json?.data?.submitted, false, `replace / A1: approval must not submit: ${res.text}`)
+      assert.deepEqual(writes(), writesBefore, 'replace / A1: approval must not write')
+    },
+  )
+  console.log(`[replace / A2] old execution -> ${oldReplace.ok ? 'ok' : String(oldReplace.error?.message || oldReplace.error)}`)
+  console.log(`[replace / A2] writes before=${JSON.stringify(writesBefore)} after=${JSON.stringify(writes())}`)
+  assert.equal(oldReplace.ok, false, 'replace / A2: old execution must be rejected')
+  assert.match(String(oldReplace.error?.message || oldReplace.error), /AGENT_PAPER_APPROVAL_REQUIRED/, 'replace / A2: rejection code')
+  assert.deepEqual(writes(), writesBefore, 'replace / A2: old execution must not write')
+  assert.equal(priceOf(), 409.4, 'replace / A2: original price unchanged')
+  assert.equal(statusOf(), 'New', 'replace / A2: order status unchanged')
+  console.log(`[replace / A3] execute new request ${nextReplace.requestId}`)
+  acknowledgeReplace = true
+  let replaced
+  try {
+    replaced = JSON.parse(await executeReplace.execute({ pipeline, orderId: order.orderId, price: 409.2 }, { agent: replacer }))
+  } finally { acknowledgeReplace = false }
+  assert.deepEqual(replaced, { replaceAcknowledged: true, orderId: order.orderId }, 'replace / A3: new execution acknowledges')
+  const afterA3 = writes()
+  assert.equal(afterA3.replaces, writesBefore.replaces + 1, 'replace / A3: target replace delta is one')
+  assert.equal(afterA3.cancels, writesBefore.cancels, 'replace / A3: cancels unchanged')
+  assert.equal(afterA3.submits, writesBefore.submits, 'replace / A3: submits unchanged')
+  assert.equal(priceOf(), 409.2, 'replace / A3: price updated')
+  console.log('[replace / A3] repeat execution')
+  await assert.rejects(executeReplace.execute({ pipeline, orderId: order.orderId, price: 409.2 }, { agent: replacer }),
+    /AGENT_PAPER_(ORDER_SCOPE|APPROVAL_REQUIRED)/, 'replace / A3: repeat must be rejected')
+  assert.deepEqual(writes(), afterA3, 'replace / A3: repeat must not write')
+  assert.equal(priceOf(), 409.2, 'replace / A3: rebuilt price unchanged by repeat')
+  assert.equal(liveWrites, 0, 'replace / live writes')
+})
+
+s.test('management drafts are tied to the pairing that created them', async () => {
+  await active()
+
+  const actor = { id: 'draft-rebind' }
+  await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+  const paused = await draft(actor, 'pause-pipeline')
+  const closed = await draft(actor, 'close-team')
+  assert.notEqual(paused.id, closed.id)
+  const listed = await list()
+  assert.deepEqual(mine(listed, actor).map(row => [row.id, row.action]),
+    [[paused.id, 'pause-pipeline'], [closed.id, 'close-team']])
+  assert.deepEqual(Object.keys(listed.find(row => row.id === paused.id)), ['id', 'pipelineId', 'agentId', 'action', 'expiresAt'])
+  await revoke()
+  await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+  assert.deepEqual(mine(await list(), actor), [])
+  await expired(paused, 'pause-pipeline')
+  await expired(closed, 'close-team')
+  assert.deepEqual(await state(), { enabled: true, crew: true })
+  const fresh = await draft(actor, 'pause-pipeline')
+  assert.deepEqual(mine(await list(), actor).map(row => row.id), [fresh.id])
+  assert.deepEqual(await apply(fresh, 'pause-pipeline'), { applied: true, operation: 'pause-pipeline', pipeline })
+  await expired(fresh, 'pause-pipeline')
+  assert.equal((await state()).enabled, false)
+
+  await ok('action', { action: 'pipeline-toggle', pipeline, enabled: true }, marker)
+  const directRebind = { id: 'draft-direct-rebind' }
+  await pair(directRebind, 'BIND_AGENT_PAPER_MANAGE')
+  const before = await draft(directRebind, 'close-team')
+  await pair(directRebind, 'BIND_AGENT_PAPER_MANAGE')
+  assert.deepEqual(mine(await list(), directRebind), [])
+  await expired(before, 'close-team')
+  assert.deepEqual(await state(), { enabled: true, crew: true })
+  const closeDraft = await draft(directRebind, 'close-team')
+  assert.deepEqual(mine(await list(), directRebind).map(row => row.id), [closeDraft.id])
+  assert.deepEqual(await apply(closeDraft, 'close-team'), { applied: true, operation: 'close-team', pipeline })
+  await expired(closeDraft, 'close-team')
+  assert.deepEqual(await state(), { enabled: true, crew: false })
+
+  const noManage = { id: 'draft-no-manage' }
+  await pair(noManage, 'BIND_AGENT_PAPER_TRADE_REQUEST')
+  await assert.rejects(management.execute({ pipeline, operation: 'pause-pipeline' }, { agent: noManage }), /AGENT_PAPER_SCOPE/)
+  assert.equal(liveWrites, 0)
+})
+
+s.test('management drafts expire exactly and stay scoped to their pipeline', async () => {
+  if (!(await state(pipeline)).crew) await ok('action', { action: 'crew-open', pipeline }, marker)
+  const second = (await ok('action', { action: 'pipeline-create', pipeline: { name: 'fixture-management', theme: 'fixture',
+    pool: 'long', capital: 100000, currency: 'HKD', symbols: ['700.HK'], markets: ['HK'] } }, marker)).pipeline.id
+  assert.notEqual(second, pipeline)
+
+  const otherActor = { id: 'draft-other-pipeline' }
+  await pair(otherActor, 'BIND_AGENT_PAPER_MANAGE', second)
+  const otherDraft = await draft(otherActor, 'pause-pipeline', second)
+  await revoke(pipeline)
+  assert.deepEqual(mine(await list(second), otherActor).map(row => row.id), [otherDraft.id])
+  await revoke(second)
+  await pair(otherActor, 'BIND_AGENT_PAPER_MANAGE', second)
+  assert.deepEqual(mine(await list(second), otherActor), [])
+  await expired(otherDraft, 'pause-pipeline', second)
+  const otherFresh = await draft(otherActor, 'pause-pipeline', second)
+  assert.deepEqual(await apply(otherFresh, 'pause-pipeline', second),
+    { applied: true, operation: 'pause-pipeline', pipeline: second })
+  assert.equal((await state(second)).enabled, false)
+  assert.equal((await state(pipeline)).enabled, true)
+
+  const waiter = { id: 'draft-expiry' }
+  await pair(waiter, 'BIND_AGENT_PAPER_MANAGE', pipeline)
+  const expiring = await draft(waiter, 'pause-pipeline', pipeline)
+  now = expiring.expiresAt - 1
+  assert.deepEqual(mine(await list(pipeline), waiter).map(row => row.id), [expiring.id])
+  now = expiring.expiresAt
+  assert.deepEqual(mine(await list(pipeline), waiter), [])
+  await expired(expiring, 'pause-pipeline', pipeline)
+  assert.equal((await state(pipeline)).enabled, true)
+  assert.equal(liveWrites, 0)
+})
+
+s.test('M1 old management drafts reject direct confirmation for every operation and invalidation', async () => {
+  await active()
+  const second = (await ok('action', { action: 'pipeline-create', pipeline: { name: 'fixture-rebind-matrix-apply', theme: 'fixture',
+    pool: 'long', capital: 100000, currency: 'HKD', symbols: ['700.HK'], markets: ['HK'] } }, marker)).pipeline.id
+  assert.notEqual(second, pipeline)
+  let counter = 0
+  for (const operation of ['pause-pipeline', 'close-team']) {
+    for (const event of ['revoke-repair', 'direct-rebind', 'exact-expiry']) {
+      const label = `${operation} / ${event} / apply`
+      await active()
+      const before = await state(pipeline)
+      const writesBefore = writes()
+      const actor = { id: `matrix-${++counter}` }
+      await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+      const target = await draft(actor, operation)
+      assert.equal(target.applied, false, `${label}: draft creation must not apply`)
+      // Create the cross-plan control at a later instant so it stays valid even when
+      // the target draft's expiry is reached exactly.
+      now += 60_000
+      const controlActor = { id: `matrix-control-${counter}` }
+      await pair(controlActor, 'BIND_AGENT_PAPER_MANAGE', second)
+      const control = await draft(controlActor, 'pause-pipeline', second)
+      if (event === 'exact-expiry') now = target.expiresAt
+      if (event === 'revoke-repair') {
+        await revoke(pipeline)
+        await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+      }
+      if (event === 'direct-rebind') await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+      const res = await call('action', applyBody(target, operation), marker)
+      console.log(`[${label}] draft=${target.id} first=apply -> ${res.status} ${res.json?.error?.code ?? 'ok'}`)
+      assert.equal(res.status, 409, `${label}: ${res.text}`)
+      assert.equal(res.json?.error?.code, 'AGENT_PAPER_REQUEST_EXPIRED', `${label}: ${res.text}`)
+      assert.equal((await list(pipeline)).some(row => row.id === target.id), false, `${label}: stale id after rejection`)
+      const controlRows = await list(second)
+      checkRows(controlRows, `${label}: control list`)
+      assert.equal(controlRows.some(row => row.id === control.id), true, `${label}: valid control draft disappeared`)
+      checkRows(await list(pipeline), `${label}: list`)
+      assert.deepEqual(await state(pipeline), before, `${label}: plan or team toggle changed`)
+      assert.deepEqual(writes(), writesBefore, `${label}: broker write counters changed`)
+      assert.equal(liveWrites, 0, `${label}: live writes`)
+    }
+  }
+})
+
+s.test('M2 old management drafts disappear from an independent list for every operation and invalidation', async () => {
+  await active()
+  const second = (await ok('action', { action: 'pipeline-create', pipeline: { name: 'fixture-rebind-matrix-list', theme: 'fixture',
+    pool: 'long', capital: 100000, currency: 'HKD', symbols: ['700.HK'], markets: ['HK'] } }, marker)).pipeline.id
+  assert.notEqual(second, pipeline)
+  let counter = 0
+  for (const operation of ['pause-pipeline', 'close-team']) {
+    for (const event of ['revoke-repair', 'direct-rebind', 'exact-expiry']) {
+      const label = `${operation} / ${event} / list`
+        await active()
+        const before = await state(pipeline)
+        const writesBefore = writes()
+        const actor = { id: `matrix-${++counter}` }
+        await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+        const target = await draft(actor, operation)
+        assert.equal(target.applied, false, `${label}: draft creation must not apply`)
+        // Create the cross-plan control at a later instant so it stays valid even when
+        // the target draft's expiry is reached exactly.
+        now += 60_000
+        const controlActor = { id: `matrix-control-${counter}` }
+        await pair(controlActor, 'BIND_AGENT_PAPER_MANAGE', second)
+        const control = await draft(controlActor, 'pause-pipeline', second)
+        if (event === 'exact-expiry') now = target.expiresAt
+        if (event === 'revoke-repair') {
+          await revoke(pipeline)
+          await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+        }
+        if (event === 'direct-rebind') await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+        const res = await call('action', managementListBody(pipeline), marker)
+        console.log(`[${label}] draft=${target.id} first=list -> ${res.status}`)
+        assert.equal(res.status, 200, `${label}: ${res.text}`)
+        const rows = res.json.data.pending
+        checkRows(rows, `${label}: list`)
+        assert.equal(rows.some(row => row.id === target.id), false, `${label}: stale id visible`)
+        assert.equal(rows.every(row => row.pipelineId === pipeline), true, `${label}: cross-plan leak`)
+        assert.equal(rows.some(row => row.id === control.id), false, `${label}: control id in wrong plan`)
+        const controlRows = await list(second)
+        checkRows(controlRows, `${label}: control list`)
+        assert.equal(controlRows.some(row => row.id === control.id), true, `${label}: valid control draft disappeared`)
+        assert.deepEqual(await state(pipeline), before, `${label}: plan or team toggle changed`)
+        assert.deepEqual(writes(), writesBefore, `${label}: broker write counters changed`)
+        assert.equal(liveWrites, 0, `${label}: live writes`)
+    }
+  }
+})
+
+s.test('fresh management drafts succeed once before expiry and after rebinding; non-owners cannot confirm', async () => {
+  const expired409 = async (label, body) => {
+    const res = await call('action', body, marker)
+    console.log(`[${label}] -> ${res.status} ${res.json?.error?.code ?? 'ok'}`)
+    assert.equal(res.status, 409, `${label}: ${res.text}`)
+    assert.equal(res.json?.error?.code, 'AGENT_PAPER_REQUEST_EXPIRED', `${label}: ${res.text}`)
+  }
+  const prepare = async (id, operation, { rebind = false } = {}) => {
+    await active()
+    const actor = { id }
+    await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+    const first = await draft(actor, operation)
+    assert.equal(first.applied, false, `${labelOf(id, operation)}: creation must not apply`)
+    if (!rebind) return { actor, fresh: first }
+    await revoke()
+    await pair(actor, 'BIND_AGENT_PAPER_MANAGE')
+    assert.equal((await list()).some(row => row.id === first.id), false, `${labelOf(id, operation)}: old id after rebind`)
+    const fresh = await draft(actor, operation)
+    assert.notEqual(fresh.id, first.id, `${labelOf(id, operation)}: new id must differ`)
+    assert.equal(fresh.applied, false, `${labelOf(id, operation)}: new creation must not apply`)
+    return { actor, fresh }
+  }
+  const labelOf = (id, operation) => `${operation} / ${id}`
+
+  const rebindPause = await prepare('m3-rebind-pause', 'pause-pipeline', { rebind: true })
+  await assert.rejects(management.execute({ pipeline, operation: 'pause-pipeline' }, { agent: { ...rebindPause.actor } }), /AGENT_PAPER_SCOPE/)
+  await assert.rejects(management.execute({ pipeline, operation: 'pause-pipeline' }, { agent: { id: 'm3-outsider' } }), /AGENT_PAPER_SCOPE/)
+  await reject('action', applyBody(rebindPause.fresh, 'pause-pipeline'), 'BROWSER_OPERATOR_REQUIRED', { origin: undefined })
+  try {
+    gate.browser = false
+    await reject('action', applyBody(rebindPause.fresh, 'pause-pipeline'), 'BROWSER_OPERATOR_REQUIRED', marker)
+  } finally { gate.browser = true }
+  await expired409('pause-pipeline / m3-rebind-pause / wrong-operation', applyBody(rebindPause.fresh, 'close-team'))
+  assert.equal((await list()).some(row => row.id === rebindPause.fresh.id), true, 'wrong action must not consume the draft')
+  assert.deepEqual(await ok('action', applyBody(rebindPause.fresh, 'pause-pipeline'), marker),
+    { applied: true, operation: 'pause-pipeline', pipeline })
+  assert.equal((await state()).enabled, false, 'pause-pipeline must disable the plan')
+  await expired409('pause-pipeline / m3-rebind-pause / repeat', applyBody(rebindPause.fresh, 'pause-pipeline'))
+
+  const rebindClose = await prepare('m3-rebind-close', 'close-team', { rebind: true })
+  assert.deepEqual(await ok('action', applyBody(rebindClose.fresh, 'close-team'), marker),
+    { applied: true, operation: 'close-team', pipeline })
+  assert.deepEqual(await state(), { enabled: true, crew: false }, 'close-team must close the team and keep the plan enabled')
+  await expired409('close-team / m3-rebind-close / repeat', applyBody(rebindClose.fresh, 'close-team'))
+
+  const pauseBefore = await prepare('m3-before-pause', 'pause-pipeline')
+  now = pauseBefore.fresh.expiresAt - 1
+  assert.deepEqual(await ok('action', applyBody(pauseBefore.fresh, 'pause-pipeline'), marker),
+    { applied: true, operation: 'pause-pipeline', pipeline })
+  assert.equal((await state()).enabled, false, 'before-expiry pause must disable the plan once')
+  await expired409('pause-pipeline / m3-before-pause / repeat', applyBody(pauseBefore.fresh, 'pause-pipeline'))
+
+  const closeBefore = await prepare('m3-before-close', 'close-team')
+  now = closeBefore.fresh.expiresAt - 1
+  assert.deepEqual(await ok('action', applyBody(closeBefore.fresh, 'close-team'), marker),
+    { applied: true, operation: 'close-team', pipeline })
+  assert.deepEqual(await state(), { enabled: true, crew: false }, 'before-expiry close-team must close the team only once')
+  await expired409('close-team / m3-before-close / repeat', applyBody(closeBefore.fresh, 'close-team'))
   assert.equal(liveWrites, 0)
 })
 

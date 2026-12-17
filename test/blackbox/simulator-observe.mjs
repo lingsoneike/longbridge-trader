@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { boot, cleanup, home } from './_env.mjs'
 import { fakeToken, installFakeBroker } from './_fake.mjs'
 import { suite } from '../unit/_harness.mjs'
+import { trialLedger } from '../trial-ledger.mjs'
 const s = suite('simulator-observe')
 const fake = installFakeBroker()
 const root = home()
@@ -27,6 +28,17 @@ const snapshot = async () => {
   const res = await app.call('/api/longbridge-trader/snapshot')
   assert.equal(res.status,200,res.text.slice(0,200))
   return res.json.data
+}
+const expectedBounded = (source, omitted) => {
+  const expected = JSON.parse(JSON.stringify(source))
+  for (const window of ['previousWeek', 'week', 'day']) {
+    if (!omitted.periods[window]) continue
+    for (const market of expected.coverage?.[window]?.markets ?? []) {
+      if (Array.isArray(market.periods) && market.periods.length) delete market.periods
+    }
+  }
+  if (omitted.transitions) expected.transitions = expected.transitions.slice(omitted.transitions)
+  return { ...expected, truncated: true, omitted }
 }
 s.test('local report uses the same ledger, run clock and order detail in tool and snapshot', async () => {
   const {data} = JSON.parse(await observe('report'))
@@ -405,4 +417,395 @@ s.test('broker heartbeat and cold history never adopt other or legacy paper orde
     assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
   } finally { mock.timers.reset() }
 })
-try { await s.run() } finally { await app.stop(); await app.close(); fake.restore(); cleanup() }
+s.test('oversized broker watch reads stay bounded, read-only and refuse mismatched or unlocked sources', async()=>{
+  await app.stop();await app.close()
+  const stateFile=join(root,'watch-bound-state.json'), mode='broker-paper'
+  const token=fakeToken('paper')
+  const creds=name=>({appKey:'watch-bound',appSecret:name,accessToken:token})
+  const ref=name=>createHash('sha256').update(JSON.stringify(['paper-journal-v1',...Object.values(creds(name))])).digest('hex')
+  const rotate=name=>writeFileSync(credentialsFile,JSON.stringify(creds(name)))
+  const row={venue:mode,state:'accepted',orderId:'private-1',paperRef:ref('alpha')}
+  writeFileSync(stateFile,JSON.stringify({version:3,liveOrders:[row,{...row,orderId:'private-2',paperRef:undefined},
+    {...row,orderId:'private-3',venue:'live'},{...row,orderId:'private-4',state:'filled'}]}))
+  const sunday=Date.parse('2026-12-20T23:59:00+08:00')
+  const watch=async()=>JSON.parse(await observe('watch')).data
+  const counts=w=>[w.pending,w.unknown,w.unverifiedPaperOrders]
+  const beat=async()=>{mock.timers.tick(15000);await new Promise(resolve=>setImmediate(resolve))}
+  mock.timers.enable({apis:['setInterval']})
+  try {
+    rotate('alpha')
+    app=await boot({...config,stateFile,testNow:sunday})
+    assert.equal((await app.call('/api/longbridge-trader/mode',{method:'POST',body:{mode}})).status,200)
+    const paperBytes=readFileSync(paperFile)
+    const before=await snapshot()
+    const source=before.simulationWatch
+    const sourceBytes=Buffer.byteLength(JSON.stringify(source),'utf8')
+    assert.ok(sourceBytes>24000,`broker source ${sourceBytes} bytes must exceed budget`)
+    assert.equal(source.source,'intent-journal')
+    assert.deepEqual(counts(source),[1,1,1])
+    const firstRaw=await observe('watch')
+    const first=JSON.parse(firstRaw)
+    assert.equal(first.ok,true)
+    assert.equal(first.view,'watch')
+    assert.ok(Buffer.byteLength(firstRaw,'utf8')<=24000)
+    assert.equal(first.data.truncated,true)
+    assert.ok(Object.values(first.data.omitted.periods).some(n=>n>0))
+    assert.deepEqual(first.data,expectedBounded(source,first.data.omitted))
+    const db=stateFile+'.watch.test.sqlite'
+    const history=readFileSync(db)
+    const text=await observe('watch','text')
+    const secondRaw=await observe('watch')
+    const second=JSON.parse(secondRaw)
+    assert.equal(second.ok,true)
+    assert.deepEqual(second.data,first.data)
+    assert.ok(Buffer.byteLength(secondRaw,'utf8')<=24000)
+    assert.deepEqual(readFileSync(db),history,'watch read must not add samples')
+    assert.deepEqual(readFileSync(paperFile),paperBytes)
+    const after=await snapshot()
+    assert.deepEqual(after.simulationWatch,source)
+    assert.deepEqual(counts(after.simulationWatch),[1,1,1])
+    assert.match(text,/仅插件记录，不代表长桥模拟账户全量订单。待跟踪 1，结果待核对 1。/)
+    assert.match(text,/其中 1 笔无法确认属于当前模拟凭证，请核对原账户流水。/)
+    assert.match(text,/请先核对订单，不要重复提交。/)
+    assert.doesNotMatch(text,/已识别本地模拟挂单|local-ledger/)
+    assert.doesNotMatch(JSON.stringify(first),/private|alpha|beta|paperRef|[a-f0-9]{64}|local-ledger/)
+    assert.doesNotMatch(text,/private|alpha|beta|paperRef|[a-f0-9]{64}/)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    writeFileSync(credentialsFile,JSON.stringify({...creds('broken'),accessToken:fakeToken('quote')}))
+    await beat()
+    const unavailable=await watch()
+    assert.equal(unavailable.unavailable,true)
+    assert.deepEqual(unavailable.coverage,{available:false})
+    assert.equal(unavailable.pending,undefined)
+    assert.equal(unavailable.truncated,undefined)
+    assert.equal(unavailable.omitted,undefined)
+    assert.deepEqual(unavailable.transitions,[])
+    assert.doesNotMatch(JSON.stringify(unavailable),/private|alpha|beta|paperRef|P000001|local-ledger/)
+    const unavailableText=await observe('watch','text')
+    assert.match(unavailableText,/只读检查暂不可用或已过期/)
+    assert.doesNotMatch(unavailableText,/已识别本地模拟挂单|待跟踪/)
+    rotate('alpha');await beat()
+    assert.deepEqual(counts(await watch()),[1,1,1])
+    const switched=await app.call('/api/longbridge-trader/mode',{method:'POST',body:{mode:'paper'}})
+    assert.equal(switched.status,200,switched.text.slice(0,150))
+    const local=await watch()
+    assert.equal(local.source,'local-ledger')
+    assert.equal(local.pending,0)
+    assert.doesNotMatch(JSON.stringify(local),/private|paperRef|intent-journal/)
+    assert.doesNotMatch(await observe('watch','text'),/不代表长桥模拟账户全量订单/)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    await app.stop();await app.close()
+    app=await boot({...config,paperOnly:false,testNow:sunday,stateFile:join(root,'watch-unlocked-state.json')})
+    await assert.rejects(()=>observe('watch'),/锁定实盘/)
+    await assert.rejects(()=>observe('watch','text'),/锁定实盘/)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+  } finally { mock.timers.reset() }
+})
+s.test('fixed-clock watch JSON samples record source and tool sizes and stay parseable', async () => {
+  const ledgerText = JSON.stringify(trialLedger().state)
+  const points = [
+    ['2026-12-14 10:45', Date.parse('2026-12-14T10:45:00+08:00')],
+    ['2026-12-15 18:38', Date.parse('2026-12-15T18:38:00+08:00')],
+    ['2026-12-17 15:26', Date.parse('2026-12-17T15:26:00+08:00')],
+    ['2026-12-20 23:59', Date.parse('2026-12-20T23:59:00+08:00')],
+    ['2026-12-21 00:00', Date.parse('2026-12-21T00:00:00+08:00')],
+  ]
+  const samples = []
+  await app.stop(); await app.close(); app = null
+  try {
+    for (const [index, [label, at]] of points.entries()) {
+      const stateFile = join(root, `watch-clock-${index}.json`)
+      if (app) { await app.stop(); await app.close() }
+      writeFileSync(paperFile, ledgerText)
+      app = await boot({ ...config, stateFile, testNow: at })
+      for (const damaged of [false, true]) {
+        if (damaged) writeFileSync(paperFile, '{')
+        const before = await snapshot()
+        const source = before.simulationWatch
+        const sourceBytes = Buffer.byteLength(JSON.stringify(source), 'utf8')
+        const report = JSON.parse(await observe('report')).data
+        const historyFile = stateFile + '.watch.test.sqlite'
+        const historyBefore = readFileSync(historyFile)
+        const paperBefore = readFileSync(paperFile)
+        const output = await observe('watch', 'json')
+        const text = await observe('watch', 'text')
+        const reverseOutput = await observe('watch', 'json')
+        const after = await snapshot()
+        const reverseText = await observe('watch', 'text')
+        const afterReport = JSON.parse(await observe('report')).data
+        const toolBytes = Buffer.byteLength(output, 'utf8')
+        let parsed = null, parseError = null
+        try { parsed = JSON.parse(output) } catch (error) { parseError = error.message }
+        samples.push({
+          label, damaged, sourceBytes, toolBytes, parsed, parseError,
+          source, afterSource: after.simulationWatch, output, reverseOutput,
+          text, reverseText, report, afterReport, panelReport: before.paperReport,
+          historySame: readFileSync(historyFile).equals(historyBefore),
+          paperSame: readFileSync(paperFile).equals(paperBefore),
+        })
+      }
+    }
+    for (const sample of samples) {
+      const name = `${sample.label} ${sample.damaged ? 'damaged' : 'normal'}`
+      assert.equal(sample.parseError, null,
+        `${name}: source ${sample.sourceBytes} bytes, tool ${sample.toolBytes} bytes, parse failed: ${sample.parseError}`)
+      assert.ok(sample.toolBytes <= 24000,
+        `${name}: source ${sample.sourceBytes} bytes, tool ${sample.toolBytes} bytes must fit 24000`)
+    }
+    for (const [index] of points.entries()) {
+      const pair = samples.slice(index * 2, index * 2 + 2)
+      const middle = index > 0 && index < points.length - 1
+      for (const sample of pair) {
+        const name = `${sample.label} ${sample.damaged ? 'damaged' : 'normal'}`
+        if (middle) assert.ok(sample.sourceBytes > 24000, `${name}: source ${sample.sourceBytes} bytes is expected to exceed 24000`)
+        else assert.ok(sample.sourceBytes <= 24000, `${name}: source ${sample.sourceBytes} bytes is expected to fit 24000`)
+        const first = JSON.parse(sample.output), reverse = JSON.parse(sample.reverseOutput)
+        assert.equal(first.ok, reverse.ok)
+        assert.equal(first.view, reverse.view)
+        assert.equal(first.bootId, reverse.bootId)
+        assert.deepEqual(reverse.data, first.data, `${name}: reverse JSON data must match`)
+        assert.equal(sample.reverseText, sample.text, `${name}: reverse text read must match`)
+        assert.deepEqual(sample.afterSource, sample.source, `${name}: reverse snapshot must keep complete details`)
+        assert.deepEqual(sample.panelReport, sample.report, `${name}: snapshot report must match period statistics`)
+        assert.deepEqual(sample.afterReport, sample.report, `${name}: reading watch must not change period statistics`)
+        assert.equal(sample.historySame, true, `${name}: reads must not add a sample`)
+        assert.equal(sample.paperSame, true, `${name}: reads must not rewrite the ledger`)
+        const expected = sample.parsed.data.omitted
+          ? expectedBounded(sample.source, sample.parsed.data.omitted)
+          : sample.source
+        assert.deepEqual(sample.parsed.data, expected,
+          `${name}: remaining details and omitted counts must match the complete source`)
+        if (sample.damaged) {
+          assert.equal(sample.parsed.data.unavailable, true, `${name}: damaged ledger must be unavailable`)
+          assert.equal('pending' in sample.parsed.data, false, `${name}: damaged ledger must not report pending`)
+        } else {
+          assert.notEqual(sample.parsed.data.unavailable, true, `${name}: healthy ledger must not be unavailable`)
+          assert.equal(sample.parsed.data.pending, 0, `${name}: healthy ledger has no pending orders`)
+        }
+        if (middle) {
+          assert.equal(sample.parsed.data.truncated, true, `${name}: middle watch response must be marked truncated`)
+          assert.ok(sample.parsed.data.omitted, `${name}: middle watch response must report omitted details`)
+        } else {
+          assert.equal(sample.parsed.data.truncated, undefined, `${name}: small watch response must not be truncated`)
+          assert.equal(sample.parsed.data.omitted, undefined, `${name}: small watch response must not report omissions`)
+        }
+        if (!middle) {
+          assert.deepEqual(sample.parsed.data, sample.source, `${name}: small response must keep the complete snapshot`)
+          assert.deepEqual(sample.afterSource, sample.source, `${name}: reverse snapshot read must not change a small response`)
+        }
+      }
+      if (middle) {
+        const [normal, damaged] = pair
+        assert.equal(normal.parsed.data.source, 'local-ledger')
+        assert.equal(damaged.parsed.data.unavailable, true)
+        assert.equal(normal.source.coverage.available, true)
+        assert.equal(damaged.source.coverage.available, true)
+      }
+    }
+    assert.equal(fake.state.submitted.length + fake.state.cancelled.length, 0)
+  } finally {
+    if (!app) { app = await boot({ ...config, stateFile: join(root, 'watch-clock-final.json'), testNow: now }) }
+  }
+})
+s.test('the first in-budget week read after an oversized read restores complete watch details', async () => {
+  await app.stop(); await app.close(); app = null
+  const ledgerText = JSON.stringify(trialLedger().state)
+  writeFileSync(paperFile, ledgerText)
+  const stateFile = join(root, 'watch-week-switch.json')
+  const sunday = Date.parse('2026-12-20T23:59:00+08:00')
+  const monday = Date.parse('2026-12-21T00:00:00+08:00')
+  mock.timers.enable({ apis: ['Date', 'setInterval'], now: sunday })
+  try {
+    app = await boot({ ...config, stateFile, testNow: undefined })
+    const sundaySource = (await snapshot()).simulationWatch
+    assert.ok(Buffer.byteLength(JSON.stringify(sundaySource), 'utf8') > 24000,
+      'Sunday source must exceed the tool budget')
+    const historyFile = stateFile + '.watch.sqlite'
+    const historyBefore = readFileSync(historyFile)
+    const oversized = JSON.parse(await observe('watch', 'json'))
+    assert.equal(oversized.data.truncated, true)
+    assert.ok(oversized.data.omitted)
+    assert.deepEqual(oversized.data, expectedBounded(sundaySource, oversized.data.omitted))
+    assert.deepEqual((await snapshot()).simulationWatch, sundaySource,
+      'the oversized read must not trim the snapshot')
+    assert.deepEqual(readFileSync(historyFile), historyBefore,
+      'the oversized read must not add a history sample')
+    mock.timers.tick(60000)
+    await new Promise(resolve => setImmediate(resolve))
+    const mondayTool = JSON.parse(await observe('watch', 'json'))
+    const mondayPanel = await snapshot()
+    const mondaySource = mondayPanel.simulationWatch
+    assert.ok(Buffer.byteLength(JSON.stringify(mondaySource), 'utf8') <= 24000,
+      'the first Monday source must fit the tool budget')
+    assert.equal(mondayTool.data.truncated, undefined, 'new week must not keep truncated marker')
+    assert.equal(mondayTool.data.omitted, undefined, 'new week must not keep omitted counts')
+    assert.deepEqual(mondayTool.data, mondaySource, 'new week must restore full details')
+    assert.equal(mondaySource.at, monday)
+    for (const window of ['week', 'day']) {
+      for (const market of mondaySource.coverage[window].markets) {
+        assert.ok(Array.isArray(market.periods) && market.periods.length === 0,
+          `${window}/${market.market} real empty arrays must remain empty arrays`)
+      }
+    }
+    assert.deepEqual(mondayPanel.simulationWatch, mondaySource)
+    assert.deepEqual(JSON.parse(await observe('watch', 'json')).data, mondaySource,
+      'repeated in-budget read must remain complete')
+    assert.equal(fake.state.submitted.length + fake.state.cancelled.length, 0)
+  } finally { mock.timers.reset() }
+})
+s.test('observation evaluation states repeat costs once, refuses drift or privilege changes, and writes nothing', async () => {
+  await app.stop(); await app.close(); app = null
+  const at = Date.parse('2026-12-10T10:00:00+08:00')
+  const base = Date.parse('2026-12-08T10:00:00+08:00')
+  const iso = ms => new Date(ms).toISOString()
+  const filled = (seq, side, symbol, currency, price, qty, fee, ms) => ({
+    id: `P${String(seq).padStart(6,'0')}`, symbol, currency, mode:'paper', book:'paper', status:'Filled', side, effect:side,
+    createdAt:iso(ms-1000), filledAt:iso(ms), quantity:qty, filledQuantity:qty, avgFillPrice:price,
+    notional:price*qty, filledNotional:price*qty, fees:{total:fee}, feesTotal:fee, realizedPnl:0,
+    note:'PRIVATE-R5-NOTE', confirmCode:'PRIVATE-R5-TOKEN', claimedConfidence:0.95,
+    evidenceSnapshot:[{tier:'filing',freshness:1,site:'PRIVATE-R5-SITE',direction:'bullish',verified:true}],
+  })
+  const orders = [
+    filled(1,'Buy','700.HK','HKD',100,10,2,base+1000),
+    filled(2,'Sell','700.HK','HKD',102,10,2,base+2000),
+    filled(3,'Buy','700.HK','HKD',100,10,3,base+3000),
+    filled(4,'Sell','700.HK','HKD',103,10,3,base+4000),
+    filled(5,'Buy','AAPL.US','USD',100,10,1,base+5000),
+    filled(6,'Sell','AAPL.US','USD',101,10,1,base+6000),
+    filled(7,'Buy','AAPL.US','USD',100,10,2,base+7000),
+    filled(8,'Sell','AAPL.US','USD',100.5,10,8,base+8000),
+    filled(9,'Buy','AAPL.US','USD',100,5,1,base+9000),
+    filled(10,'Sell','AAPL.US','USD',102,5,1,base+10000),
+    { id:'P000099', symbol:'700.HK', currency:'HKD', mode:'paper', book:'paper', status:'New', side:'Buy',
+      createdAt:iso(base+11000), quantity:5, filledQuantity:0, avgFillPrice:100, notional:500, expiresAt:at+3600000,
+      note:'PRIVATE-R5-NOTE', confirmCode:'PRIVATE-R5-TOKEN' },
+  ]
+  const ledgerText = JSON.stringify({ version:3, seq:100, createdAt:iso(base-60000), cash:{HKD:1040,USD:1011},
+    positions:{}, shorts:{}, realized:{}, adjustments:[], orders })
+  const r5File = join(root,'r5-observe-paper.json')
+  const r5StateFile = join(root,'r5-observe-state.json')
+  writeFileSync(r5File, ledgerText)
+  app = await boot({ ...config, stateFile:r5StateFile, paperFile:r5File, paperInitialCash:{HKD:1000,USD:1000}, testNow:at })
+  const paperBefore = readFileSync(r5File)
+  assert.equal(paperBefore.toString('utf8'), ledgerText, 'the fixture must stay exactly as written')
+  await snapshot()
+  const historyFile = r5StateFile + '.watch.test.sqlite'
+  const historyBefore = readFileSync(historyFile)
+  const brokerBefore = JSON.stringify(fake.state)
+
+  const rawJson = await observe('evaluation','json')
+  assert.equal(typeof rawJson, 'string')
+  const first = JSON.parse(rawJson)
+  const data = first.data
+  assert.equal(data.available, true)
+  assert.equal(data.asOf, new Date(at).toISOString())
+  assert.equal(data.since, iso(base-60000))
+  assert.deepEqual(data.byCurrency.map(r => r.currency), ['HKD','USD'])
+  const [hkd, usd] = data.byCurrency
+  assert.equal(hkd.fills, 4)
+  assert.equal(hkd.fees, 10)
+  assert.equal(hkd.completedCycles, 2)
+  assert.equal(hkd.lossCycles, 0)
+  assert.equal(hkd.sameDayCycles, 2)
+  assert.equal(hkd.positiveToLossAfterFees, 0)
+  assert.equal(hkd.review.beforeFees, 50)
+  assert.equal(hkd.review.fees, 10)
+  assert.equal(hkd.review.netPnl, 40)
+  assert.deepEqual(hkd.intraday, { trips:2, repeats:1, repeatedSymbolDays:1, maxPerSymbolDay:2 })
+  assert.deepEqual(hkd.repeatCosts, { beforeFees:30, fees:6, netPnl:24, feeReversals:0 })
+  assert.equal(usd.fills, 6)
+  assert.equal(usd.fees, 14)
+  assert.equal(usd.completedCycles, 3)
+  assert.equal(usd.lossCycles, 1)
+  assert.equal(usd.sameDayCycles, 3)
+  assert.equal(usd.positiveToLossAfterFees, 1)
+  assert.equal(usd.review.beforeFees, 25)
+  assert.equal(usd.review.fees, 14)
+  assert.equal(usd.review.netPnl, 11)
+  assert.deepEqual(usd.intraday, { trips:3, repeats:2, repeatedSymbolDays:1, maxPerSymbolDay:3 })
+  assert.deepEqual(usd.repeatCosts, { beforeFees:15, fees:12, netPnl:3, feeReversals:1 })
+  for (const row of [data, first]) {
+    assert.doesNotMatch(JSON.stringify(row), /700\.HK|AAPL\.US|P0000|PRIVATE-R5|fake-secret/)
+  }
+
+  const text = await observe('evaluation','text')
+  assert.equal(typeof text, 'string')
+  assert.match(text, /HKD 第二次及以后往返：扣费前 30\.00，费用 6\.00，扣费后 24\.00，由盈转亏 0 次。已包含在账户流水中，请勿相加。/)
+  assert.match(text, /USD 第二次及以后往返：扣费前 15\.00，费用 12\.00，扣费后 3\.00，由盈转亏 1 次。已包含在账户流水中，请勿相加。/)
+  assert.match(text, /已结束 2 轮，亏损 0 轮，日内往返 2 轮，扣费后由盈转亏 0 轮。/)
+  assert.match(text, /已结束 3 轮，亏损 1 轮，日内往返 3 轮，扣费后由盈转亏 1 轮。/)
+  assert.match(text, /按单个标的另计：日内往返 2 次，其中同一标的同日第二次及以后 1 次。建议核对交易理由和费用，不据此判定过度交易。/)
+  assert.match(text, /按单个标的另计：日内往返 3 次，其中同一标的同日第二次及以后 2 次。建议核对交易理由和费用，不据此判定过度交易。/)
+  assert.match(text, /HKD 成交订单 4，拒单 0，费用 10\.00/)
+  assert.match(text, /USD 成交订单 6，拒单 0，费用 14\.00/)
+  assert.match(text, /已结束回合：扣费前 50\.00，费用 10\.00，扣费后 40\.00。/)
+  assert.match(text, /已结束回合：扣费前 25\.00，费用 14\.00，扣费后 11\.00。/)
+  assert.doesNotMatch(text, /700\.HK|AAPL\.US|P0000|PRIVATE-R5|fake-secret/)
+  for (const row of data.byCurrency) {
+    const expected = `${row.currency} 第二次及以后往返：扣费前 ${row.repeatCosts.beforeFees.toFixed(2)}，费用 ${row.repeatCosts.fees.toFixed(2)}，扣费后 ${row.repeatCosts.netPnl.toFixed(2)}，由盈转亏 ${row.repeatCosts.feeReversals} 次。已包含在账户流水中，请勿相加。`
+    assert.equal(text.split(expected).length - 1, 1, `${row.currency} repeat cost line must appear once`)
+  }
+
+  const watch = JSON.parse(await observe('watch','json')).data
+  assert.equal(watch.source, 'local-ledger')
+  assert.equal(watch.pending, 1)
+  assert.ok(watch.unavailable !== true)
+  assert.match(await observe('watch','text'), /已识别本地模拟挂单 1/)
+
+  const repeated = JSON.parse(await observe('evaluation','json'))
+  assert.deepEqual(repeated.data, data, 'reverse/repeated JSON read must be identical')
+  assert.equal(typeof repeated, 'object')
+  assert.equal(await observe('evaluation','text'), text, 'reverse/repeated text read must be identical')
+  assert.deepEqual(readFileSync(historyFile), historyBefore, 'reads must not append watch history')
+  assert.equal(readFileSync(r5File).toString('utf8'), ledgerText, 'reads must not rewrite the paper ledger')
+  assert.equal(JSON.stringify(fake.state), brokerBefore, 'evaluating and noticing a local ledger must not call the broker')
+  assert.equal(fake.state.submitted.length + fake.state.cancelled.length, 0)
+
+  const drifted = ledgerText.replace('"seq":100', '"seq":101')
+  assert.notEqual(drifted, ledgerText)
+  writeFileSync(r5File, drifted)
+  const drift = JSON.parse(await observe('evaluation','json')).data
+  assert.equal(drift.available, false)
+  assert.equal(drift.code, 'DIVERGED')
+  assert.equal(Object.hasOwn(drift, 'byCurrency'), false)
+  assert.equal(Object.hasOwn(drift, 'repeatCosts'), false)
+  assert.doesNotMatch(JSON.stringify(drift), /30\.00|24\.00|15\.00|12\.00|700\.HK|AAPL\.US|P0000|PRIVATE-R5|repeatCosts/)
+  const driftText = await observe('evaluation','text')
+  assert.match(driftText, /本地模拟暂不评价：无法确认磁盘账本与当前记录一致，请先核对，不要重复提交。/)
+  assert.doesNotMatch(driftText, /第二次及以后往返|30\.00|24\.00|15\.00|12\.00|700\.HK|AAPL\.US|P0000|PRIVATE-R5/)
+  assert.equal(await observe('evaluation','text'), driftText, 'repeated drift read must not surface old values')
+
+  writeFileSync(r5File, ledgerText)
+  assert.deepEqual(JSON.parse(await observe('evaluation','json')).data, data, 'recovered ledger must reproduce the first read')
+  assert.equal(await observe('evaluation','text'), text, 'recovered text must match the first read')
+  const watchAgain = JSON.parse(await observe('watch','json')).data
+  assert.equal(watchAgain.source, 'local-ledger')
+  assert.equal(watchAgain.pending, 1, 'recovery keeps the unresolved local-order reminder')
+  assert.ok(watchAgain.unavailable !== true)
+  assert.equal(readFileSync(r5File).toString('utf8'), ledgerText)
+  assert.equal(JSON.stringify(fake.state), brokerBefore, 'drift and recovery must also stay local')
+
+  const switched = await app.call('/api/longbridge-trader/mode', { method:'POST', body:{ mode:'broker-paper' } })
+  assert.equal(switched.status, 200, switched.text.slice(0,200))
+  const rejectWithoutCosts = async format => {
+    let error
+    await observe('evaluation', format).then(
+      () => assert.fail(`evaluation ${format} must be refused outside the unlocked local simulator`),
+      e => { error = e })
+    assert.match(error.message, /仅支持本地模拟/)
+    assert.doesNotMatch(error.message, /30\.00|24\.00|15\.00|12\.00|700\.HK|AAPL\.US|P0000|PRIVATE-R5|repeatCosts/)
+  }
+  await rejectWithoutCosts('json')
+  await rejectWithoutCosts('text')
+  assert.equal(readFileSync(r5File).toString('utf8'), ledgerText, 'mode switch and refusals must not rewrite the paper ledger')
+  assert.equal(fake.state.submitted.length + fake.state.cancelled.length, 0)
+
+  await app.stop(); await app.close(); app = null
+  app = await boot({ ...config, stateFile:join(root,'r5-unlocked-state.json'), paperFile:r5File, paperInitialCash:{HKD:1000,USD:1000},
+    paperOnly:false, testNow:at })
+  await rejectWithoutCosts('json')
+  await rejectWithoutCosts('text')
+  assert.equal(readFileSync(r5File).toString('utf8'), ledgerText, 'unlocked reads must not rewrite the paper ledger')
+  assert.equal(fake.state.submitted.length + fake.state.cancelled.length, 0)
+})
+try { await s.run() } finally { if (app) { await app.stop(); await app.close() } fake.restore(); cleanup() }

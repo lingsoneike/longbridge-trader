@@ -3,7 +3,8 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { suite } from './_harness.mjs'
 import { PaperLedger } from '../../lib/paper.js'
-import { paperEvaluation, describePaperEvaluation } from '../../lib/paper-evaluation.js'
+import { paperEvaluation, describePaperEvaluation, paperCycleTrace } from '../../lib/paper-evaluation.js'
+import { reviewPaperCycleFees } from '../../lib/paper-cycle-fees.js'
 import { createObserveTool } from '../../lib/tools/observe.js'
 
 const s = suite('paper-evaluation')
@@ -192,7 +193,7 @@ s.test('team summary isolates current configuration and withholds ambiguous, unf
   const spec={pipeline,digest,generation:2,currency,mode:'paper',pool:'short',capital:1000,symbols:['700.HK'],maxOrderNotional:500,maxDailyNotional:1000,maxOrdersPerDay:2}
   const roster=()=>[{id:pipeline,currency,pool:'short',capital:{amount:1000},symbols:['700.HK'],caps:{maxOrderNotional:500,maxDailyNotional:1000,maxDailyOrders:2}}]
   const plan={...spec,spec,unresolved:0}
-  const first={pipeline,digest,currency,netProceeds:111,buyCost:101,netPnl:10,fees:2,openedAt:Date.parse(time(1)),closedAt:Date.parse(time(2))}
+  const first={pipeline,digest,currency,symbol:'700.HK',netProceeds:111,buyCost:101,netPnl:10,fees:2,openedAt:Date.parse(time(1)),closedAt:Date.parse(time(2))}
   const second={...first,netProceeds:100,netPnl:-1,openedAt:Date.parse(time(3)),closedAt:Date.parse(time(4)),protectionEvents:[{id:'SECRET'}]}
   const report={pipeline,mode:'local-paper',quality:{complete:true},episodes:[{...first,digest:'b'.repeat(64)},second]}
   const p=ledger(), pilots={list:()=>[plan],learnReport:()=>report}
@@ -269,5 +270,450 @@ s.test('evaluation accessible only under a local paper lock, no invocation in ot
     }
   }
   assert.equal(calls,2)
+})
+
+// Repeat-cost matrices (R1-R3). Rows are [filledAt, side, symbol, notional,
+// fee, extra?]; every order is fully filled. Only synthetic ledgers are used.
+function tickLedger(rows, { createdAt, cash, positions = {}, shorts = {} } = {}) {
+  const currencyOfSymbol = symbol => symbol.endsWith('.HK') ? 'HKD' : 'USD'
+  const orders = rows.map(([at, side, symbol, amount, fee, extra = {}], i) => {
+    const quantity = extra.quantity ?? 1
+    return {
+      id: `P${i + 1}`, symbol, currency: currencyOfSymbol(symbol), mode: 'paper', book: 'paper', status: 'Filled',
+      createdAt: new Date(at).toISOString(), filledAt: new Date(at).toISOString(), side,
+      quantity, filledQuantity: quantity, avgFillPrice: amount, fees: { total: fee }, notional: amount,
+      effect: extra.effect ?? (side === 'Buy' ? 'Buy' : 'Sell'),
+      note: 'SECRET', ticketId: 'SECRET', ...extra,
+    }
+  })
+  const balances = { HKD: 1000, USD: 1000 }
+  for (const [, side, symbol, amount, fee] of rows) balances[currencyOfSymbol(symbol)] += (side === 'Buy' ? -amount : amount) - fee
+  return { initialCash: { HKD: 1000, USD: 1000 }, state: { version: 3, seq: orders.length,
+    createdAt: new Date(createdAt ?? rows[0][0]).toISOString(), orders, cash: { ...balances, ...(cash ?? {}) },
+    adjustments: [], positions, shorts } }
+}
+const shares = (quantity, price) => ({ quantity, avgFillPrice: price })
+const bj = (date, h, m = 0, s = 0, ms = 0) => Date.parse(`${date}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}+08:00`)
+const closeTo = (actual, expected) => assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) < 1e-9,
+  `expected ${expected}, got ${actual}`)
+
+s.test('R1 swapped repeat fees differ by round while the account view stays identical', () => {
+  const created = bj('2026-12-08', 10)
+  const rows = fees => [
+    [created, 'Buy', '9988.HK', 50, fees[0]],
+    [created + 1000, 'Buy', '700.HK', 100, fees[1]],
+    [created + 2000, 'Sell', '700.HK', 103, fees[2]],
+    [created + 3000, 'Buy', '700.HK', 100, fees[3]],
+    [created + 4000, 'Sell', '700.HK', 103, fees[4]],
+  ]
+  const other = { '9988.HK': { symbol: '9988.HK', currency: 'HKD', quantity: 1, book: 'paper' } }
+  const a = tickLedger(rows([1, 0, 0, 2, 2]), { positions: { ...other } })
+  const b = tickLedger(rows([1, 2, 2, 0, 0]), { positions: { ...other } })
+  const beforeA = structuredClone(a), beforeB = structuredClone(b)
+  const eva = evaluate(a), evb = evaluate(b), ra = eva.byCurrency[0], rb = evb.byCurrency[0]
+  const withoutCosts = data => {
+    const copy = structuredClone(data)
+    for (const row of copy.byCurrency) delete row.repeatCosts
+    return copy
+  }
+  assert.deepEqual(withoutCosts(eva), withoutCosts(evb))
+  const textA = describePaperEvaluation(eva), textB = describePaperEvaluation(evb)
+  const line = row => `HKD 第二次及以后往返：扣费前 ${row.repeatCosts.beforeFees.toFixed(2)}，费用 ${row.repeatCosts.fees.toFixed(2)}，扣费后 ${row.repeatCosts.netPnl.toFixed(2)}，由盈转亏 ${row.repeatCosts.feeReversals} 次。已包含在账户流水中，请勿相加。`
+  assert.notEqual(textA, textB)
+  for (const r of [ra, rb]) {
+    assert.equal(r.available, true)
+    assert.equal(r.fills, 5)
+    assert.equal(r.fees, 5)
+    assert.equal(r.completedCycles, 0)
+    assert.equal(r.unfinishedCycleFees, 5)
+    assert.equal(r.currentReturn, null)
+    assert.equal(r.openSymbols, 1)
+    assert.deepEqual(r.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  }
+  assert.equal(a.state.cash.HKD, 951)
+  assert.equal(b.state.cash.HKD, 951)
+  assert.deepEqual(ra.repeatCosts, { beforeFees: 3, fees: 4, netPnl: -1, feeReversals: 1 })
+  assert.deepEqual(rb.repeatCosts, { beforeFees: 3, fees: 0, netPnl: 3, feeReversals: 0 })
+  const linesA = textA.split('\n'), linesB = textB.split('\n')
+  assert.equal(linesA.length, linesB.length)
+  assert.deepEqual(linesA.map((text, i) => text === linesB[i] ? null : [text, linesB[i]]).filter(Boolean),
+    [[line(ra), line(rb)]])
+  assert.ok(linesA.includes('HKD 第二次及以后往返：扣费前 3.00，费用 4.00，扣费后 -1.00，由盈转亏 1 次。已包含在账户流水中，请勿相加。'))
+  assert.ok(linesB.includes('HKD 第二次及以后往返：扣费前 3.00，费用 0.00，扣费后 3.00，由盈转亏 0 次。已包含在账户流水中，请勿相加。'))
+  assert.ok(linesA.includes('按单个标的另计：日内往返 2 次，其中同一标的同日第二次及以后 1 次。建议核对交易理由和费用，不据此判定过度交易。'))
+  assert.ok(linesA.includes('未结束回合另有费用 5.00，不计入已结束回合。当前仍有持仓，缺少完整估值，不计算当前收益率。'))
+  assert.match(textA, /HKD 成交订单 5，拒单 0，费用 5\.00/)
+  assert.doesNotMatch(JSON.stringify({ eva, evb, textA, textB }), /SECRET|700\.HK|9988\.HK/)
+  assert.deepEqual(a, beforeA)
+  assert.deepEqual(b, beforeB)
+})
+
+s.test('R2 repeat costs add every actual fee and judge reversals per round', () => {
+  const t = n => bj('2026-12-08', 10) + n * 1000
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1), 'Sell', '700.HK', 101, 1],
+    [t(2), 'Buy', '700.HK', 100, 1], [t(3), 'Sell', '700.HK', 102, 1],
+    [t(4), 'Buy', '700.HK', 100, 1], [t(5), 'Sell', '700.HK', 98, 1],
+    [t(6), 'Buy', '700.HK', 100, 1], [t(7), 'Sell', '700.HK', 101, 1],
+    [t(8), 'Buy', '700.HK', 100, 1], [t(9), 'Sell', '700.HK', 109, 1],
+    [t(10), 'Buy', '700.HK', 4000, 1, shares(40, 100)], [t(11), 'Buy', '700.HK', 6000, 1, shares(60, 100)],
+    [t(12), 'Sell', '700.HK', 10100, 1, shares(100, 101)],
+    [t(13), 'Sell', '700.HK', 4000, 1, { ...shares(40, 100), effect: 'OpenShort' }],
+    [t(14), 'Sell', '700.HK', 6000, 1, { ...shares(60, 100), effect: 'OpenShort' }],
+    [t(15), 'Buy', '700.HK', 9500, 1, { ...shares(100, 95), effect: 'CloseShort' }],
+    [t(16), 'Buy', '700.HK', 100, 7],
+  ], { createdAt: t(0), positions: { '700.HK': { symbol: '700.HK', currency: 'HKD', quantity: 1, book: 'paper' } } })
+  const r = first(p)
+  assert.equal(r.available, true)
+  assert.equal(r.completedCycles, 7)
+  assert.equal(r.unfinishedCycleFees, 7)
+  assert.equal(r.openSymbols, 1)
+  assert.equal(r.currentReturn, null)
+  assert.equal(r.fees, 23)
+  assert.deepEqual(r.intraday, { trips: 7, repeats: 6, repeatedSymbolDays: 1, maxPerSymbolDay: 7 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 610, fees: 14, netPnl: 596, feeReversals: 1 })
+})
+
+s.test('R2 repeat thresholds are strict for gross and net on each round', () => {
+  const t = n => bj('2026-12-08', 11) + n * 1000
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 0], [t(1), 'Sell', '700.HK', 100, 0],
+    [t(2), 'Buy', '700.HK', 0.000000005, 1], [t(3), 'Sell', '700.HK', 0.00000001, 0],
+    [t(4), 'Buy', '700.HK', 100, 1.000000005], [t(5), 'Sell', '700.HK', 101, 0],
+    [t(6), 'Buy', '700.HK', 0.00000001, 1], [t(7), 'Sell', '700.HK', 0.00000002, 0],
+    [t(8), 'Buy', '700.HK', 0.00000001, 0.00000002], [t(9), 'Sell', '700.HK', 0.00000003, 0.00000002],
+    [t(10), 'Buy', '700.HK', 100, 1.00000002], [t(11), 'Sell', '700.HK', 101, 0],
+  ], { createdAt: t(0) })
+  const r = first(p)
+  assert.equal(r.intraday.repeats, 5)
+  assert.equal(r.repeatCosts.feeReversals, 2)
+  closeTo(r.repeatCosts.beforeFees, 2.000000035)
+  closeTo(r.repeatCosts.fees, 4.000000065)
+  assert.equal(r.repeatCosts.netPnl, r.repeatCosts.beforeFees - r.repeatCosts.fees)
+  closeTo(r.repeatCosts.netPnl, -2.00000003)
+})
+
+s.test('R3 same-millisecond sell-then-rebuy is one repeat round, not two', () => {
+  const base = bj('2026-12-08', 12)
+  const t = ms => base + ms
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1000), 'Sell', '700.HK', 105, 1],
+    [t(2000), 'Buy', '700.HK', 100, 1],
+    [t(3000), 'Sell', '700.HK', 110, 12], [t(3000), 'Buy', '700.HK', 100, 1],
+    [t(4000), 'Sell', '700.HK', 120, 1],
+  ], { createdAt: t(0) })
+  const r = first(p)
+  assert.deepEqual(r.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 30, fees: 15, netPnl: 15, feeReversals: 0 })
+  assert.equal(r.completedCycles, 2)
+})
+
+s.test('R3 same-millisecond re-open that stays held is excluded and keeps all its fees', () => {
+  const base = bj('2026-12-08', 13)
+  const t = ms => base + ms
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1000), 'Sell', '700.HK', 105, 1],
+    [t(2000), 'Buy', '700.HK', 100, 1],
+    [t(3000), 'Sell', '700.HK', 110, 9], [t(3000), 'Buy', '700.HK', 100, 1],
+  ], { createdAt: t(0), positions: { '700.HK': { symbol: '700.HK', currency: 'HKD', quantity: 1, book: 'paper' } } })
+  const data = evaluate(p), r = data.byCurrency[0]
+  assert.equal(r.intraday.repeats, 0)
+  assert.equal('repeatCosts' in r, false)
+  assert.equal(r.unfinishedCycleFees, 11)
+  assert.equal(r.openSymbols, 1)
+  assert.equal(r.completedCycles, 1)
+  assert.doesNotMatch(describePaperEvaluation(data), /第二次及以后|请勿相加/)
+})
+
+s.test('R3 two flat-to-flat pairs in the same millisecond count once with all fills', () => {
+  const base = bj('2026-12-08', 14)
+  const t = ms => base + ms
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1000), 'Sell', '700.HK', 105, 1],
+    [t(2000), 'Buy', '700.HK', 100, 2], [t(2000), 'Sell', '700.HK', 110, 12],
+    [t(2000), 'Buy', '700.HK', 100, 2], [t(2000), 'Sell', '700.HK', 130, 2],
+  ], { createdAt: t(0) })
+  const r = first(p)
+  assert.deepEqual(r.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 40, fees: 18, netPnl: 22, feeReversals: 0 })
+  assert.equal(r.completedCycles, 2)
+})
+
+s.test('R3 consecutive milliseconds are separate complete rounds', () => {
+  const base = bj('2026-12-08', 15)
+  const p = tickLedger([
+    [base, 'Buy', '700.HK', 100, 1], [base + 1, 'Sell', '700.HK', 102, 1],
+    [base + 2, 'Buy', '700.HK', 100, 1], [base + 3, 'Sell', '700.HK', 103, 1],
+    [base + 4, 'Buy', '700.HK', 100, 1], [base + 5, 'Sell', '700.HK', 101, 1],
+  ], { createdAt: base })
+  const r = first(p)
+  assert.deepEqual(r.intraday, { trips: 3, repeats: 2, repeatedSymbolDays: 1, maxPerSymbolDay: 3 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 4, fees: 4, netPnl: 0, feeReversals: 1 })
+})
+
+s.test('R3 interleaved symbols keep independent accumulators while the other stays held', () => {
+  const t = n => bj('2026-12-08', 16) + n * 1000
+  const p = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1],
+    [t(1), 'Buy', '9988.HK', 200, 2],
+    [t(2), 'Sell', '700.HK', 104, 1],
+    [t(3), 'Buy', '700.HK', 100, 3],
+    [t(4), 'Sell', '9988.HK', 210, 2],
+    [t(5), 'Buy', '9988.HK', 200, 1],
+    [t(6), 'Sell', '700.HK', 106, 4],
+    [t(7), 'Buy', '700.HK', 100, 1],
+    [t(8), 'Sell', '9988.HK', 198, 1],
+    [t(9), 'Sell', '700.HK', 103, 2],
+  ], { createdAt: t(0) })
+  const r = first(p)
+  assert.equal(r.completedCycles, 1)
+  assert.equal(r.unfinishedCycleFees, 0)
+  assert.equal(r.fees, 18)
+  assert.equal(r.positiveToLossAfterFees, 0)
+  assert.equal(r.review.netPnl, 3)
+  assert.deepEqual(r.intraday, { trips: 5, repeats: 3, repeatedSymbolDays: 2, maxPerSymbolDay: 3 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 7, fees: 12, netPnl: -5, feeReversals: 1 })
+})
+
+s.test('R3 Beijing midnight resets the daily count; no repeats means no new field or text', () => {
+  const late = bj('2026-12-08', 23, 59, 59, 999), zero = bj('2026-12-09', 0)
+  const p = tickLedger([
+    [late, 'Buy', '700.HK', 100, 1], [late, 'Sell', '700.HK', 105, 1],
+    [zero, 'Buy', '700.HK', 100, 1], [zero, 'Sell', '700.HK', 107, 1],
+  ], { createdAt: late })
+  const data = evaluate(p), r = data.byCurrency[0]
+  assert.deepEqual(r.intraday, { trips: 2, repeats: 0, repeatedSymbolDays: 0, maxPerSymbolDay: 1 })
+  assert.equal('repeatCosts' in r, false)
+  assert.doesNotMatch(describePaperEvaluation(data), /第二次及以后|请勿相加/)
+})
+
+s.test('R3 midnight boundary keeps the new-day first trip and repeats only after it', () => {
+  const late = bj('2026-12-08', 23, 59, 59, 999), zero = bj('2026-12-09', 0)
+  const after = bj('2026-12-09', 0, 0, 0, 1)
+  const p = tickLedger([
+    [late, 'Buy', '700.HK', 100, 1], [late, 'Sell', '700.HK', 105, 1],
+    [zero, 'Buy', '700.HK', 100, 1], [zero, 'Sell', '700.HK', 107, 1],
+    [after, 'Buy', '700.HK', 100, 1], [after, 'Sell', '700.HK', 109, 1],
+  ], { createdAt: late })
+  const r = first(p)
+  assert.deepEqual(r.intraday, { trips: 3, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 9, fees: 2, netPnl: 7, feeReversals: 0 })
+})
+
+s.test('R3 overnight clearing is not a new-day first trip and its fees do not carry', () => {
+  const eve = bj('2026-12-08', 23, 59, 50), zero = bj('2026-12-09', 0)
+  const day2 = bj('2026-12-09', 10)
+  const p = tickLedger([
+    [eve, 'Buy', '700.HK', 100, 7],
+    [zero, 'Sell', '700.HK', 102, 3],
+    [day2, 'Buy', '700.HK', 100, 1], [day2 + 1000, 'Sell', '700.HK', 105, 1],
+    [day2 + 2000, 'Buy', '700.HK', 100, 2], [day2 + 3000, 'Sell', '700.HK', 104, 3],
+  ], { createdAt: eve })
+  const r = first(p)
+  assert.deepEqual(r.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 4, fees: 5, netPnl: -1, feeReversals: 1 })
+  assert.equal(r.fees, 17)
+})
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const child of Object.values(value)) deepFreeze(child)
+  }
+  return value
+}
+
+s.test('R2 the four repeat rounds match the D3 table and a short covers in two buys', () => {
+  const base = bj('2026-12-08', 10), t = n => base + n * 1000
+  const four = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1), 'Sell', '700.HK', 100, 1],
+    [t(2), 'Buy', '700.HK', 100, 1], [t(3), 'Sell', '700.HK', 102, 1],
+    [t(4), 'Buy', '700.HK', 100, 1], [t(5), 'Sell', '700.HK', 98, 1],
+    [t(6), 'Buy', '700.HK', 100, 1], [t(7), 'Sell', '700.HK', 101, 1],
+    [t(8), 'Buy', '700.HK', 100, 1], [t(9), 'Sell', '700.HK', 109, 1],
+  ], { createdAt: t(0) })
+  const r = first(four)
+  assert.equal(r.available, true)
+  assert.equal(r.completedCycles, 5)
+  assert.equal(r.fees, 10)
+  assert.deepEqual(r.intraday, { trips: 5, repeats: 4, repeatedSymbolDays: 1, maxPerSymbolDay: 5 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 10, fees: 8, netPnl: 2, feeReversals: 1 })
+
+  const short = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1), 'Sell', '700.HK', 101, 1],
+    [t(2), 'Sell', '700.HK', 300, 1, { ...shares(3, 100), effect: 'OpenShort' }],
+    [t(3), 'Sell', '700.HK', 200, 1, { ...shares(2, 100), effect: 'OpenShort' }],
+    [t(4), 'Buy', '700.HK', 140, 1, { ...shares(1, 140), effect: 'CloseShort' }],
+    [t(5), 'Buy', '700.HK', 340, 1, { ...shares(4, 85), effect: 'CloseShort' }],
+  ], { createdAt: t(0) })
+  const rs = first(short)
+  assert.equal(rs.available, true)
+  assert.equal(rs.completedCycles, 2)
+  assert.equal(rs.fees, 6)
+  assert.deepEqual(rs.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(rs.repeatCosts, { beforeFees: 20, fees: 4, netPnl: 16, feeReversals: 0 })
+})
+
+s.test('R4 multi-currency repeats stay separate; other rows, week fees and trace shape are untouched', () => {
+  const base = bj('2026-12-08', 10), t = n => base + n * 1000
+  const auditNow = Date.parse('2026-12-15T10:00:00+08:00')
+  const read = p => paperEvaluation(p, { now: auditNow })
+  const paper = tickLedger([
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1), 'Sell', '700.HK', 104, 1, { realizedPnl: 2 }],
+    [t(2), 'Buy', 'AAPL.US', 200, 1], [t(3), 'Sell', 'AAPL.US', 203, 1, { realizedPnl: 1 }],
+    [t(4), 'Buy', '700.HK', 100, 1], [t(5), 'Sell', '700.HK', 106, 2, { realizedPnl: 3 }],
+    [t(6), 'Buy', 'AAPL.US', 200, 2], [t(7), 'Sell', 'AAPL.US', 206, 2, { realizedPnl: 2 }],
+    [t(8), 'Buy', 'AAPL.US', 200, 2], [t(9), 'Sell', 'AAPL.US', 202, 2, { realizedPnl: -2 }],
+  ], { createdAt: bj('2026-12-04', 10) })
+  const snapshot = structuredClone(paper)
+  deepFreeze(paper)
+  const data = read(paper)
+  assert.equal(data.available, true)
+  assert.deepEqual(data.byCurrency.map(row => row.currency), ['HKD', 'USD'])
+  const [hkd, usd] = data.byCurrency
+  assert.equal(hkd.available, true)
+  assert.equal(usd.available, true)
+  assert.equal(hkd.fees, 5)
+  assert.equal(usd.fees, 10)
+  assert.deepEqual(hkd.intraday, { trips: 2, repeats: 1, repeatedSymbolDays: 1, maxPerSymbolDay: 2 })
+  assert.deepEqual(usd.intraday, { trips: 3, repeats: 2, repeatedSymbolDays: 1, maxPerSymbolDay: 3 })
+  assert.deepEqual(hkd.repeatCosts, { beforeFees: 6, fees: 3, netPnl: 3, feeReversals: 0 })
+  assert.deepEqual(usd.repeatCosts, { beforeFees: 8, fees: 8, netPnl: 0, feeReversals: 1 })
+  const text = describePaperEvaluation(data)
+  assert.match(text, /HKD 第二次及以后往返：扣费前 6\.00，费用 3\.00，扣费后 3\.00，由盈转亏 0 次。已包含在账户流水中，请勿相加。/)
+  assert.match(text, /USD 第二次及以后往返：扣费前 8\.00，费用 8\.00，扣费后 0\.00，由盈转亏 1 次。已包含在账户流水中，请勿相加。/)
+  assert.match(text, /按单个标的另计：日内往返 \d+ 次，其中同一标的同日第二次及以后 \d+ 次。建议核对交易理由和费用，不据此判定过度交易。/)
+  assert.doesNotMatch(text, /700\.HK|AAPL\.US|SECRET|SENTINEL/)
+  assert.equal(hkd.positiveToLossAfterFees, 0)
+  assert.equal(usd.positiveToLossAfterFees, 1)
+  assert.equal(hkd.review.beforeFees, 10)
+  assert.equal(hkd.review.netPnl, 5)
+  assert.equal(usd.review.beforeFees, 11)
+  assert.equal(usd.review.netPnl, 1)
+  assert.deepEqual(read(paper), data)
+  assert.deepEqual(paper, snapshot)
+  assert.doesNotMatch(JSON.stringify(data), /SECRET|SENTINEL|700\.HK|AAPL\.US/)
+
+  const cycle = reviewPaperCycleFees(paper, { now: auditNow })
+  assert.equal(cycle.status, 'verified')
+  assert.deepEqual(cycle.byCurrency, [
+    { currency: 'HKD', status: 'verified', openingFees: 0, tradedFees: 5, closingFees: 0, closed: 2, closedFees: 5, beforeFees: 10, netPnl: 5, feeReversals: 0 },
+    { currency: 'USD', status: 'verified', openingFees: 0, tradedFees: 10, closingFees: 0, closed: 3, closedFees: 10, beforeFees: 11, netPnl: 1, feeReversals: 1 },
+  ])
+  assert.deepEqual(cycle, reviewPaperCycleFees(structuredClone(snapshot), { now: auditNow }))
+  assert.doesNotMatch(JSON.stringify(cycle), /repeatCosts|第二次及以后|700\.HK|AAPL\.US/)
+
+  const trace = paperCycleTrace(paper, { now: auditNow })
+  assert.deepEqual(Object.keys(trace), ['available', 'byCurrency'])
+  assert.equal(trace.available, true)
+  assert.deepEqual(trace.byCurrency.map(row => row.currency), ['HKD', 'USD'])
+  for (const row of trace.byCurrency) {
+    assert.deepEqual(Object.keys(row), ['currency', 'available', 'code', 'trace'])
+    assert.deepEqual(Object.keys(row.trace), ['positions', 'cycles'])
+    for (const item of row.trace.cycles) assert.deepEqual(Object.keys(item), ['opened', 'closed', 'gross', 'fees', 'netPnl'])
+    for (const item of row.trace.positions) assert.deepEqual(Object.keys(item), ['at', 'flat', 'fees', 'gross', 'opened'])
+  }
+  assert.deepEqual(trace.byCurrency[0].trace.cycles.map(c => [c.gross, c.fees, c.netPnl]), [[4, 2, 2], [6, 3, 3]])
+  assert.deepEqual(trace.byCurrency[1].trace.cycles.map(c => [c.gross, c.fees, c.netPnl]), [[3, 2, 1], [6, 4, 2], [2, 4, -2]])
+  assert.doesNotMatch(JSON.stringify(trace), /repeatCosts/)
+})
+
+s.test('R4 per-currency failures keep old reject codes, drop repeatCosts and leave the healthy row intact', () => {
+  const base = bj('2026-12-14', 10), t = n => base + n * 1000
+  const auditNow = Date.parse('2026-12-15T10:00:00+08:00')
+  const read = p => paperEvaluation(p, { now: auditNow })
+  const rows = [
+    [t(0), 'Buy', '700.HK', 100, 1], [t(1), 'Sell', '700.HK', 104, 1],
+    [t(2), 'Buy', 'AAPL.US', 200, 1], [t(3), 'Sell', 'AAPL.US', 203, 1],
+    [t(4), 'Buy', '700.HK', 100, 1], [t(5), 'Sell', '700.HK', 106, 2],
+    [t(6), 'Buy', 'AAPL.US', 200, 2], [t(7), 'Sell', 'AAPL.US', 206, 2],
+    [t(8), 'Buy', 'AAPL.US', 200, 2], [t(9), 'Sell', 'AAPL.US', 202, 2],
+  ]
+  const healthyPaper = tickLedger(rows, { createdAt: t(0) })
+  const healthy = read(healthyPaper)
+  const usdOrder = (book, code) => book.state.orders.find(o => code ? o.currency === code : o.currency === 'USD')
+  const mutations = [
+    ['partial', 'PARTIAL', book => { const o = usdOrder(book); o.partialAt = o.createdAt }],
+    ['missing fee', 'REPLAY', book => { delete usdOrder(book).fees }],
+    ['cash mismatch', 'REPLAY', book => { book.state.cash.USD += 0.01 }],
+    ['mixed book', 'MIXED', book => { usdOrder(book).book = 'shadow' }],
+  ]
+  for (const [label, code, mutate] of mutations) {
+    const broken = structuredClone(healthyPaper)
+    mutate(broken)
+    const data = read(broken)
+    assert.equal(data.available, true, label)
+    const brokenText = describePaperEvaluation(data)
+    assert.match(brokenText, /HKD 第二次及以后往返：扣费前 6\.00，费用 3\.00，扣费后 3\.00，由盈转亏 0 次。已包含在账户流水中，请勿相加。/, label)
+    assert.doesNotMatch(brokenText, /USD 第二次及以后往返/, label)
+    assert.doesNotMatch(brokenText, /700\.HK|AAPL\.US|SECRET|SENTINEL/, label)
+    assert.deepEqual(data.byCurrency[0], healthy.byCurrency[0], label)
+    assert.deepEqual(data.byCurrency[0].repeatCosts, { beforeFees: 6, fees: 3, netPnl: 3, feeReversals: 0 }, label)
+    assert.deepEqual(data.byCurrency[1], { currency: 'USD', available: false, code }, label)
+    assert.equal('repeatCosts' in data.byCurrency[1], false, label)
+    assert.deepEqual(Object.keys(data.byCurrency[1]).sort(), ['available', 'code', 'currency'], label)
+    assert.doesNotMatch(JSON.stringify(data.byCurrency[1]), /beforeFees|netPnl|feeReversals|repeatCosts/, label)
+    const restored = read(structuredClone(healthyPaper))
+    assert.deepEqual(restored, healthy, label)
+  }
+})
+
+s.test('R4 empty and rejected-only ledgers never get repeatCosts or repeat text', () => {
+  const base = bj('2026-12-08', 10)
+  const empty = tickLedger([], { createdAt: base })
+  const emptyResult = evaluate(empty)
+  assert.deepEqual(emptyResult, { available: false, code: 'EMPTY' })
+  assert.doesNotMatch(JSON.stringify(emptyResult) + describePaperEvaluation(emptyResult), /repeatCosts|第二次及以后|请勿相加/)
+
+  const rejected = structuredClone(empty)
+  rejected.state.seq = 1
+  rejected.state.orders = [{
+    id: 'P1', symbol: '700.HK', currency: 'HKD', mode: 'paper', book: 'paper', status: 'Rejected',
+    createdAt: new Date(base).toISOString(), filledAt: null, side: 'Buy', quantity: 1, filledQuantity: 0,
+    avgFillPrice: 0, fees: { total: 0 }, notional: 0, note: 'SECRET', ticketId: 'SECRET',
+  }]
+  const rejectedData = evaluate(rejected)
+  assert.equal(rejectedData.available, false)
+  assert.deepEqual(rejectedData.byCurrency, [{ currency: 'HKD', available: false, code: 'EMPTY', rejected: 1 }])
+  assert.deepEqual(Object.keys(rejectedData.byCurrency[0]).sort(), ['available', 'code', 'currency', 'rejected'])
+  assert.equal('repeatCosts' in rejectedData.byCurrency[0], false)
+  assert.doesNotMatch(JSON.stringify(rejectedData) + describePaperEvaluation(rejectedData), /repeatCosts|第二次及以后|请勿相加|SECRET/)
+})
+
+s.test('R4 actual zero fees and break-even stay numeric zero; reversals are judged per round', () => {
+  const base = bj('2026-12-08', 10), t = n => base + n * 1000
+  const zero = tickLedger([
+    [t(0), 'Buy', 'AAPL.US', 100, 0], [t(1), 'Sell', 'AAPL.US', 101, 0],
+    [t(2), 'Buy', 'AAPL.US', 100, 0], [t(3), 'Sell', 'AAPL.US', 102, 0],
+    [t(4), 'Buy', 'AAPL.US', 100, 0], [t(5), 'Sell', 'AAPL.US', 102, 0],
+  ], { createdAt: t(0) })
+  const z = first(zero)
+  assert.equal(z.available, true)
+  assert.equal(z.fees, 0)
+  assert.deepEqual(z.intraday, { trips: 3, repeats: 2, repeatedSymbolDays: 1, maxPerSymbolDay: 3 })
+  assert.deepEqual(z.repeatCosts, { beforeFees: 4, fees: 0, netPnl: 4, feeReversals: 0 })
+  assert.equal(typeof z.repeatCosts.fees, 'number')
+  assert.ok(Object.is(z.repeatCosts.fees, 0))
+  const zeroText = describePaperEvaluation(evaluate(zero))
+  assert.match(zeroText, /USD 第二次及以后往返：扣费前 4\.00，费用 0\.00，扣费后 4\.00，由盈转亏 0 次。已包含在账户流水中，请勿相加。/)
+  assert.match(zeroText, /建议核对交易理由和费用，不据此判定过度交易。/)
+
+  const rounds = tickLedger([
+    [t(0), 'Buy', 'AAPL.US', 100, 1], [t(1), 'Sell', 'AAPL.US', 100, 1],
+    [t(2), 'Buy', 'AAPL.US', 100, 1], [t(3), 'Sell', 'AAPL.US', 102, 1],
+    [t(4), 'Buy', 'AAPL.US', 100, 1], [t(5), 'Sell', 'AAPL.US', 99, 1],
+    [t(6), 'Buy', 'AAPL.US', 100, 1], [t(7), 'Sell', 'AAPL.US', 101, 2],
+    [t(8), 'Buy', 'AAPL.US', 100, 1], [t(9), 'Sell', 'AAPL.US', 104, 1],
+  ], { createdAt: t(0) })
+  const r = first(rounds)
+  assert.equal(r.available, true)
+  assert.equal(r.fees, 11)
+  assert.equal(r.completedCycles, 5)
+  assert.deepEqual(r.intraday, { trips: 5, repeats: 4, repeatedSymbolDays: 1, maxPerSymbolDay: 5 })
+  assert.deepEqual(r.repeatCosts, { beforeFees: 6, fees: 9, netPnl: -3, feeReversals: 1 })
+  assert.equal(typeof r.repeatCosts.netPnl, 'number')
+  const roundsText = describePaperEvaluation(evaluate(rounds))
+  assert.match(roundsText, /USD 第二次及以后往返：扣费前 6\.00，费用 9\.00，扣费后 -3\.00，由盈转亏 1 次。已包含在账户流水中，请勿相加。/)
+  assert.match(roundsText, /建议核对交易理由和费用，不据此判定过度交易。/)
 })
 await s.run()

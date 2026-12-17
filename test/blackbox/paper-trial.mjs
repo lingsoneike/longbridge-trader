@@ -77,6 +77,20 @@ try {
     writeFileSync(paperFile,original)
     assert.equal((await post(vote(current.token))).status,400,'observed failure must not revive after restoration')
   }
+  fixtureTime=Date.parse('2026-12-20T23:59:00+08:00')
+  const fixedPanel=(await app.call(route+'snapshot')).json.data
+  assert.ok(Buffer.byteLength(JSON.stringify(fixedPanel.simulationWatch),'utf8')>24000,
+    'fixed Sunday watch source must exceed the tool budget')
+  const fixedCurrent=await ok(preview)
+  writeFileSync(paperFile,'{')
+  const fixedRaw=await app.tools.get('lb_observe').execute({view:'watch',format:'json'},{})
+  const fixedWatch=JSON.parse(fixedRaw).data
+  assert.equal(fixedWatch.unavailable,true,'fixed Sunday oversized watch must be unavailable')
+  assert.equal('pending' in fixedWatch,false,'fixed Sunday damaged watch must not report pending')
+  assert.ok(Buffer.byteLength(fixedRaw,'utf8')<=24000,'fixed Sunday damaged watch must fit the tool budget')
+  writeFileSync(paperFile,original)
+  assert.equal((await post(vote(fixedCurrent.token))).status,400,
+    'restored ledger must not revive the fixed Sunday confirmation')
   assert(!existsSync(learningFile+'.paper-trial.sqlite'))
   gate.browser=false
   assert.equal((await post(preview)).status,403)
