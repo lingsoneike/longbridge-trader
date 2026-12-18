@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { boot, cleanup, gate, home } from './_env.mjs'
 import { fakeToken, installFakeBroker } from './_fake.mjs'
-import { trialLedger } from '../trial-ledger.mjs'
+import { addPair, trialLedger } from '../trial-ledger.mjs'
 
 const fake = installFakeBroker()
 const paperFile = join(home(),'trial-paper.json'), learningFile = join(home(),'model.json')
@@ -28,6 +28,50 @@ async function ok(body,path) {
   return result.json.data
 }
 async function close() { if(app){await app.stop(); await app.close(); app=null} }
+const bjTime = text => Date.parse(`${text}+08:00`)
+// Independent synthetic outcomes: a loss sells at 99 (pnl -3, cash -3); a win
+// sells at 105 (pnl +3, cash +6 relative to the loss, i.e. +3 net for the round).
+const F5_LOSS = Object.freeze({ before: 0.860256, after: 0.808201 })
+const F5_WIN = Object.freeze({ before: 0.005256, after: 0.010201 })
+function f5Round(paper, index, { at, win = false }) {
+  addPair(paper, index, bjTime(at))
+  const [buy, sell] = paper.state.orders.slice(-2)
+  assert.equal(buy.createdAt, new Date(bjTime(at)).toISOString())
+  if (win) {
+    sell.avgFillPrice = sell.notional = 105
+    sell.realizedPnl = 3
+    paper.state.cash.HKD += 6
+  }
+}
+function f5Ledger(rounds = []) {
+  const paper = trialLedger()
+  rounds.forEach((round, i) => f5Round(paper, i + 31, round))
+  return paper
+}
+const F5_EARLY = [
+  { at: '2026-11-29T13:00:00.000' },
+  { at: '2026-11-29T13:01:00.000' },
+]
+const F5_CHANGE_WEEK = [
+  ...F5_EARLY,
+  ...['10:00','10:01','10:02','10:03'].map(t => ({ at: `2026-11-30T${t}:00.000` })),
+  ...['10:00','10:01','10:02','10:03'].map(t => ({ at: `2026-12-07T${t}:00.000`, win: true })),
+  { at: '2026-12-14T10:00:00.000' },
+  { at: '2026-12-21T10:00:00.000', win: true },
+  { at: '2026-12-28T10:00:00.000' },
+]
+const F5_EIGHT_WEEKS = [
+  ...F5_CHANGE_WEEK,
+  { at: '2027-01-04T10:00:00.000' },
+  { at: '2027-01-11T10:00:00.000', win: true },
+  { at: '2027-01-18T10:00:00.000', win: true },
+]
+const f5Weeks = (mondays, phases, cells = {}) => mondays.map((monday, i) => ({
+  monday, current: i === mondays.length - 1, phase: phases[i],
+  ...(cells[i] ?? { n: 0, decisionDays: 0, symbols: 0, before: null, after: null }),
+}))
+const f5Cell = (n, value) => ({ n, decisionDays: 1, symbols: 1, ...value })
+const weekLines = text => text.split('\n').filter(line => /^决策周 \d{4}-\d{2}-\d{2}：/.test(line))
 const wall=Date.now
 let fixtureTime=wall()
 Date.now=()=>fixtureTime
@@ -129,7 +173,7 @@ try {
   assert.equal((await ok(preview)).token,undefined)
   writeFileSync(paperFile,original)
   assert.equal((await observe()).generation,1)
-  assert.match(await describe(),/变更后还没有新的有效回合/)
+  assert.match(await describe(),/变更后暂无新的有效结果/)
   assert.deepEqual(await observe('learning'),baseline)
   const old=(await ok(preview)).token
   await ok({mode:'broker-paper'},'mode')
@@ -322,7 +366,566 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders,`${tag}: restart must keep simulated orders`)
     assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
   }
+  // ===== F5: weekly follow-up through the real tool/panel/preview routes, isolated temp home + fake broker =====
+  {
+    await close()
+    const paperFileA=join(home(),'f5-paper.json'),modelFileA=join(home(),'f5-model.json')
+    const dbA=modelFileA+'.paper-trial.sqlite'
+    const configA={...config,paperFile:paperFileA,learningFile:modelFileA}
+    const bootA=async()=>{app=await boot(configA)}
+    const rawA=()=>app.tools.get('lb_observe').execute({view:'trial',format:'json'},{})
+    const writeA=paper=>writeFileSync(paperFileA,JSON.stringify(paper.state))
+
+    // Stage 1: apply on Sunday 2026-11-29 12:00 Beijing with only the baseline ledger.
+    writeA(trialLedger())
+    fixtureTime=bjTime('2026-11-29T12:00:00.000')
+    await bootA()
+    const learningA=await observe('learning')
+    const modelViewA=(await app.call(route+'snapshot')).json.data.learning
+    const applyPreviewA=await ok(preview)
+    assert.equal(applyPreviewA.canApply,true)
+    assert.equal(applyPreviewA.canRevert,false)
+    assert.ok(applyPreviewA.token && applyPreviewA.expiresAt===fixtureTime+120000)
+    const applyTokenA=applyPreviewA.token
+    assert.equal(existsSync(dbA),false,'F5: preview alone must not create the trial database')
+    const applyPaperA=readFileSync(paperFileA)
+    const appliedA=await ok(vote(applyTokenA))
+    assert.equal(appliedA.generation,1)
+    assert.equal(appliedA.change,'apply')
+    assert.equal(existsSync(dbA),true,'F5: the confirmed apply creates the trial database')
+    const dbAfterApplyA=readFileSync(dbA)
+    const t0=await observe()
+    const t0Panel=await ok(read)
+    const t0Preview=await ok(preview)
+    const {token:t0Token,expiresAt:t0ExpiresAt,...t0Public}=t0Preview
+    assert.ok(t0Token && t0ExpiresAt===fixtureTime+120000)
+    assert.deepEqual(t0,t0Public,'F5 after apply: tool JSON equals preview public fields')
+    assert.deepEqual(t0Panel,{...t0Public,readOnly:false},'F5 after apply: panel read equals preview public fields')
+    assert.equal(t0.generation,1)
+    assert.deepEqual(t0.parameters,{span:0.42,second:0.6,third:0.4})
+    assert.deepEqual(t0.followUp,{n:0,before:null,after:null})
+    assert.equal(t0.samples,30)
+    assert.deepEqual(t0.followUpWeeks,{
+      weeks:f5Weeks(['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23'],
+        ['before','before','before','before','before','before','before','change']),
+      prior:0,weeksWithSamples:0,
+    },'F5 just applied: eight empty weeks, change week is also current')
+    const t0Text=await describe()
+    assert.deepEqual(readFileSync(dbA),dbAfterApplyA,'F5: ordinary tool/panel/preview reads must not change trial bytes')
+    assert.deepEqual(readFileSync(paperFileA),applyPaperA,'F5: a trial must not write the simulated ledger')
+    await close()
+
+    // Stage 2: two follow-ups begun after apply, still Sunday 14:00; they are both change-week and current-week rounds.
+    writeA(f5Ledger(F5_EARLY))
+    fixtureTime=bjTime('2026-11-29T14:00:00.000')
+    await bootA()
+    const dbT1=readFileSync(dbA),paperT1=readFileSync(paperFileA)
+    const t1=await observe()
+    const t1Panel=await ok(read)
+    const t1Preview=await ok(preview)
+    const {token:t1Token,expiresAt:t1ExpiresAt,...t1Public}=t1Preview
+    assert.ok(t1Token && t1ExpiresAt===fixtureTime+120000)
+    assert.deepEqual(t1,t1Public)
+    assert.deepEqual(t1Panel,{...t1Public,readOnly:false})
+    assert.equal(t1.generation,1)
+    assert.equal(t1.samples,32)
+    assert.deepEqual(t1.followUp,{n:2,before:0.860256,after:0.808201})
+    assert.deepEqual(t1.followUpWeeks,{
+      weeks:f5Weeks(['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23'],
+        ['before','before','before','before','before','before','before','change'],{7:f5Cell(2,F5_LOSS)}),
+      prior:0,weeksWithSamples:1,
+    })
+    const t1Text=await describe()
+    assert.deepEqual(readFileSync(dbA),dbT1,'F5: change-week reads must not change trial bytes')
+    assert.deepEqual(readFileSync(paperFileA),paperT1,'F5: change-week reads must not change the simulated ledger')
+    await close()
+
+    // Stage 3: Sunday 2027-01-03, six non-empty decision weeks; overall error improved while two weeks got worse.
+    writeA(f5Ledger(F5_CHANGE_WEEK))
+    fixtureTime=bjTime('2027-01-03T15:00:00.000')
+    await bootA()
+    const dbCW=readFileSync(dbA),paperCW=readFileSync(paperFileA)
+    const cw=await observe()
+    const cwPanel=await ok(read)
+    const cwPreview=await ok(preview)
+    const {token:cwToken,expiresAt:cwExpiresAt,...cwPublic}=cwPreview
+    assert.ok(cwToken && cwExpiresAt===fixtureTime+120000)
+    assert.deepEqual(cw,cwPublic,'F5 six-week: tool JSON equals preview public fields')
+    assert.deepEqual(cwPanel,{...cwPublic,readOnly:false},'F5 six-week: panel read equals preview public fields')
+    assert.equal(cw.generation,1)
+    assert.equal(cw.samples,43)
+    assert.equal(cw.older,0)
+    assert.equal(cw.excluded,0)
+    assert.deepEqual(cw.followUp,{n:13,before:0.531410,after:0.501278})
+    assert.deepEqual(cw.followUpWeeks,{
+      weeks:f5Weeks(['2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28'],
+        ['before','before','change','after','after','after','after','after'],
+        {2:f5Cell(2,F5_LOSS),3:f5Cell(4,F5_LOSS),4:f5Cell(4,F5_WIN),5:f5Cell(1,F5_LOSS),6:f5Cell(1,F5_WIN),7:f5Cell(1,F5_LOSS)}),
+      prior:0,weeksWithSamples:6,
+    },'F5 six-week: only non-empty weeks carry rounds; empty weeks keep null errors')
+    assert.deepEqual(readFileSync(dbA),dbCW,'F5: six-week reads must not write trial storage')
+    assert.deepEqual(readFileSync(paperFileA),paperCW,'F5: six-week reads must not write the simulated ledger')
+    assert.doesNotMatch(JSON.stringify(cw),/PRIVATE|P000|700\.HK|inputDigest/,'F5: trial JSON must not leak paper evidence or symbols')
+    assert.equal(JSON.stringify(cw).includes(cwToken),false,'F5: trial JSON must not leak the operator credential')
+    const cwText=await describe()
+    assert.match(cwText,/^变差周：2026-12-07、2026-12-21。$/m,'F5: Chinese report must point out both worsening weeks by full Monday date')
+    assert.deepEqual(weekLines(cwText),[
+      '决策周 2026-11-23：2 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好（变更周）。',
+      '决策周 2026-11-30：4 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2026-12-07：4 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差。',
+      '决策周 2026-12-14：1 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2026-12-21：1 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差。',
+      '决策周 2026-12-28：1 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好（本周未完）。',
+    ],'F5: text lists every non-empty week with Monday date, rounds, decision days, symbols and both errors')
+    assert.match(cwText,/^以上 6 个非空周共 13 个回合；另有 0 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    assert.match(cwText,/^读取所在周为 2026-12-28 至 2027-01-04（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.match(cwText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）；只有决策严格晚于变更时刻的新回合才计入后续对照。$/m)
+    assert.match(cwText,/最近 500 个有效完整回合/)
+    assert.match(cwText,/空周不表示没有交易或持续在线/)
+    assert.match(cwText,/不等于长期有效或盈利/)
+    assert.doesNotMatch(cwText,/PRIVATE|P000|700\.HK|inputDigest/)
+    assert.equal(cwText.includes(cwToken),false)
+    assert.ok(Buffer.byteLength(cwText,'utf8')<=24000,'F5: weekly text stays within the 24000-byte tool budget')
+    assert.match(t0Text,/^变更后暂无新的有效结果。$/m,'F5: no new follow-up says so plainly')
+    assert.equal(weekLines(t0Text).length,0)
+    assert.doesNotMatch(t0Text,/0\.000000|null/,'F5: empty weeks must not show zero or null errors')
+    assert.match(t0Text,/^读取所在周为 2026-11-23 至 2026-11-30（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.match(t0Text,/^最近八周（2026-10-05 至 2026-11-23，按北京时间周一）内暂无新的有效结果。$/m,'F5 no weekly rows: plain empty sentence without a prior-follow-up claim')
+    assert.doesNotMatch(t0Text,/窗口前已有/,'F5 no weekly rows: must not claim earlier follow-ups exist')
+    assert.match(t0Text,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.match(t0Text,/最近 500 个有效完整回合/)
+    assert.match(t1Text,/^决策周 2026-11-23：2 个回合来自 1 个决策日、1 个标的，预测误差 0\.860256 → 0\.808201，变好（变更周，本周未完）。$/m)
+    assert.match(t1Text,/^这些非空周中没有变差周。$/m)
+    assert.match(t1Text,/^以上 1 个非空周共 2 个回合；另有 0 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    await close()
+
+    // Stage 4: Sunday 2027-01-24, all eight displayed weeks non-empty plus two earlier follow-ups outside the window.
+    writeA(f5Ledger(F5_EIGHT_WEEKS))
+    fixtureTime=bjTime('2027-01-24T15:00:00.000')
+    await bootA()
+    const db8=readFileSync(dbA),paper8=readFileSync(paperFileA)
+    const raw8=await rawA()
+    assert.ok(Buffer.byteLength(raw8,'utf8')<=24000,'F5: eight-week trial JSON stays within the 24000-byte tool budget')
+    const eight=JSON.parse(raw8).data
+    const eightPanel=await ok(read)
+    const eightPreview=await ok(preview)
+    const {token:eightToken,expiresAt:eightExpiresAt,...eightPublic}=eightPreview
+    assert.ok(eightToken && eightExpiresAt===fixtureTime+120000)
+    assert.deepEqual(eight,eightPublic,'F5 eight-week: tool JSON equals preview public fields')
+    assert.deepEqual(eightPanel,{...eightPublic,readOnly:false},'F5 eight-week: panel read equals preview public fields')
+    assert.equal(eight.generation,1)
+    assert.equal(eight.samples,46)
+    assert.equal(eight.older,0)
+    assert.equal(eight.excluded,0)
+    assert.deepEqual(eight.followUp,{n:16,before:0.486194,after:0.459076})
+    assert.deepEqual(eight.followUpWeeks,{
+      weeks:f5Weeks(['2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18'],
+        Array(8).fill('after'),
+        {0:f5Cell(4,F5_LOSS),1:f5Cell(4,F5_WIN),2:f5Cell(1,F5_LOSS),3:f5Cell(1,F5_WIN),4:f5Cell(1,F5_LOSS),5:f5Cell(1,F5_LOSS),6:f5Cell(1,F5_WIN),7:f5Cell(1,F5_WIN)}),
+      prior:2,weeksWithSamples:8,
+    },'F5 eight-week: all eight weeks are populated; two change-week rounds are earlier than the window')
+    assert.deepEqual(readFileSync(dbA),db8,'F5: eight-week tool/panel/preview reads must not change trial bytes')
+    assert.deepEqual(readFileSync(paperFileA),paper8,'F5: eight-week reads must not change the simulated ledger')
+    assert.doesNotMatch(JSON.stringify(eight),/PRIVATE|P000|700\.HK|inputDigest/)
+    assert.equal(JSON.stringify(eight).includes(eightToken),false)
+    const eightText=await describe()
+    assert.ok(Buffer.byteLength(eightText,'utf8')<=24000,'F5: eight-week trial text stays within the 24000-byte tool budget')
+    assert.deepEqual(weekLines(eightText),[
+      '决策周 2026-11-30：4 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2026-12-07：4 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差。',
+      '决策周 2026-12-14：1 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2026-12-21：1 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差。',
+      '决策周 2026-12-28：1 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2027-01-04：1 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
+      '决策周 2027-01-11：1 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差。',
+      '决策周 2027-01-18：1 个回合来自 1 个决策日、1 个标的，预测误差 0.005256 → 0.010201，变差（本周未完）。',
+    ])
+    assert.match(eightText,/^变差周：2026-12-07、2026-12-21、2027-01-11、2027-01-18。$/m)
+    assert.match(eightText,/^以上 8 个非空周共 14 个回合；另有 2 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    assert.match(eightText,/^读取所在周为 2027-01-18 至 2027-01-25（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.match(eightText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.match(eightText,/最近 500 个有效完整回合/)
+    assert.match(eightText,/空周不表示没有交易或持续在线/)
+    assert.match(eightText,/不等于长期有效或盈利/)
+    assert.doesNotMatch(eightText,/PRIVATE|P000|700\.HK|inputDigest/)
+    assert.equal(eightText.includes(eightToken),false)
+    assert.equal(eightText.includes('token'),false)
+
+    // Stage 5: revert preview on Sunday 23:59:30, ordinary reads before and across Monday midnight, then the first confirm.
+    fixtureTime=bjTime('2027-01-24T23:59:30.000')
+    const crossPreview=await ok(preview)
+    const {token:crossToken,expiresAt:crossExpiresAt,...crossPublic}=crossPreview
+    assert.ok(crossToken && crossExpiresAt===fixtureTime+120000,'F5: the revert preview starts a fresh 120s window')
+    assert.equal(crossPublic.canRevert,true)
+    assert.deepEqual(crossPublic.followUpWeeks,eightPublic.followUpWeeks,'F5: a new preview does not change the public report')
+    const dbCross=readFileSync(dbA),paperCross=readFileSync(paperFileA)
+    fixtureTime=bjTime('2027-01-24T23:59:40.000')
+    const crossTool=await observe()
+    assert.deepEqual(crossTool,crossPublic,'F5: tool read under a pending revert equals the preview public fields')
+    assert.equal(JSON.stringify(crossTool).includes(crossToken),false)
+    fixtureTime=bjTime('2027-01-24T23:59:50.000')
+    const crossPanel=await ok(read)
+    assert.deepEqual(crossPanel,{...crossPublic,readOnly:false},'F5: panel read under a pending revert equals the preview public fields')
+    assert.deepEqual(readFileSync(dbA),dbCross,'F5: consistent reads under an approval must not rewrite trial bytes')
+    assert.deepEqual(readFileSync(paperFileA),paperCross)
+    fixtureTime=bjTime('2027-01-25T00:00:00.000')
+    const midPanel=await ok(read)
+    const {readOnly:midReadOnly,...midPublic}=midPanel
+    assert.equal(midReadOnly,false)
+    fixtureTime=bjTime('2027-01-25T00:00:05.000')
+    const midTool=await observe()
+    assert.deepEqual(midTool,midPublic,'F5: across Monday midnight tool JSON and panel read give the same shifted week window')
+    const midMondays=['2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18','2027-01-25']
+    assert.deepEqual(midTool.followUpWeeks,{
+      weeks:f5Weeks(midMondays,Array(8).fill('after'),
+        {0:f5Cell(4,F5_WIN),1:f5Cell(1,F5_LOSS),2:f5Cell(1,F5_WIN),3:f5Cell(1,F5_LOSS),4:f5Cell(1,F5_LOSS),5:f5Cell(1,F5_WIN),6:f5Cell(1,F5_WIN)}),
+      prior:6,weeksWithSamples:7,
+    },'F5: the same stored samples slide; four more become earlier, the new current week stays empty with null errors')
+    assert.equal(midTool.generation,1)
+    assert.equal(midTool.samples,46)
+    assert.deepEqual(midTool.followUp,eight.followUp,'F5: changing the read week does not change the overall follow-up')
+    assert.deepEqual(midTool.parameters,eight.parameters)
+    assert.equal(JSON.stringify(midTool).includes(crossToken),false)
+    assert.deepEqual(readFileSync(dbA),dbCross,'F5: cross-week reads must not write trial bytes')
+    const midText=await describe()
+    assert.ok(Buffer.byteLength(midText,'utf8')<=24000)
+    assert.equal(weekLines(midText).length,7)
+    assert.deepEqual(weekLines(midText).slice(0,3),weekLines(eightText).slice(1,4),'F5: past weeks keep their dates and errors across the week boundary')
+    assert.match(midText,/^变差周：2026-12-07、2026-12-21、2027-01-11、2027-01-18。$/m)
+    assert.match(midText,/^以上 7 个非空周共 10 个回合；另有 6 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    assert.match(midText,/^读取所在周为 2027-01-25 至 2027-02-01（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.doesNotMatch(midText,/0\.000000|null/)
+    fixtureTime=bjTime('2027-01-25T00:00:10.000')
+    const revertResult=await ok(vote(crossToken,'revert'))
+    assert.equal(revertResult.generation,2)
+    assert.equal(revertResult.change,'revert')
+    const dbReverted=readFileSync(dbA)
+    assert.notDeepEqual(dbReverted,dbCross,'F5: the one successful revert persists the new generation')
+    const reverted=await observe()
+    assert.equal(reverted.generation,2)
+    assert.equal(reverted.canRevert,false)
+    assert.equal(reverted.canApply,false)
+    assert.deepEqual(reverted.parameters,{span:0.45,second:0.6,third:0.4})
+    assert.deepEqual(reverted.followUp,{n:0,before:null,after:null})
+    assert.equal(reverted.samples,46)
+    assert.deepEqual(reverted.followUpWeeks,{
+      weeks:f5Weeks(midMondays,['before','before','before','before','before','before','before','change']),
+      prior:0,weeksWithSamples:0,
+    },'F5 after rollback: only decisions after the rollback count; old follow-ups are not carried over')
+    const revertedText=await describe()
+    assert.match(revertedText,/^变更后暂无新的有效结果。$/m)
+    assert.equal(weekLines(revertedText).length,0)
+    assert.doesNotMatch(revertedText,/0\.000000|null/)
+    assert.match(revertedText,/^最近八周（2026-12-07 至 2027-01-25，按北京时间周一）内暂无新的有效结果。$/m,'F5 after rollback: plain empty sentence without a prior-follow-up claim')
+    assert.doesNotMatch(revertedText,/窗口前已有/,'F5 after rollback with no weekly rows: must not claim earlier follow-ups exist')
+    assert.match(revertedText,/^变更周范围：最近一次变更所在周为 2027-01-25（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.equal(revertedText.includes('token'),false)
+    const replayCross=await post(vote(crossToken,'revert'))
+    assert.equal(replayCross.status,400)
+    assert.equal(replayCross.json.error.code,'TRIAL_CONFIRM')
+    const replayApply=await post(vote(applyTokenA,'apply'))
+    assert.equal(replayApply.status,400)
+    assert.equal(replayApply.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,2,'F5: replays must not add another generation')
+    assert.deepEqual(readFileSync(dbA),dbReverted,'F5: rejected replays must not write trial storage')
+    assert.deepEqual(readFileSync(paperFileA),paperCross,'F5: revert and replays must not change the simulated ledger')
+    assert.deepEqual(await observe('learning'),learningA,'F5: trial rollback must not change trading learning state')
+    assert.deepEqual((await app.call(route+'snapshot')).json.data.learning,modelViewA)
+    assert.deepEqual(JSON.parse(readFileSync(paperFileA,'utf8')).orders,f5Ledger(F5_EIGHT_WEEKS).state.orders,'F5: simulated orders stay unchanged')
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    await close()
+  }
+
+  // F5 cell B: expiry boundary and permission fences on fresh temp home / fake broker.
+  {
+    await close()
+    const paperFileE=join(home(),'f5e-paper.json'),modelFileE=join(home(),'f5e-model.json')
+    const dbE=modelFileE+'.paper-trial.sqlite'
+    const configE={...config,paperFile:paperFileE,learningFile:modelFileE}
+    const bootE=async()=>{app=await boot(configE)}
+    writeFileSync(paperFileE,JSON.stringify(trialLedger().state))
+    fixtureTime=bjTime('2026-11-29T12:00:00.000')
+    await bootE()
+    const applyPreviewE=await ok(preview)
+    assert.equal(applyPreviewE.canApply,true)
+    const applyResultE=await ok(vote(applyPreviewE.token))
+    assert.equal(applyResultE.generation,1)
+    await close()
+    const eRounds=[{at:'2026-11-30T10:00:00.000'}]
+    writeFileSync(paperFileE,JSON.stringify(f5Ledger(eRounds).state))
+    fixtureTime=bjTime('2026-11-30T10:05:00.000')
+    await bootE()
+    const eBase=await observe()
+    const ePanel=await ok(read)
+    const ePreview=await ok(preview)
+    const {token:eToken,expiresAt:eExpiresAt,...ePublic}=ePreview
+    assert.deepEqual(eBase,ePublic)
+    assert.deepEqual(ePanel,{...ePublic,readOnly:false})
+    assert.equal(eBase.generation,1)
+    assert.equal(eBase.samples,31)
+    assert.deepEqual(eBase.followUp,{n:1,before:0.860256,after:0.808201})
+    assert.equal(eBase.followUpWeeks.weeksWithSamples,1)
+    assert.equal(eBase.followUpWeeks.prior,0)
+    assert.equal(eBase.followUpWeeks.weeks.length,8)
+    assert.equal(eBase.followUpWeeks.weeks[0].monday,'2026-10-12')
+    assert.equal(eBase.followUpWeeks.weeks[6].monday,'2026-11-23')
+    assert.equal(eBase.followUpWeeks.weeks[6].phase,'change')
+    assert.deepEqual(eBase.followUpWeeks.weeks[6],{monday:'2026-11-23',current:false,phase:'change',n:0,decisionDays:0,symbols:0,before:null,after:null})
+    assert.deepEqual(eBase.followUpWeeks.weeks[7],{monday:'2026-11-30',current:true,phase:'after',n:1,decisionDays:1,symbols:1,...F5_LOSS})
+    const eText=await describe()
+    assert.match(eText,/^决策周 2026-11-30：1 个回合来自 1 个决策日、1 个标的，预测误差 0\.860256 → 0\.808201，变好（本周未完）。$/m)
+    assert.match(eText,/^这些非空周中没有变差周。$/m)
+    assert.match(eText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.equal(eText.includes(eToken),false)
+    assert.equal(weekLines(eText).length,1)
+    assert.doesNotMatch(eText,/PRIVATE|P000|700\.HK|inputDigest/)
+    const dbEBefore=readFileSync(dbE)
+    const paperEBefore=readFileSync(paperFileE)
+    // A pending revert preview issued at 10:05:00 expires at 10:07:00.
+    fixtureTime=bjTime('2026-11-30T10:05:00.000')
+    const exp=await ok(preview)
+    assert.ok(exp.token && exp.expiresAt===fixtureTime+120000)
+    const {token:expToken,expiresAt:expAt,...expPublic}=exp
+    fixtureTime=expAt-1
+    const atBefore=await observe()
+    assert.equal(atBefore.token,undefined,'F5 expiry: a read before expiry never exposes the credential')
+    assert.deepEqual(atBefore,expPublic)
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 expiry: a read before expiry is read-only')
+    fixtureTime=expAt
+    const atExpiry=await observe()
+    assert.equal(atExpiry.token,undefined,'F5 expiry: a read at the exact expiry never exposes the credential')
+    assert.deepEqual(atExpiry,expPublic)
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 expiry: a read at expiry is read-only')
+    fixtureTime=expAt-1000
+    const staleAfterExpiry=await post(vote(expToken,'revert'))
+    assert.equal(staleAfterExpiry.status,400,'F5 expiry: the expired credential is rejected after the expiry read')
+    assert.equal(staleAfterExpiry.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,1)
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 expiry: denied expired credential writes nothing')
+    // A direct confirm at the exact expiry is a 409 stale window, then the same credential is 400 and never writes.
+    fixtureTime=bjTime('2026-11-30T10:05:00.000')
+    const exp2=await ok(preview)
+    assert.ok(exp2.token && exp2.expiresAt===fixtureTime+120000)
+    fixtureTime=exp2.expiresAt
+    const directExpiry=await post(vote(exp2.token,'revert'))
+    assert.equal(directExpiry.status,409,'F5 expiry: a direct confirm at the exact expiry sees a changed/stale approval')
+    assert.equal(directExpiry.json.error.code,'TRIAL_CHANGED')
+    fixtureTime=exp2.expiresAt-1
+    const retryExpiry=await post(vote(exp2.token,'revert'))
+    assert.equal(retryExpiry.status,400)
+    assert.equal(retryExpiry.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,1)
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 expiry: failed expiry confirmations write nothing')
+    // Permission fences: hidden browser cannot preview/confirm; broker-paper mode rejects tool/report and confirmation.
+    fixtureTime=bjTime('2026-11-30T10:05:00.000')
+    const denied=await ok(preview)
+    assert.ok(denied.token)
+    const {token:deniedToken,expiresAt:deniedExpiresAt,...deniedPublic}=denied
+    gate.browser=false
+    const hiddenRead=await ok(read)
+    assert.deepEqual(hiddenRead,{...deniedPublic,readOnly:true},'F5 fence: without the browser operator the panel read is read-only and has no token')
+    assert.equal((await post(preview)).status,403)
+    assert.equal((await post(vote(deniedToken,'revert'))).status,403)
+    gate.browser=true
+    await ok({mode:'broker-paper'},'mode')
+    await assert.rejects(()=>observe(),/仅支持锁定实盘的本地模拟评分试用/,'F5 fence: broker-paper mode must not expose the paper trial report through the tool')
+    assert.equal((await post(read)).status,409)
+    assert.equal((await post(preview)).status,409)
+    const fenced=await post(vote(deniedToken,'revert'))
+    assert.equal(fenced.status,409)
+    assert.equal(fenced.json.error.code,'TEAM_PAPER_ONLY')
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 fence: denied previews/confirms write nothing')
+    await ok({mode:'paper'},'mode')
+    const afterMode=await post(vote(deniedToken,'revert'))
+    assert.equal(afterMode.status,400,'F5 fence: returning to paper mode must not revive the old credential')
+    assert.equal(afterMode.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,1)
+    assert.deepEqual(readFileSync(dbE),dbEBefore,'F5 fence: mode round-trip and rejections write nothing')
+    assert.deepEqual(readFileSync(paperFileE),paperEBefore,'F5 fence: simulated ledger bytes stay unchanged')
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0)
+    await close()
+  }
+
+  // F5 cell C: only earlier follow-ups exist, none falls in the displayed eight weeks.
+  {
+    await close()
+    const paperFileP=join(home(),'f5p-paper.json'),modelFileP=join(home(),'f5p-model.json')
+    const dbP=modelFileP+'.paper-trial.sqlite'
+    const configP={...config,paperFile:paperFileP,learningFile:modelFileP}
+    const bootP=async()=>{app=await boot(configP)}
+    writeFileSync(paperFileP,JSON.stringify(trialLedger().state))
+    fixtureTime=bjTime('2026-11-29T12:00:00.000')
+    await bootP()
+    const applyPreviewP=await ok(preview)
+    assert.equal(applyPreviewP.canApply,true)
+    assert.equal((await ok(vote(applyPreviewP.token))).generation,1)
+    await close()
+    writeFileSync(paperFileP,JSON.stringify(f5Ledger(F5_EARLY).state))
+    fixtureTime=bjTime('2027-01-24T15:00:00.000')
+    await bootP()
+    const dbPBefore=readFileSync(dbP),paperPBefore=readFileSync(paperFileP)
+    const earlier=await observe()
+    const earlierPanel=await ok(read)
+    const earlierPreview=await ok(preview)
+    const {token:earlierToken,expiresAt:earlierExpiresAt,...earlierPublic}=earlierPreview
+    assert.ok(earlierToken && earlierExpiresAt===fixtureTime+120000)
+    assert.deepEqual(earlier,earlierPublic)
+    assert.deepEqual(earlierPanel,{...earlierPublic,readOnly:false})
+    assert.equal(earlier.generation,1)
+    assert.equal(earlier.samples,32)
+    assert.deepEqual(earlier.followUp,{n:2,before:0.860256,after:0.808201})
+    assert.deepEqual(earlier.followUpWeeks,{
+      weeks:f5Weeks(['2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18'],Array(8).fill('after')),
+      prior:2,weeksWithSamples:0,
+    },'F5 only earlier: overall follow-ups exist, but all eight displayed weeks are empty and two are earlier')
+    const earlierText=await describe()
+    assert.deepEqual(readFileSync(dbP),dbPBefore,'F5 only earlier: reads must not write trial storage')
+    assert.deepEqual(readFileSync(paperFileP),paperPBefore,'F5 only earlier: reads must not write the simulated ledger')
+    assert.equal(weekLines(earlierText).length,0,'F5 only earlier: no empty week may be listed as a row')
+    assert.match(earlierText,/^最近八周（2026-11-30 至 2027-01-18，按北京时间周一）内暂无新的有效结果；窗口前已有 2 个更早的变更后回合，仍计入上面的总对照。$/m)
+    assert.match(earlierText,/^变更后新开始并结束 2 个回合，预测误差（变更前 → 变更后）0\.860256 → 0\.808201。$/m)
+    assert.doesNotMatch(earlierText,/0\.000000|null/,'F5 only earlier: empty weeks must not show zero/null errors')
+    assert.doesNotMatch(earlierText,/以上 \d+ 个非空周/)
+    assert.match(earlierText,/^读取所在周为 2027-01-18 至 2027-01-25（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.match(earlierText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.match(earlierText,/最近 500 个有效完整回合/)
+    assert.match(earlierText,/空周不表示没有交易或持续在线/)
+    assert.match(earlierText,/不等于长期有效或盈利/)
+    assert.doesNotMatch(earlierText,/PRIVATE|P000|700\.HK|inputDigest/)
+    assert.equal(earlierText.includes(earlierToken),false)
+    assert.equal(JSON.stringify(earlier).includes(earlierToken),false)
+    assert.ok(Buffer.byteLength(earlierText,'utf8')<=24000)
+    await close()
+  }
+
+  // F5 cell D: a past week is recomputed when a cross-week sell settles, and a tied week stays neutral.
+  {
+    await close()
+    const paperFileT=join(home(),'f5t-paper.json'),modelFileT=join(home(),'f5t-model.json')
+    const dbT=modelFileT+'.paper-trial.sqlite'
+    const configT={...config,paperFile:paperFileT,learningFile:modelFileT}
+    const bootT=async()=>{app=await boot(configT)}
+    const tMondays=['2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07']
+    const tPhases=['before','before','before','before','before','change','after','after']
+    writeFileSync(paperFileT,JSON.stringify(trialLedger().state))
+    fixtureTime=bjTime('2026-11-29T12:00:00.000')
+    await bootT()
+    const tPreview=await ok(preview)
+    assert.equal(tPreview.canApply,true)
+    const tApply=await ok(vote(tPreview.token))
+    assert.equal(tApply.generation,1)
+    assert.equal(tApply.change,'apply')
+    await close()
+    // One completed win in the past week, plus a second decision in that same week still held open at the first Monday read.
+    const paper=f5Ledger([{at:'2026-12-01T10:00:00.000', win:true}])
+    addPair(paper,32,bjTime('2026-12-04T10:00:00.000'))
+    const [openBuy,unusedSell]=paper.state.orders.slice(-2)
+    assert.equal(openBuy.side,'Buy')
+    assert.equal(unusedSell.side,'Sell')
+    paper.state.orders.pop()
+    paper.state.cash.HKD-=98
+    paper.state.positions['700.HK']={symbol:'700.HK',currency:'HKD',book:'paper',quantity:1,
+      openedAt:openBuy.filledAt,tierQty:{none:1}}
+    writeFileSync(paperFileT,JSON.stringify(paper.state))
+    fixtureTime=bjTime('2026-12-07T10:00:00.000')
+    await bootT()
+    const tFirst=await observe()
+    const tFirstText=await describe()
+    assert.equal(tFirst.generation,1)
+    assert.equal(tFirst.samples,31)
+    assert.deepEqual(tFirst.followUp,{n:1,before:F5_WIN.before,after:F5_WIN.after})
+    assert.deepEqual(tFirst.followUpWeeks,{
+      weeks:f5Weeks(tMondays,tPhases,{6:f5Cell(1,F5_WIN)}),
+      prior:0,weeksWithSamples:1,
+    },'F5 cross-week first read: the open decision is unfinished and the past week shows one closed round')
+    assert.deepEqual(tFirst.followUpWeeks.weeks[7],{monday:'2026-12-07',current:true,phase:'after',n:0,decisionDays:0,symbols:0,before:null,after:null})
+    assert.match(tFirstText,/^决策周 2026-11-30：1 个回合来自 1 个决策日、1 个标的，预测误差 0\.005256 → 0\.010201，变差。$/m)
+    assert.match(tFirstText,/^变差周：2026-11-30。$/m)
+    assert.match(tFirstText,/^以上 1 个非空周共 1 个回合；另有 0 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    assert.match(tFirstText,/^读取所在周为 2026-12-07 至 2026-12-14（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.equal(weekLines(tFirstText).length,1)
+    // The held buy from the week of 2026-11-30 sells just after Monday 00:00; the sale is in the new week but the decision belongs to 2026-11-30.
+    const crossClose='2026-12-07T10:00:30.000'
+    paper.state.orders.push({
+      id:`P${String(++paper.state.seq).padStart(6,'0')}`,symbol:'700.HK',currency:'HKD',mode:'paper',book:'paper',status:'Filled',
+      createdAt:new Date(bjTime(crossClose)).toISOString(),filledAt:new Date(bjTime(crossClose)).toISOString(),side:'Sell',
+      quantity:1,filledQuantity:1,avgFillPrice:99,fees:{total:1},notional:99,claimedConfidence:0.95,
+      evidenceSnapshot:openBuy.evidenceSnapshot,realizedPnl:-3,note:'F5 cross-week close',
+    })
+    delete paper.state.positions['700.HK']
+    paper.state.cash.HKD+=98
+    await close()
+    writeFileSync(paperFileT,JSON.stringify(paper.state))
+    fixtureTime=bjTime('2026-12-07T10:00:40.000')
+    await bootT()
+    const tSecond=await observe()
+    const tSecondText=await describe()
+    const tSecondRow={monday:'2026-11-30',current:false,phase:'after',n:2,decisionDays:2,symbols:1,before:0.432756,after:0.409201}
+    assert.equal(tSecond.samples,32)
+    assert.deepEqual(tSecond.followUp,{n:2,before:0.432756,after:0.409201})
+    assert.deepEqual(tSecond.followUpWeeks,{
+      weeks:f5Weeks(tMondays,tPhases,{6:tSecondRow}),
+      prior:0,weeksWithSamples:1,
+    },'F5 cross-week sale: the already-shown past week is recomputed from two rounds, not frozen')
+    assert.deepEqual(tSecond.followUpWeeks.weeks[7],{monday:'2026-12-07',current:true,phase:'after',n:0,decisionDays:0,symbols:0,before:null,after:null},
+      'F5 cross-week sale: selling in the new week does not create a new-week round; it belongs to the decision week')
+    assert.notDeepEqual(tSecond.followUpWeeks.weeks[6],tFirst.followUpWeeks.weeks[6],
+      'F5 cross-week sale: the past week changes after a decision from that week settles in a later week')
+    assert.match(tSecondText,/^决策周 2026-11-30：2 个回合来自 2 个决策日、1 个标的，预测误差 0\.432756 → 0\.409201，变好。$/m)
+    assert.match(tSecondText,/^这些非空周中没有变差周。$/m)
+    assert.equal(weekLines(tSecondText).length,1)
+    assert.doesNotMatch(tSecondText,/决策周 2026-12-07/)
+    assert.match(tSecondText,/跨周卖清会补记到决策周/,'F5 cross-week sale: the text must explain that a later sale is attributed to its decision week')
+    assert.doesNotMatch(tSecondText,/定格/,'F5 cross-week sale: past-week numbers must not be described as frozen')
+    // A later decision with 0.5 claimed confidence has error 0.25 before and after: a tie, not a worsening week.
+    await close()
+    addPair(paper,33,bjTime('2026-12-14T10:00:00.000'))
+    const [tieBuy,tieSell]=paper.state.orders.slice(-2)
+    assert.equal(tieBuy.side,'Buy')
+    assert.equal(tieSell.side,'Sell')
+    tieBuy.claimedConfidence=0.5
+    writeFileSync(paperFileT,JSON.stringify(paper.state))
+    fixtureTime=bjTime('2026-12-14T10:00:05.000')
+    await bootT()
+    const dbTBeforeTie=readFileSync(dbT)
+    const tTiePreview=await ok(preview)
+    const {token:tTieToken,expiresAt:tTieExpiresAt,...tTiePublic}=tTiePreview
+    const tTie=await observe()
+    assert.deepEqual(tTie,tTiePublic)
+    const tTiePanel=await ok(read)
+    assert.deepEqual(tTiePanel,{...tTiePublic,readOnly:false})
+    const tTieText=await describe()
+    const tTieMondays=['2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14']
+    const tTiePhases=['before','before','before','before','change','after','after','after']
+    assert.equal(tTie.generation,1)
+    assert.equal(tTie.samples,33)
+    assert.deepEqual(tTie.followUp,{n:3,before:0.371838,after:0.356134})
+    assert.deepEqual(tTie.followUpWeeks,{
+      weeks:f5Weeks(tTieMondays,tTiePhases,{
+        5:tSecondRow,
+        7:{n:1,decisionDays:1,symbols:1,before:0.25,after:0.25},
+      }),
+      prior:0,weeksWithSamples:2,
+    },'F5 tie week: 0.5 claimed confidence yields the same 0.25 error under both models, with the earlier improving week intact')
+    assert.deepEqual(tTie.followUpWeeks.weeks[7],{monday:'2026-12-14',current:true,phase:'after',n:1,decisionDays:1,symbols:1,before:0.25,after:0.25})
+    assert.deepEqual(weekLines(tTieText),[
+      '决策周 2026-11-30：2 个回合来自 2 个决策日、1 个标的，预测误差 0.432756 → 0.409201，变好。',
+      '决策周 2026-12-14：1 个回合来自 1 个决策日、1 个标的，预测误差 0.250000 → 0.250000，持平（本周未完）。',
+    ],'F5 tie week: text shows 持平 with six decimals and does not call it better or worse')
+    assert.match(tTieText,/^这些非空周中没有变差周。$/m,'F5 tie week: a tied week is not listed as a worsening week')
+    assert.doesNotMatch(tTieText,/变差周：/)
+    assert.match(tTieText,/^变更后新开始并结束 3 个回合，预测误差（变更前 → 变更后）0\.371838 → 0\.356134。$/m)
+    assert.match(tTieText,/^以上 2 个非空周共 3 个回合；另有 0 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
+    assert.match(tTieText,/^读取所在周为 2026-12-14 至 2026-12-21（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。$/m)
+    assert.match(tTieText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
+    assert.doesNotMatch(tTieText,/PRIVATE|P000|700\.HK|inputDigest/)
+    assert.equal(tTieText.includes(tTieToken),false)
+    assert.equal(JSON.stringify(tTie).includes(tTieToken),false)
+    assert.ok(Buffer.byteLength(tTieText,'utf8')<=24000,'F5 tie week: text stays within the 24000-byte tool budget')
+    assert.deepEqual(readFileSync(dbT),dbTBeforeTie,'F5 tie week: preview, read, JSON and text must not write trial storage')
+    await close()
+  }
   await close()
   assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0)
-  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged')
+  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged; F5 weekly follow-up tool/panel/preview agree on eight weeks, only-empty and only-earlier cases, Chinese text names every non-empty Monday with direction and both worse weeks, cross-week consistent reads keep the original revert credential, expiry/mode fences write nothing, rollback reverses follow-ups, replays 400 and simulated orders unchanged')
 } finally { Date.now=wall; await close(); fake.restore(); cleanup() }

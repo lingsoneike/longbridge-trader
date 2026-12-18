@@ -1161,6 +1161,87 @@ P-E（仅把 `index.js:3688` 的 `if (!original() || account !== initialAccount)
 
 **4.2 全量验收。** 系统 Node v24.18.0，`node scripts/verify-investment.mjs --record` 本轮首次执行通过，15 个目标、71/71 条命令，无需重试；`node scripts/verify-investment.mjs --check run-2026-12-17T13-25-02-344Z.md` 匹配[新回执](evidence/run-2026-12-17T13-25-02-344Z.md)，摘要 `8e4bef0567192ea6634ab01cb7d8a00ac2c2465595f25317dc799fcd6144c9b4`。`--check` 只核验，不另计一次执行。`openspec validate --changes --strict` 11/11，`git diff --check` 无误。交付仅含 6 个指定文件与本次回执，未发现凭据、私人路径或额外临时文件。黑盒各格的临时库和实例独立，同一测试进程共用一个假券商并核对累计计数；提交复核保留原事务检查，输入比较改用共享摘要。上述离线证据不替代长期样本、真实模型、实际账户、可视界面或上线验收。
 
+### 2026-12-17 · review-paper-trial-weeks 1–3 组实施记录（DeepSeek 4.1 Flash）
+
+范围：仅任务 1.1–3.3（4.1/4.2 未做）；仓库 `longbridge-flash/longbridge-trader` 分支 `flash/isolate-paper-rebinding-requests`，基线 d8753db；改七个文件 `lib/paper-trial.js`、`lib/tools/observe.js`、`test/unit/paper-trial.mjs`、`test/blackbox/paper-trial.mjs`、`docs/investment-goals.md`、`docs/investment-acceptance.md`、`openspec/changes/review-paper-trial-weeks/tasks.md`。全程临时目录、离线合成账本与假券商，未调用 lb、真实账户、提交或切换分支。
+
+**1.1 口径文档（`docs/investment-goals.md`）**：D01 写明 `followUpWeeks` 与 `followUp` 同源同级只读：最近 500 个有效完整回合、决策严格晚于最近一次变更（含回滚）、按北京时间买入决策时刻归周（非成交/清仓/结算）、以读取周为末行共 8 个自然周（周一 00:00 含、下周一 00:00 不含）、`phase` 为 before/change/after、空周计数 0 与误差 null、方向按六位小数（after<before 变好、> 变差、= 持平）、总对照按全部后续回合一次计算、账本与评分状态不变时跨周重读只滑窗（旧回合入 `prior`、总对照不变），账本新增跨周卖清结果或有效回合超过 500 个时过去周与总对照按读取时重算；同一批入选回合及其归属不因展示顺序变化，跨标的同刻结束卡在留存边界沿用旧筛选口径、入选集合可能随输入顺序改变。D02 写明只读同源不写库、不进票据/绑定摘要/评分历史；跨周读取不改确认绑定，不签发/泄露/消耗/延长；不可核实作废旧确认、保留原错误、不返回周报；合法样本增加或版本变化也作废旧确认但仍返回当前周报；非本地模拟/未锁定模式拒绝。原 15 个目标编号未改。
+
+**1.2 先红 F1 证据口径（`test/unit/paper-trial.mjs`）**：生产未改时新增 3 项（共 34 项），均只在 `followUpWeeks` 深等断言失败（实际 undefined），旧 31 项通过，`3/34 paper-trial checks failed`。手算口径：默认上限 `0.5+0.45×0.95=0.9275`，试用 `capSpan=0.42` 后 `0.899`；loss 误方 `0.860256→0.808201`（变好），win 误方 `0.005256→0.010201`（变差）；A/B/C 总对照均 `0.432756→0.409201`，周方向 A 只一周改善、B 先好后差、C 互换；3:1 总对照 `0.646506→0.608701`，与按周等权 `0.432756→0.409201` 不同；`claimedConfidence=0.6` 时首周 `0.293333→0.293333`、次周 `0.16→0.16`，总对照 `0.26→0.26` 持平（周等权 `0.226667`）。2.2 后全绿。
+
+**2.1 先红 F2/F3 边界（同文件，加 4 项共 38）**：F2 周日 11-29 12:00 变更：r31 决策在变更前 1ms、r32 与变更同毫秒均不计；r33 变更后 1ms 计入且跨周平仓仍归决策周 11-23；r34 周日夜决策但周一成交归 11-30；r35 周一 00:00:00.000 决策归 12-07；持平 r36→flat、未核实 r37→unverified 各 1，未平仓 r38 做 `quality.open=1`，r39/r40 两 loss 同决策日同标的只算 1 决策日。结果 `samples=37, excluded=2, older=0, training=25, reserved=12, overlaps=7, HOLDOUT_EXHAUSTED, canApply=false, canRevert=true, followUp={5,0.860256,0.808201}`；周行 11-23/11-30/12-07 各 `1/1/1`、12-14 `2/1/1`，4 非空，`Σ=5`；乱序账本整份报告深等。F3a 变更在周一 11-30 00:00：周表 10-12..11-30 前 7 行 before、末行 change+current；同周 16:00 重读深等；第 9 周 2027-01-25 读时轴 12-07..01-25 全空 all after、`prior=1,weeksWithSamples=0`，`followUp` 仍 `{1,…}` 且除周表外其余字段与首读深等。F3b 变更周日 10-25 12:00：决策在窗口前 1ms 但周一成交的 r31 计入 `prior`；r32 新窗口首毫秒归 10-26；周日夜决策周一成交的 r34 归 12-07；周一零点 r33 归 12-14；`prior=1`，三非空各 `1/1/1`，`Σ3+1=4`。F3c 变更 10-20，30 旧+501 新：窗口恰 500（丢最早 31，`older=31`），`training=350,reserved=150,overlaps=0`（新鲜留出仅 150 条，非旧 9+150），`candidate={span:.39,second:.6,third:.4},parameters={span:.42,second:.6,third:.4},validation={n:150,before:.808201,after:.75777},code=READY`，10-26 周 `n=499`、`prior=1`，`Σ499+1=500`。旧实现上 7 项新夹具仅在 `followUpWeeks` 深等失败（实际 undefined）。首轮两处测试期望笔误在改生产代码前修正：F2 有效样本 37 非 35；F3c `validation.before` 为当前轨 .808201 非默认 .860256。
+
+**2.2 绿色 `followUpWeeks`（`lib/paper-trial.js`，306 行，sha256 `a3b81f16e172a92f0f58ac8780c14e4c00c26922a8a6280d234fbd2bc02ed16e`）**：新增只读 `weeklyFollowUp`，仅当 `tip` 存在时挂 `summary.followUpWeeks`，不写库、不进票据/绑定摘要/评分历史，不参与候选评估，不改入参。北京时间日与周一换算同 `lib/paper-evaluation.js`；末行读时刻所在周，向前 8 周升序；`phase` 按周与 `tip.at` 比较，仅末行 `current`；行由 `opened` 归周；空周 `n=0,decisionDays=0,symbols=0,before=null,after=null`；非空周对同一批行用 `evaluateModel(rows,tip.from)` 与 `evaluateModel(rows,state.model)` 算六位 Brier；窗口外入 `prior`；`weeksWithSamples` 只数非空。回滚后 `tip.from` 为回滚前版本、`state.model` 为回滚后版本，只取回滚后 `opened>tip.at` 回合。实现后 `38 paper-trial checks passed`，F1 3 项、F2、F3a/b/c 全绿，原 followUp/code/布尔/quality 结果未变。按 lead 复核整理代码后摘要为上述最终值，F1–F3 仍全绿。
+
+**2.3 F4 生命周期与不可核实（`test/unit/paper-trial.mjs` 新增，`test/unit/learning.mjs` 既有断言回归，未改生产）**：F4 第 0 代确认→试用（`.42/.6/.4`）→无新结果 `followUp={0,null,null}`、8 行全空→只有更早决策的回合不计→首个新 loss `n=1, 0.860256→0.808201`→回滚至 span .45（gen2）：回滚前旧 loss 不混入，新 loss `n=1, 0.808201→0.860256`（**变差**，与试用期方向相反；回滚后默认预测 .9275 比试用版 .899 更远离结果 0）；学习侧验证回滚恢复默认、代次递增、空样本 Brier 为 null。不可核实：读库失败/损坏时 `code='LEDGER'`、`canApply=false,canRevert=true`、无 token、`samples/excluded/older` 为 null、`quality/validation/followUp/followUpWeeks` 缺席；恢复账本后旧确认不复活且存储字节不变。首跑 2 项失败均测试侧：回滚后新 loss 未产生前应 `{0,null,null}` 而非沿用旧 `after`；损坏账本下 `canRevert` 应为 true（回滚资格绑定冻结成交输入、不依赖可读评价）。修正后 `40 paper-trial checks passed`、`50 learning checks passed`；`paper-evaluation` 29 项通过。注释中“回滚后变好”的误写已按 lead 口径改为误差增加。
+
+**3.1 先红 F5（`test/blackbox/paper-trial.mjs`，未改 observe）**：新增三个离线链路场景（A 跨周一/跨周/回滚重放；B 到期与权限围栏；C 仅更早）。旧实现上前置 JSON/字节/脱敏断言均过，唯独中文断言在 `test/blackbox/paper-trial.mjs:471` 失败：`/^变差周：2026-12-07、2026-12-21。$/m` 无匹配——旧文本只有总对照 `0.53141 → 0.501278`，无周行。复核补测 F5 D 格（跨周卖清重算、0.5 把握持平周）与“读取所在周”文案断言，并做变异检验：`w.prior > 0`→`>= 0` 时 blackbox exit 1，失败在 `F5 no weekly rows: plain empty sentence without a prior-follow-up claim`；把持平改判为变好时 exit 1，失败在 `F5 tie week: text shows 持平 with six decimals and does not call it better or worse`；把“跨周卖清会补记到决策周”改为“本周结束后数字会定格”时（X5）exit 1，失败在 `F5 cross-week sale: the text must explain that a later sale is attributed to its decision week`（并断言文本不含“定格”）。每次变异后均用备份还原 `lib/tools/observe.js`，恢复后 blackbox 重新 PASS，摘要不变。
+
+**3.2 绿色工具周解读（`lib/tools/observe.js`，最终 sha256 `ba32905ab3e5379f4bafc782bf83016a53b3e6b8a120e70d3191ffb3a0f92d42`）**：`describeTrial` 在总对照句后逐非空周输出 `决策周 <周一>：<n> 个回合来自 <决策日数> 个决策日、<标的数> 个标的，预测误差 <before> → <after>，<变好|变差|持平>（可选 变更周/本周未完）`；方向按 `toFixed(6)` 后的数值比较（< 变好、> 变差、= 持平，非有限为未知）。随后 `变差周：<日期、…>。`（无则「这些非空周中没有变差周。」）与 `以上 <k> 个非空周共 <N> 个回合；另有 <prior> 个更早的变更后回合在这八周之前，仍计入总对照。`；窗口内无样本时给「最近八周（首至末，按北京时间周一）内暂无新的有效结果。」，有 prior 时追加「窗口前已有 <prior> 个更早的变更后回合，仍计入上面的总对照。」；其后固定给「读取所在周为 <周一> 至 <下周一>（北京时间，周一 00:00 至下周一 00:00），截至本次读取尚未结束。」、变更周范围（phase 行优先，滑出时按 `updatedAt` 换算北京时间周一；“只有决策严格晚于变更时刻的新回合才计入后续对照”）、归并句（按买入决策归并、不按成交/清仓/结算、不改变候选结论）、回看句（截至本次读取、只含最近 500 个有效完整回合、跨周卖清会补记到决策周、更早回合可能被挤出、过去周数字之后可能变化）及局限句（空周不表示没有交易或持续在线；样本集中时不能说明其他情形也有效；误差走低不等于长期有效或盈利；读取不签发、泄露或延长确认，也不改评分或订单）。无新样本用「变更后暂无新的有效结果。」。只读，不出现标的名、证据、token、输入摘要。复核补测 F5 D 格（全新夹具、2026-11-29 12:00 试用）：初始一胜（12-01）+12-04 未卖仓位，读 `samples=31, followUp {1,0.005256,0.010201}`，11-30 周 `n=1` 变差；12-07 10:00:30 跨周卖清后重读 `samples=32, followUp {2,0.432756,0.409201}`，原 11-30 周重算为 `n=2, decisionDays=2, symbols=1`、变好，12-07 周仍空；再加 12-14 一笔 `claimedConfidence=0.5` 回合，读 `samples=33, followUp {3,0.371838,0.356134}`，12-14 周 `n=1, before=0.25, after=0.25`，文本行含 `预测误差 0.250000 → 0.250000，持平（本周未完）` 且无变差周。每步 JSON/面板/describe 文本一致，读取前后账本字节不变、响应无 `PRIVATE|P000|700.HK|inputDigest` 与 token 字样，文本 ≤24000 字节。既有链路复跑通过：T1 六周读 `followUp={13,0.531410,0.501278}`、变差周 `2026-12-07、2026-12-21`，八周读 `{16,0.486194,0.459076}`、变差周 `2026-12-07、12-21、2027-01-11、01-18`；跨周一 01-25 00:00 左右 tool/panel 窗口 12-07..01-25、前 7 周非空、末周空且 current、`prior=6`，回滚后 `{0,null,null}` 且旧 token 重放 400；B 到期/权限围栏、C 仅更早两笔 `prior=2` 均通过。首轮失败均测试侧：局限句须含「不等于长期有效或盈利」；Stage 4 误调 `close()` 致后续 app 为 null；broker-paper 围栏既有模式检查先返回 `TEAM_PAPER_ONLY`，按实际权限码改期望，未放宽实现。
+
+**3.3 验证与记录**：最终在系统 Node v24.18.0 下依次执行（均 exit 0）：`node test/unit/paper-trial.mjs` → `40 paper-trial checks passed`；`node test/blackbox/paper-trial.mjs` → `PASS:`（T1–T5 与 F5 A/B/C/D 全链）；`node test/unit/learning.mjs` → `50 learning checks passed`；`node test/unit/observe.mjs` → `10 unit-observe checks passed`；`node test/unit/paper-evaluation.mjs` → `29 paper-evaluation checks passed`；`openspec validate review-paper-trial-weeks --strict` → `Change 'review-paper-trial-weeks' is valid`；`git diff --check` 无输出；`git status --short` 仅七个指定文件改动、无未跟踪文件。源码/用例摘要（复验时重算）：`lib/paper-trial.js` `a3b81f16…`、`lib/tools/observe.js` `ba32905a…`、`test/unit/paper-trial.mjs` `7fc0679c…`、`test/blackbox/paper-trial.mjs` `42ab9c77…`；文档摘要不固化。失败与修复：F1/F2 期望笔误先修测试再改生产；F4 注释误写回滚后方向已改；3.2 首轮局限句、Stage 4 close、broker-paper 权限码均测试侧修正；F5 D 首跑期望把变差/变好写反并误算 `0.371837`，按实算改 `0.371838` 后通过；X5 变异暴露“定格”替代句仍通过，补 `tSecondText` 的 `/跨周卖清会补记到决策周/` 匹配与 `!/定格/` 否定后 blackbox exit 0。EOL 事故：本轮 `lib/tools/observe.js` 一度被改为全 LF（652 行 diff），已按基线字节恢复未改区段并仅新增 45 行、替换 1 行（新块 LF 以通过 `git diff --check`，原文件本就 LF/CRLF 混用）；`git diff --stat` 该文件 `45+/1-`。未验证范围：仅系统 Node、离线合成账本/假券商；未跑桌面内置 Node、未访问真实账户或外部券商、未调用 lb、未提交/推送/切分支；不证明长期学习有效或盈利；4.1/4.2 留主代理复验，勾选 1.1–3.3，4.1/4.2 保持未勾。
+
+### 2026-12-17 · review-paper-trial-weeks 4.1 主代理独立验收
+
+结论：本次只读周报对**已入选的同一批回合**计算正确。不是对入选顺序、评分可试用性或长期获利的背书。以下均用临时模拟账本和隔离评分库，不含实际投资记录。
+
+- **双端重跑**：系统 Node v24.18.0、桌面内置 Node v24.22.3（`ELECTRON_RUN_AS_NODE=1`）各按 3.3 的五条 Node 命令复验，单测分别 40/40、50/50、10/10、29/29，黑盒 T1–T5 及 F5 A–D 均通过。用 `node --import` + `registerHooks` 对单个模块载入 `git show d8753db:<路径>`：旧统计使新增 9 个单测均失败；旧文本使最终黑盒在“变更后暂无新的有效结果”断言失败。
+- **独立复算**：试用前后概率分别用整数 9275、8990 表示万分比，按胜负逐回合计算误差平方再求均值。设计 A/B/C 均为 0.432756 → 0.409201；A 一周，B 两周先好后差，C 相反。3 负 1 胜为 0.646506 → 0.608701。洛杉矶时区系统端、东京时区桌面端各枚举同周 256、分周 256、3:1 跨两日两标的 16 种，每端 528 份报告、4224 行匹配；剔除新增字段后按枚举顺序串联 JSON 的 SHA256 与实施前相同：`756a858d223ca8fbc6fcfe2fc1842ea1620d797fe5bcb66136183a1e5c339e17`。另测跨年、回滚后 501 轮：留存 500=更早 1+周内 499，旧窗口外 38 不重计；冻结账本再过一周，更早为 500。原误差函数沿用浮点舍入，在精确半位处可能与十进制手算差末位，不另改总对照。
+- **单点故障**：每次独立进程，仅对目标源码唯一匹配处替换一次，要求实际断言错误而非加载失败。P1 含变更同毫秒、P2 改按结束归周、P3 移除北京偏移分别被 F2 检出；P4 两侧相同模型被 F1/F4 检出，P5 空周误差 0、P6 忽略 prior 被 F3 检出；P7 隐去变差周被 F5 的变差日期清单拦截。P1–P6 触发失败数依次为 1、3、3、7、8、3。
+- **交叉审查**：独立 Flash 与主代理均复现 X1 持平误写成变好、X2 `prior > 0` 改为 `>= 0` 在初稿漏检。X3 删除非空周数量、X4 互换两侧误差在初稿即被检出。主代理另复现已过去的 11 月 30 日周从 1 轮增至 2 轮；X5 把“过去周的数字之后可能变化”换成“本周结束后数字会定格”在补测第一稿仍漏检。返修后 5 项逐一触发预期黑盒断言，合计 12/12。GLM 独立测决策与结束顺序交错、四种时区、回滚和未来时间戳；Qwen 的临时只读夹具由主代理双端各重跑 51/51，另核对预览与普通读取的总对照及周字段相同，仅预览多出确认凭据及过期时间。临时探针未纳入仓库，关键反例已落入 F5。
+- **边界**：双端以 10 周合成回合、周日临近午夜预览回滚，跨周普通读取后并发提交四次，119999 ms 为 200/400/400/400，120000 ms 为四个 400。账本未变，过期不写库，无假券商提交或撤单。该夹具中文 2896、JSON 1740 UTF-8 字节，未泄露订单编号、标的、原始证据或确认凭据。只测离线接口，不代表实际页面与授权账户验收。
+
+复验前后 SHA256 完全一致：
+
+| 文件 | SHA256 |
+|---|---|
+| `lib/paper-trial.js` | `a3b81f16e172a92f0f58ac8780c14e4c00c26922a8a6280d234fbd2bc02ed16e` |
+| `lib/tools/observe.js` | `ba32905ab3e5379f4bafc782bf83016a53b3e6b8a120e70d3191ffb3a0f92d42` |
+| `test/unit/paper-trial.mjs` | `7fc0679caf98340608de835dde824a8f4a682e0bcc81bf34c5c64f262e3e82ab` |
+| `test/blackbox/paper-trial.mjs` | `42ab9c77a99176051e335de7d50e546649745ebfdfae428d55876936f2c263e0` |
+| `lib/learning.js`（未改） | `cf9ad76ef22e69db1597b5aeb74ca02887b1d5057f005285a2a2088d4c47049f` |
+
+#### 待修复 D01：跨标的同时卖清卡在第 500/501 个回合的留存边界
+
+**优先级高，历史问题，不属于本次新增的展示算法。** 主代理在 `d8753db` 与本轮代码上复现，GLM 独立复算一致。`lib/paper-trial.js` 的 `filledOrders` 仅按成交时刻稳定排序，`cycles` 逐时刻按标的遍历，`outcomes` 再取 `samples.slice(-500)`。两个标的同毫秒结束、胜负相反，恰好只能保留其一时，输入次序决定哪一条进入训练。周报与总对照仍一致，但样本集合本身不稳定。本次规格必须沿用既有入选集、不得改变评分判断，因此没有在展示层重排或替换样本。**未解决前不能据此边界样本作试用决定。**
+
+下列代码可在独立仓库根目录用 `node --input-type=module -` 从标准输入运行，使用临时模拟库。仅交换两条卖单，结果从 `NO_IMPROVEMENT / false` 变为 `READY / true`。非空周计数从 1 到 2，11-30 周从 0 到 1、12-07 周从 500 到 499。另以进程内跟踪核实：350 个训练回合中首条卖单从 `P000064` 换为 `P000062`，胜数 313 → 312，后 150 个验证回合的编号及顺序完全相同；候选跨度 0.42 → 0.41，验证后误差 0.808201 → 0.791210。只交换对应买单不产生此变化。这里只读比较两次资格，不会自动试用。下一变更应在样本源头明确同刻取舍规则，保护旧确认绑定，复验倒序、单独交换、非边界与训练/验证分割处的同刻场景；不能只修周表。
+
+```js
+import assert from 'node:assert/strict'
+import {mkdtempSync,realpathSync,rmSync,readFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {trialLedger,addPair} from './test/trial-ledger.mjs'
+import {createPaperTrial} from './lib/paper-trial.js'
+const root=realpathSync(tmpdir()), temp=realpathSync(mkdtempSync(join(root,'tie-check-')))
+assert.ok(temp.startsWith(join(root,'tie-check-')))
+try {
+  let now=Date.parse('2026-11-29T12:00:00+08:00')
+  const paper=trialLedger(), file=join(temp,'trial.sqlite')
+  const t=createPaperTrial({paper,file,scope:()=>({mode:'paper',locked:true,epoch:1}),now:()=>now})
+  t.commit({token:t.inspect(true).token,change:'apply',confirm:'APPLY_PAPER_TRIAL'})
+  const bytes=readFileSync(file), start=Date.parse('2026-12-07T10:00:00+08:00')
+  for (let i=0; i<501; i++) {
+    addPair(paper,31+i,start+Math.max(i-1,0)*60000)
+    const [buy,sell]=paper.state.orders.slice(-2)
+    if (i===0) buy.createdAt=new Date(start-7*86400000).toISOString()
+    if (i===1) buy.symbol=sell.symbol='9988.HK'
+    if (i>=1 && i<=313) { sell.avgFillPrice=sell.notional=105; sell.realizedPnl=3; paper.state.cash.HKD+=6 }
+  }
+  now=Date.parse('2026-12-17T15:00:00+08:00')
+  const a=t.inspect(), arr=paper.state.orders
+  ;[arr[61],arr[63]]=[arr[63],arr[61]]
+  const b=t.inspect()
+  assert.deepEqual(readFileSync(file),bytes)
+  for (const r of [a,b]) console.log(r.code,r.canApply,r.validation,r.followUp,r.followUpWeeks?.weeks.map(w=>w.n))
+} finally { rmSync(temp,{recursive:true,force:true}) }
+```
+
+### 2026-12-18 · review-paper-trial-weeks 4.2 回执与结论
+
+`node scripts/verify-investment.mjs --record`（12 月 17 日 23:30–23:32，北京时间）一次通过 15 个目标、71/71 条命令，检查期间指纹未变。次日 `node scripts/verify-investment.mjs --check run-2026-12-17T15-30-48-287Z.md` 与[回执](evidence/run-2026-12-17T15-30-48-287Z.md)匹配，SHA256 `01d8f4911963bb7c631010fd0dd298c6e691b487dc5f0b10fe6fb044401e3e22`，未重复计次。4.1 五个文件摘要复核一致；`openspec validate --changes --strict` 12/12，`git diff --check` 通过。交付的两处运行时代码只在原模拟复盘报告中追加统计和中文说明，未改交易入口、权限、账本或训练，未发现私人数据。周报变更通过；上述同刻留存问题另行处理。测试不证明长期学习有效，也不表示已部署或连接真实券商。
+
 ## 后续记录格式
 
 每一步追加 **日期与编号 → 版本或摘要 → 完成内容 → 证据类型及复验命令 → 实测结果与预期对照 → 失败、未验证边界和下一步**。保留历史结论，不用新一次成功覆盖旧失败。没有验收凭证时写“待验”，不能写“已通过”。

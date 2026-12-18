@@ -524,4 +524,389 @@ s.test('screen the follow-up cohort again after approval, using Beijing decision
   assert.equal(view.canApply,false)
   assert.equal(view.canRevert,true)
 })
+// F1 fixtures. Beijing wall-clock text is converted explicitly so the host zone
+// cannot move a decision between weeks. Expected Brier literals are hand-calculated
+// from the fitted predictions: old 0.5 + 0.45 * 0.95 = 0.9275, new 0.5 + 0.42 * 0.95 = 0.899.
+// loss: 0.9275^2 = 0.86025625 / 0.899^2 = 0.808201; win: 0.0725^2 = 0.00525625 / 0.101^2 = 0.010201.
+const bj = text => Date.parse(`${text}+08:00`)
+const F1_LOSS = Object.freeze({ before: 0.860256, after: 0.808201 })
+const F1_WIN = Object.freeze({ before: 0.005256, after: 0.010201 })
+const F1_MONDAYS = ['2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14']
+const F1_PHASES = ['before','before','before','before','change','after','after','after']
+const F1_EMPTY = Object.freeze({ n:0, decisionDays:0, symbols:0, before:null, after:null })
+function f1Week(i, cell = F1_EMPTY) {
+  return { monday:F1_MONDAYS[i], current:i === F1_MONDAYS.length - 1, phase:F1_PHASES[i], ...cell }
+}
+function f1Weeks() { return F1_MONDAYS.map((_, i) => f1Week(i)) }
+function followUpBase({ change = '2026-11-29T12:00:00', read = '2026-12-17T15:00:00' } = {}) {
+  const a = setup()
+  a.env.time = bj(change)
+  const approval = a.inspect(true)
+  assert.equal(approval.generation, 0, 'fixture: starts before any scoring change')
+  assert.equal(approval.canApply, true, 'fixture: the default 30 closed rounds must validate a candidate')
+  assert.equal(a.commit(accept(approval)).generation, 1, 'fixture: trial apply reaches generation 1')
+  a.env.time = bj(read)
+  return a
+}
+function addRound(a, number, { at, ...options } = {}) {
+  return addFilledRound(a, number, { decision:bj(at), buyFill:bj(at), sellFill:bj(at) + 1000, ...options })
+}
+// A closed round whose decision, buy fill and sell fill fall on explicit Beijing
+// wall-clock instants: proves attribution uses the decision, never either fill.
+function addTimedRound(a, number, { decision, buyFill, sellFill, ...options }) {
+  return addFilledRound(a, number, { decision:bj(decision), buyFill:bj(buyFill), sellFill:bj(sellFill), ...options })
+}
+function addFilledRound(a, number, { decision, buyFill, sellFill, win = false, symbol = '700.HK', claimed, flat = false, unverified = false }) {
+  const index = a.paper.state.orders.length / 2
+  addPair(a.paper, number, buyFill)
+  const [buy, sell] = a.paper.state.orders.slice(-2)
+  buy.createdAt = new Date(decision).toISOString()
+  sell.createdAt = sell.filledAt = new Date(sellFill).toISOString()
+  if (symbol !== '700.HK') buy.symbol = sell.symbol = symbol
+  if (claimed !== undefined) buy.claimedConfidence = claimed
+  if (unverified) buy.evidenceSnapshot = [{ ...buy.evidenceSnapshot[0], verified:false }]
+  if (win) setResult(a.paper, index, 3)
+  if (flat) setResult(a.paper, index, 0)
+  return a
+}
+// One still-open filled buy: no sell exists yet, so it is unfinished rather than closed.
+function addOpen(a, at, symbol) {
+  const paper = a.paper
+  const time = new Date(bj(at)).toISOString()
+  paper.state.orders.push({
+    id:`P${String(++paper.state.seq).padStart(6,'0')}`, symbol, currency:'HKD', mode:'paper', book:'paper', status:'Filled',
+    createdAt:time, filledAt:time, side:'Buy', quantity:1, filledQuantity:1, avgFillPrice:100, fees:{ total:1 }, notional:100,
+    claimedConfidence:0.95, evidenceSnapshot:[{ tier:'filing', freshness:1, site:'PRIVATE', direction:'bullish', verified:true }],
+    realizedPnl:0, note:'PRIVATE open position',
+  })
+  paper.state.cash.HKD -= 101
+  paper.state.positions[symbol] = { symbol, currency:'HKD', book:'paper', quantity:1 }
+  return a
+}
+function f3Weeks(mondays, phases, cells = {}) {
+  return mondays.map((monday, i) => ({ monday, current:i === mondays.length - 1, phase:phases[i], ...(cells[i] ?? F1_EMPTY) }))
+}
+const F1_LOSS_CELL = Object.freeze({ n:1, decisionDays:1, symbols:1, ...F1_LOSS })
+s.test('F1: one improving overall follow-up hides opposite weekly directions in three synthetic ledgers',()=>{
+  const build = kind => {
+    const a = followUpBase()
+    const days = kind === 'A' ? ['2026-11-30','2026-12-01'] : ['2026-11-30','2026-12-07']
+    const wins = kind === 'C' ? [true,true,true,true,false,false,false,false] : [false,false,false,false,true,true,true,true]
+    for (let i = 0; i < 8; i++) addRound(a, 31 + i, { at:`${i < 4 ? days[0] : days[1]}T10:0${i}:00`, win:wins[i] })
+    return a.open().inspect()
+  }
+  const report = { A:build('A'), B:build('B'), C:build('C') }
+  for (const name of ['A','B','C']) {
+    const view = report[name]
+    assert.equal(view.samples, 38, `${name}: all 38 closed cycles stay valid`)
+    assert.equal(view.code, 'OVERLAP', `${name}: unchanged code`)
+    assert.equal(view.canApply, false, `${name}: unchanged apply flag`)
+    assert.equal(view.canRevert, true, `${name}: unchanged revert flag`)
+    assert.equal(view.quality.training, 26, `${name}: pre-split`)
+    assert.equal(view.quality.reserved, 12, `${name}: holdout`)
+    assert.equal(view.quality.overlaps, 4, `${name}: overlaps`)
+    // (4 * 0.86025625 + 4 * 0.00525625) / 8 = 0.43275625 -> 0.432756
+    // (4 * 0.808201    + 4 * 0.010201)    / 8 = 0.409201
+    assert.deepEqual(view.followUp, { n:8, before:0.432756, after:0.409201 }, `${name}: overall total still improves on the same 8 rounds`)
+  }
+  const withoutWeeks = name => { const { followUpWeeks, ...rest } = report[name]; return rest }
+  assert.deepEqual(withoutWeeks('A'), withoutWeeks('B'), 'existing public report stays identical between A and B')
+  assert.deepEqual(withoutWeeks('B'), withoutWeeks('C'), 'existing public report stays identical between B and C')
+  const expected = { A:f1Weeks(), B:f1Weeks(), C:f1Weeks() }
+  expected.A[5] = f1Week(5, { n:8, decisionDays:2, symbols:1, before:0.432756, after:0.409201 })
+  expected.A = { weeks:expected.A, prior:0, weeksWithSamples:1 }
+  expected.B[5] = f1Week(5, { n:4, decisionDays:1, symbols:1, ...F1_LOSS })
+  expected.B[6] = f1Week(6, { n:4, decisionDays:1, symbols:1, ...F1_WIN })
+  expected.B = { weeks:expected.B, prior:0, weeksWithSamples:2 }
+  expected.C[5] = f1Week(5, { n:4, decisionDays:1, symbols:1, ...F1_WIN })
+  expected.C[6] = f1Week(6, { n:4, decisionDays:1, symbols:1, ...F1_LOSS })
+  expected.C = { weeks:expected.C, prior:0, weeksWithSamples:2 }
+  for (const name of ['A','B','C']) assert.deepEqual(report[name].followUpWeeks, expected[name], `${name}: weekly rows, Beijing Mondays, phases and directions`)
+})
+s.test('F1: 3 losses and 1 win sum rounds rather than equal-weight weekly means',()=>{
+  const a = followUpBase()
+  for (let i = 0; i < 3; i++) addRound(a, 31 + i, { at:`2026-11-30T10:0${i}:00` })
+  addRound(a, 34, { at:'2026-12-07T10:03:00', win:true })
+  const view = a.open().inspect()
+  assert.equal(view.samples, 34)
+  assert.equal(view.code, 'HOLDOUT_EXHAUSTED')
+  assert.equal(view.canApply, false)
+  assert.equal(view.canRevert, true)
+  // (3 * 0.86025625 + 0.00525625) / 4 = 0.64650625 -> 0.646506
+  // (3 * 0.808201    + 0.010201)    / 4 = 0.608701
+  assert.deepEqual(view.followUp, { n:4, before:0.646506, after:0.608701 }, 'overall total is computed from the 4 rounds')
+  const weeks = f1Weeks()
+  weeks[5] = f1Week(5, { n:3, decisionDays:1, symbols:1, ...F1_LOSS })
+  weeks[6] = f1Week(6, { n:1, decisionDays:1, symbols:1, ...F1_WIN })
+  assert.deepEqual(view.followUpWeeks, { weeks, prior:0, weeksWithSamples:2 }, 'week with only wins worsens while overall improves')
+})
+s.test('F1: concentrated same-week two days two symbols keep equal predictions flat and overall rounds unequal to weekly means',()=>{
+  const a = followUpBase()
+  // claimed 0.6 is below both caps (0.9275 / 0.899), so both models predict 0.6.
+  addRound(a, 31, { at:'2026-11-30T10:00:00', claimed:0.6 })
+  addRound(a, 32, { at:'2026-11-30T10:01:00', claimed:0.6, win:true })
+  addRound(a, 33, { at:'2026-12-01T10:02:00', claimed:0.6, symbol:'5.HK' })
+  addRound(a, 34, { at:'2026-12-07T10:03:00', claimed:0.6, win:true, symbol:'5.HK' })
+  const view = a.open().inspect()
+  assert.equal(view.samples, 34)
+  assert.equal(view.code, 'HOLDOUT_EXHAUSTED')
+  assert.equal(view.canApply, false)
+  assert.equal(view.canRevert, true)
+  // p = 0.6 for both models: win error 0.16, loss error 0.36.
+  // First week: (0.36 + 0.36 + 0.16) / 3 = 0.293333...; second week: 0.16;
+  // overall from 4 rounds: (0.36 + 0.36 + 0.16 + 0.16) / 4 = 0.26 (not (0.293333 + 0.16) / 2).
+  assert.deepEqual(view.followUp, { n:4, before:0.26, after:0.26 }, 'equal predictions give an exactly flat overall comparison')
+  const weeks = f1Weeks()
+  weeks[5] = f1Week(5, { n:3, decisionDays:2, symbols:2, before:0.293333, after:0.293333 })
+  weeks[6] = f1Week(6, { n:1, decisionDays:1, symbols:1, before:0.16, after:0.16 })
+  assert.deepEqual(view.followUpWeeks, { weeks, prior:0, weeksWithSamples:2 }, 'dedupe days and symbols per week; flat errors reported as equal numbers')
+})
+s.test('F2: decision-week attribution, excluded outcomes, same-day dedupe and order independence',()=>{
+  const build = shuffled => {
+    const a = followUpBase()
+    // Contract boundary is the Sunday-to-Monday midnight in Beijing (UTC+8): 2026-11-29T16:00Z.
+    const steps = [
+      () => addTimedRound(a, 31, { decision:'2026-11-29T11:59:59.999', buyFill:'2026-11-29T12:05:00.000', sellFill:'2026-11-30T09:00:00.000', symbol:'1.HK' }),
+      () => addTimedRound(a, 32, { decision:'2026-11-29T12:00:00.000', buyFill:'2026-11-29T12:05:01.000', sellFill:'2026-11-30T09:01:00.000', symbol:'2.HK' }),
+      () => addTimedRound(a, 33, { decision:'2026-11-29T12:00:00.001', buyFill:'2026-11-29T12:05:02.000', sellFill:'2026-12-02T10:00:00.000', symbol:'3690.HK' }),
+      () => addTimedRound(a, 34, { decision:'2026-12-06T23:59:59.999', buyFill:'2026-12-07T00:00:00.000', sellFill:'2026-12-07T00:00:01.000', symbol:'5.HK' }),
+      () => addTimedRound(a, 35, { decision:'2026-12-07T00:00:00.000', buyFill:'2026-12-07T00:00:02.000', sellFill:'2026-12-07T00:00:03.000', symbol:'700.HK' }),
+      () => addRound(a, 36, { at:'2026-12-10T10:00:00.000', flat:true }),
+      () => addRound(a, 37, { at:'2026-12-10T11:00:00.000', unverified:true }),
+      () => addOpen(a, '2026-12-11T10:00:00.000', '9988.HK'),
+      () => addRound(a, 39, { at:'2026-12-15T10:00:00.000' }),
+      () => addRound(a, 40, { at:'2026-12-15T10:01:00.000' }),
+    ]
+    const order = shuffled ? [4,2,7,8,0,9,6,1,5,3] : steps.map((_, i) => i)
+    for (const i of order) steps[i]()
+    return a
+  }
+  const chrono = build(false).open().inspect()
+  assert.equal(chrono.samples, 37, 'all 30 old rounds plus the seven valid new rounds fill the window; only five of those are follow-up')
+  assert.equal(chrono.excluded, 2, 'flat and unverified rounds are excluded from follow-up')
+  assert.equal(chrono.quality.open, 1, 'the open buy is unfinished, not a closed sample')
+  assert.equal(chrono.older, 0, 'nothing has left the 500 window yet')
+  assert.equal(chrono.quality.reasons.flat, 1)
+  assert.equal(chrono.quality.reasons.unverified, 1)
+  assert.equal(chrono.quality.training, 25)
+  assert.equal(chrono.quality.reserved, 12)
+  assert.equal(chrono.quality.overlaps, 7)
+  assert.equal(chrono.code, 'HOLDOUT_EXHAUSTED')
+  assert.equal(chrono.canApply, false)
+  assert.equal(chrono.canRevert, true)
+  assert.deepEqual(chrono.followUp, { n:5, before:0.860256, after:0.808201 }, 'only the five after-change valid rounds count')
+  const expected = f1Weeks()
+  expected[4] = f1Week(4, { ...F1_LOSS_CELL })
+  expected[5] = f1Week(5, { ...F1_LOSS_CELL })
+  expected[6] = f1Week(6, { ...F1_LOSS_CELL })
+  expected[7] = f1Week(7, { n:2, decisionDays:1, symbols:1, ...F1_LOSS })
+  assert.deepEqual(chrono.followUpWeeks, { weeks:expected, prior:0, weeksWithSamples:4 }, 'decision-time weeks: Sunday night sells still belong to the decision week; Dec 15 rounds dedupe to one day and one symbol')
+  const shuffled = build(true).open().inspect()
+  assert.deepEqual(shuffled, chrono, 'adding the same rounds in shuffled order changes nothing in the public report')
+})
+s.test('F3a: change on a Monday boundary, then a frozen ledger ages out after nine weeks',()=>{
+  const a = followUpBase({ change:'2026-11-30T00:00:00.000', read:'2026-12-03T15:00:00.000' })
+  addRound(a, 31, { at:'2026-11-30T10:00:00.000' })
+  const view1 = a.open().inspect()
+  assert.equal(view1.samples, 31)
+  assert.equal(view1.older, 0)
+  assert.equal(view1.excluded, 0)
+  assert.equal(view1.quality.training, 21)
+  assert.equal(view1.quality.reserved, 10)
+  assert.equal(view1.quality.overlaps, 9)
+  assert.equal(view1.code, 'HOLDOUT_EXHAUSTED')
+  assert.equal(view1.canApply, false)
+  assert.equal(view1.canRevert, true)
+  assert.deepEqual(view1.followUp, { n:1, before:0.860256, after:0.808201 })
+  const mondays = ['2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30']
+  const phases = ['before','before','before','before','before','before','before','change']
+  const expected1 = f3Weeks(mondays, phases, { 7:{ ...F1_LOSS_CELL } })
+  assert.deepEqual(view1.followUpWeeks, { weeks:expected1, prior:0, weeksWithSamples:1 }, 'the change week is the current week and only its first Monday is the change phase')
+  a.env.time += 3600000
+  assert.deepEqual(a.open().inspect(), view1, 'reading again later in the same week changes nothing')
+  a.env.time = bj('2027-01-25T10:00:00.000')
+  const view2 = a.open().inspect()
+  assert.deepEqual(a.inspect(), view2, 'repeated read at the ninth week is stable')
+  assert.equal(view2.samples, 31)
+  assert.equal(view2.older, 0)
+  assert.deepEqual(view2.followUp, { n:1, before:0.860256, after:0.808201 }, 'overall follow-up still covers the original decision week')
+  const nextMondays = ['2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18','2027-01-25']
+  const expected2 = f3Weeks(nextMondays, Array(8).fill('after'))
+  assert.deepEqual(view2.followUpWeeks, { weeks:expected2, prior:1, weeksWithSamples:0 }, 'stored samples never expire, but the change week has slid out of the eight displayed weeks and is counted as prior')
+  const { followUpWeeks: w1, ...rest1 } = view1
+  const { followUpWeeks: w2, ...rest2 } = view2
+  assert.deepEqual(rest2, rest1, 'only the weekly window changed; every other field is identical')
+})
+s.test('F3b: earliest-week boundaries use the Beijing decision instant and the change week can slide out',()=>{
+  const a = followUpBase({ change:'2026-10-25T12:00:00.000', read:'2026-12-17T15:00:00.000' })
+  addTimedRound(a, 31, { decision:'2026-10-25T23:59:59.999', buyFill:'2026-10-26T00:00:00.500', sellFill:'2026-10-26T00:00:01.500', symbol:'1.HK' })
+  addTimedRound(a, 32, { decision:'2026-10-26T00:00:00.000', buyFill:'2026-10-26T00:00:02.000', sellFill:'2026-10-26T00:00:03.000', symbol:'2.HK' })
+  addTimedRound(a, 34, { decision:'2026-12-13T23:59:59.999', buyFill:'2026-12-14T00:00:00.500', sellFill:'2026-12-14T00:00:01.500', symbol:'5.HK' })
+  addTimedRound(a, 33, { decision:'2026-12-14T00:00:00.000', buyFill:'2026-12-14T00:00:02.000', sellFill:'2026-12-14T00:00:03.000', symbol:'3690.HK' })
+  const view = a.open().inspect()
+  assert.equal(view.samples, 34)
+  assert.equal(view.code, 'HOLDOUT_EXHAUSTED')
+  assert.equal(view.canApply, false)
+  assert.equal(view.canRevert, true)
+  assert.deepEqual(view.followUp, { n:4, before:0.860256, after:0.808201 })
+  const cells = { 0:{ ...F1_LOSS_CELL }, 6:{ ...F1_LOSS_CELL }, 7:{ ...F1_LOSS_CELL } }
+  const expected = f3Weeks(F1_MONDAYS, Array(8).fill('after'), cells)
+  assert.deepEqual(view.followUpWeeks, { weeks:expected, prior:1, weeksWithSamples:3 }, 'a decision one millisecond before the window is prior even though it filled inside; a Sunday-night decision stays in its week; Monday midnight opens the current week')
+  assert.equal(view.followUpWeeks.weeks.reduce((sum, week) => sum + week.n, 0) + view.followUpWeeks.prior, view.followUp.n, 'displayed weeks plus prior cover the whole follow-up cohort')
+  assert.equal(view.followUpWeeks.weeks.filter(week => week.current).length, 1)
+})
+s.test('F3c: 501 new rounds fill a 500-sample window with 499 in one week and one prior',()=>{
+  const a = followUpBase({ change:'2026-10-20T12:00:00.000', read:'2026-12-17T15:00:00.000' })
+  // E1 and E2 were both decided before the retained window; E2 fills only after it opens,
+  // so prior attribution follows the decision, not the fill or the close.
+  addTimedRound(a, 31, { decision:'2026-10-24T10:00:00.000', buyFill:'2026-10-24T10:00:00.500', sellFill:'2026-10-24T10:00:01.500' })
+  addTimedRound(a, 32, { decision:'2026-10-25T10:00:00.000', buyFill:'2026-10-26T00:00:00.500', sellFill:'2026-10-26T00:00:01.500' })
+  const start = bj('2026-10-26T10:00:00.000')
+  for (let i = 0; i < 499; i++) addPair(a.paper, 33 + i, start + i * 60000)
+  const view = a.open().inspect()
+  assert.equal(view.samples, 500, 'window holds at most 500 valid rounds')
+  assert.equal(view.older, 31, '31 earliest closed rounds fell out of the window (30 old + E1)')
+  assert.equal(view.excluded, 0)
+  assert.equal(view.quality.open, 0)
+  assert.deepEqual(view.followUp, { n:500, before:0.860256, after:0.808201 })
+  assert.equal(view.quality.training, 350)
+  assert.equal(view.quality.reserved, 150)
+  assert.equal(view.quality.overlaps, 0)
+  assert.equal(view.code, 'READY')
+  assert.equal(view.canApply, true)
+  assert.equal(view.canRevert, true)
+  assert.deepEqual(view.validation, { n:150, before:0.808201, after:0.75777 }, 'holdout is the newest 150 unconsumed rounds; against the current span 0.42 (error 0.808201) candidate span 0.39 gives cap 0.8705 and error 0.75777025')
+  assert.deepEqual(view.candidate, { span:0.39, second:0.6, third:0.4 })
+  assert.deepEqual(view.parameters, { span:0.42, second:0.6, third:0.4 })
+  const expected = f3Weeks(F1_MONDAYS, Array(8).fill('after'), { 0:{ n:499, decisionDays:1, symbols:1, ...F1_LOSS } })
+  assert.deepEqual(view.followUpWeeks, { weeks:expected, prior:1, weeksWithSamples:1 }, 'the earliest displayed week holds 499 rounds on one day and one symbol; only E2 is prior; E1 left the retained 500')
+})
+// F4: follow-up survives a full human lifecycle. A decision before the change
+// never enters the cohort even if it filled after it; a decision after a
+// rollback starts a fresh baseline, and the same kind of loss reverses the
+// error direction because the restored model is less confident than the old one.
+const F4_MONDAYS = ['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23']
+const F4_PHASES = ['before','before','before','before','before','before','before','change']
+s.test('F4: preview, apply, read, rollback, reopen and a new same-kind loss reverse the follow-up direction',()=>{
+  const a = setup()
+  a.env.time = bj('2026-11-29T12:00:00.000')
+  const zero = a.inspect(true)
+  assert.equal(zero.generation,0)
+  assert.equal(zero.canApply,true)
+  assert.equal(zero.canRevert,false)
+  assert.equal(zero.samples,30)
+  assert.equal('followUp' in zero,false,'generation zero has no changed model to follow up')
+  assert.equal('followUpWeeks' in zero,false,'generation zero has no follow-up weeks')
+  assert.equal(a.commit(accept(zero)).generation,1)
+
+  const afterApply = a.open().inspect()
+  assert.equal(afterApply.generation,1)
+  assert.deepEqual(afterApply.parameters,{ span:0.42, second:0.6, third:0.4 })
+  assert.equal(afterApply.canRevert,true)
+  assert.equal(afterApply.followUp.n,0)
+  assert.equal(afterApply.followUp.before,null,'no post-change result can score the previous model yet')
+  assert.equal(afterApply.followUp.after,null)
+  assert.deepEqual(afterApply.followUpWeeks, {
+    weeks:f3Weeks(F4_MONDAYS,F4_PHASES),
+    prior:0, weeksWithSamples:0,
+  }, 'an applied trial with no later decision still displays the change week, empty and with null errors')
+
+  // A decision before the change is excluded even though it filled after it.
+  addTimedRound(a,31,{ decision:'2026-11-29T11:00:00.000', buyFill:'2026-11-29T13:00:00.000', sellFill:'2026-11-29T13:00:01.000' })
+  a.env.time = bj('2026-11-29T13:05:00.000')
+  const onlyEarlier = a.open().inspect()
+  assert.equal(onlyEarlier.samples,31,'the earlier decision is a valid sample')
+  assert.deepEqual(onlyEarlier.followUp,{ n:0, before:null, after:null },'but an earlier decision is not a follow-up result')
+  assert.deepEqual(onlyEarlier.followUpWeeks, { weeks:f3Weeks(F4_MONDAYS,F4_PHASES), prior:0, weeksWithSamples:0 })
+  assert.equal(onlyEarlier.canRevert,true)
+
+  // First real follow-up: one loss after the change improves the score.
+  addTimedRound(a,32,{ decision:'2026-11-29T13:10:00.000', buyFill:'2026-11-29T13:10:01.000', sellFill:'2026-11-29T13:10:02.000' })
+  a.env.time = bj('2026-11-29T14:00:00.000')
+  const beforeRollback = a.open().inspect()
+  assert.equal(beforeRollback.generation,1)
+  assert.equal(beforeRollback.samples,32)
+  assert.deepEqual(beforeRollback.followUp,{ n:1, before:0.860256, after:0.808201 },'only the post-change decision is scored')
+  assert.deepEqual(beforeRollback.followUpWeeks, {
+    weeks:f3Weeks(F4_MONDAYS,F4_PHASES,{ 7:{ ...F1_LOSS_CELL } }),
+    prior:0, weeksWithSamples:1,
+  },'the loss falls into the displayed change week, a Sunday-night decision in its own week')
+
+  // Human rollback: the baseline moves to the approval instant.
+  a.env.time = bj('2026-11-29T14:05:00.000')
+  const rollbackView = a.inspect(true)
+  assert.equal(rollbackView.canRevert,true)
+  assert.equal(a.commit(rollback(rollbackView)).generation,2)
+
+  // Reopen after rollback: the pre-rollback loss is not carried into the new baseline.
+  a.env.time = bj('2026-11-29T14:10:00.000')
+  const reopened = a.open().inspect(true)
+  assert.equal(reopened.generation,2)
+  assert.deepEqual(reopened.parameters,{ span:0.45, second:0.6, third:0.4 })
+  assert.equal(reopened.canRevert,false)
+  assert.deepEqual(reopened.followUp,{ n:0, before:null, after:null },'a result decided before the rollback is not follow-up for the restored model')
+  assert.deepEqual(reopened.followUpWeeks, {
+    weeks:f3Weeks(F4_MONDAYS,F4_PHASES),
+    prior:0, weeksWithSamples:0,
+  },'no pre-rollback sample is counted in any week')
+  assert.equal(reopened.samples,32,'the ledger still holds the earlier closed rounds')
+
+  // A fresh loss after the rollback: the restored span 0.45 predicts a higher
+  // loss probability (0.9275) than span 0.42 (0.899), so its squared error grows.
+  addRound(a,33,{ at:'2026-11-29T14:15:00.000' })
+  a.env.time = bj('2026-11-29T15:00:00.000')
+  const afterNewLoss = a.open().inspect()
+  assert.equal(afterNewLoss.generation,2)
+  assert.equal(afterNewLoss.samples,33)
+  assert.deepEqual(afterNewLoss.parameters,{ span:0.45, second:0.6, third:0.4 })
+  assert.equal(afterNewLoss.canRevert,false)
+  assert.deepEqual(afterNewLoss.followUp,{ n:1, before:0.808201, after:0.860256 },'the post-rollback loss is worse under the restored model: direction reverses')
+  assert.deepEqual(afterNewLoss.followUpWeeks, {
+    weeks:f3Weeks(F4_MONDAYS,F4_PHASES,{ 7:{ n:1, decisionDays:1, symbols:1, before:0.808201, after:0.860256 } }),
+    prior:0, weeksWithSamples:1,
+  },'only the new post-rollback loss is displayed, in the change week, with reversed direction')
+  assert.equal('token' in afterNewLoss,false,'ordinary reads never return a confirmation token')
+})
+s.test('F4: unreplayable ledgers omit weekly fields and unreadable trial storage fails closed',()=>{
+  const a = followUpBase()
+  addRound(a,31,{ at:'2026-11-30T10:00:00.000' })
+  const good = a.open().inspect()
+  assert.equal(good.samples,31)
+  assert.equal(good.followUpWeeks.weeksWithSamples,1,'fixture: weekly fields are present before damage')
+  a.paper.state.cash.HKD += 1
+  const broken = a.open().inspect()
+  assert.equal(broken.code,'LEDGER')
+  assert.equal(broken.canApply,false)
+  assert.equal(broken.canRevert,true,'rollback eligibility does not depend on a readable evaluation; a future approved revert still binds the frozen filled inputs')
+  assert.equal(broken.token,undefined)
+  assert.equal(broken.generation,1,'the stored generation is still reported')
+  assert.equal(broken.samples,null)
+  assert.equal(broken.excluded,null)
+  assert.equal(broken.older,null)
+  for (const key of ['quality','validation','followUp','followUpWeeks']) assert.equal(key in broken,false,`${key} must be absent when the ledger cannot be replayed`)
+
+  // Storage that cannot be authenticated also voids a previously issued confirmation.
+  const b = followUpBase()
+  addRound(b,31,{ at:'2026-11-30T10:00:00.000' })
+  const preview = b.inspect(true)
+  assert.equal(preview.generation,1)
+  assert.equal(preview.followUp.n,1)
+  assert.ok(preview.token,'fixture: a revert can be approved after a later loss')
+  const vote = rollback(preview)
+  const saved = dbBytes(b)
+  assert.ok(saved?.length > 0)
+  writeFileSync(b.file,'broken storage')
+  assert.throws(()=>b.inspect(),{ code:'TRIAL_STORAGE' })
+  assert.equal(readFileSync(b.file,'utf8'),'broken storage','a failed read never repairs or replaces storage')
+  writeFileSync(b.file,saved)
+  assert.throws(()=>b.commit(vote),{ code:'TRIAL_CONFIRM' },'restoring readable storage does not revive the old revert confirmation')
+  const reopened = b.open()
+  assert.deepEqual(dbBytes(b),saved,'the rejected confirmation changed nothing')
+  assert.throws(()=>reopened.commit(vote),{ code:'TRIAL_CONFIRM' },'a reopened instance cannot revive it either')
+  const restored = reopened.inspect()
+  assert.equal(restored.generation,1)
+  assert.equal(restored.canRevert,true,'a fresh preview is still possible after recovery')
+  assert.deepEqual(restored.followUp,{ n:1, before:0.860256, after:0.808201 },'the original trial remain intact after recovery')
+  assert.equal(restored.followUpWeeks.weeksWithSamples,1)
+})
 await s.run()
