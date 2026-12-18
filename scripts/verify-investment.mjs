@@ -20,7 +20,7 @@ const checks = {
   A07:['unit/team-diagnosis','unit/observe','blackbox/timed-research'],
   B01:['unit/simulation-watch','unit/watch-history','unit/check-paper-watch','blackbox/simulator-observe'],
   B02:['unit/paper-period-report','unit/paper-fill-days','unit/paper','unit/fill-model','unit/reconcile-paper-week'],
-  B03:['unit/team-runtime'],
+  B03:['unit/team-runtime','blackbox/paper-team-continuity'],
   C01:['unit/paper-evaluation','unit/paper-cycle-fees','unit/tool-performance','unit/performance-report'],
   C02:['unit/paper-team-attribution','unit/team-learning','blackbox/team-paper-operator'],
   C03:['unit/forecast-review','unit/outlook-report','unit/tool-outlook','unit/outlook','unit/confidence-eval','blackbox/forecast-review'],

@@ -187,3 +187,115 @@ test('worker output is bounded before parsing and cannot contain trading fields'
   for (const run of runs) assert.equal(run.outcome.code, 'RESEARCH_DRAFT_INVALID')
   assert.deepEqual(f.pending(), [])
 })
+
+async function terminalOutcome(run, timeoutMs = 1_000) {
+  const until = Date.now() + timeoutMs
+  while (!run.outcome) {
+    if (Date.now() > until) assert.fail('timed research did not reach a terminal outcome')
+    await delay(2)
+  }
+  return run.outcome
+}
+
+test('five slots share one task: explicit decisions and terminal denials stay distinct', async t => {
+  const f = fixture(t)
+  let calls = 0
+  const wake = () => { f.timers.at(-1).wake() }
+  const expectFeedback = expected => assert.deepEqual(f.drafts.list(pipeline, mode).feedback, {
+    total: 0, more: false, noTrade: 0, insufficientData: 0, unclassified: 0,
+    failed: 0, stopped: 0, timeout: 0, awaiting: 0, unknown: 0, ...expected,
+  })
+
+  const first = f.armable((input, decide) => { calls++; decide('no-trade'); return output }, { slotMs: 1_100 })
+  assert(first.arm())
+  f.advance(100)
+  wake()
+  assert.equal((await terminalOutcome(first)).status, 'pending')
+  assert.equal(calls, 1)
+  expectFeedback({ total: 1, noTrade: 1 })
+
+  const failed = f.armable(() => { calls++; throw new Error('expected worker failure') }, { slotMs: 2_200 })
+  assert(failed.arm())
+  f.advance(1_100)
+  wake()
+  const failedOutcome = await terminalOutcome(failed)
+  assert.equal(failedOutcome.status, 'denied')
+  assert.equal(failedOutcome.code, 'RESEARCH_FAILED')
+  assert.equal(calls, 2)
+  expectFeedback({ total: 2, noTrade: 1, failed: 1 })
+
+  const missed = f.armable(() => { calls++; return output }, { slotMs: 3_300 })
+  assert(missed.arm())
+  f.advance(1_301)
+  wake()
+  assert.equal(missed.state, 'stale')
+  assert.equal(missed.outcome, null)
+  assert.equal(calls, 2)
+  expectFeedback({ total: 2, noTrade: 1, failed: 1 })
+
+  const timedOut = f.armable(() => { calls++; return new Promise(() => {}) }, { slotMs: 4_400, runBudgetMs: 15 })
+  assert(timedOut.arm())
+  f.advance(899)
+  wake()
+  const timeoutOutcome = await terminalOutcome(timedOut)
+  assert.equal(timeoutOutcome.status, 'denied')
+  assert.equal(timeoutOutcome.code, 'RESEARCH_DEADLINE')
+  assert.equal(calls, 3)
+  expectFeedback({ total: 3, noTrade: 1, failed: 1, timeout: 1 })
+
+  const last = f.armable((input, decide) => { calls++; decide('insufficient-data'); return output }, { slotMs: 5_500 })
+  assert(last.arm())
+  f.advance(1_100)
+  wake()
+  assert.equal((await terminalOutcome(last)).status, 'pending')
+  assert.equal(calls, 4)
+  expectFeedback({ total: 4, noTrade: 1, insufficientData: 1, failed: 1, timeout: 1 })
+
+  const claimDb = new DatabaseSync(f.dbPath, { readOnly: true })
+  let claims
+  try { claims = claimDb.prepare('SELECT task_id, slot_ms FROM one_shot_claim ORDER BY slot_ms').all().map(row => ({ ...row })) }
+  finally { claimDb.close() }
+  assert.deepEqual(claims, [1_100, 2_200, 4_400, 5_500].map(slot_ms => ({ task_id: 'test-slot', slot_ms })))
+  assert.equal(f.grants(), 4)
+  assert.deepEqual(f.pending(), [
+    { runId: first.outcome.runId, ...dto },
+    { runId: last.outcome.runId, ...dto },
+  ])
+})
+
+test('late claims accept exactly 200 ms and reject 201 ms without a record', async t => {
+  const accepted = fixture(t)
+  let acceptedCalls = 0
+  const acceptedRun = accepted.armable((input, decide) => { acceptedCalls++; decide('no-trade'); return output })
+  assert(acceptedRun.arm())
+  accepted.advance(300)
+  accepted.timers[0].wake()
+  assert.equal((await terminalOutcome(acceptedRun)).status, 'pending')
+  assert.equal(acceptedCalls, 1)
+  const claimDb = new DatabaseSync(accepted.dbPath, { readOnly: true })
+  let claims
+  try { claims = claimDb.prepare('SELECT task_id, slot_ms, claimed_at_ms FROM one_shot_claim').all().map(row => ({ ...row })) }
+  finally { claimDb.close() }
+  assert.deepEqual(claims, [{ task_id: 'test-slot', slot_ms: 1_100, claimed_at_ms: 1_300 }])
+  assert.equal(accepted.grants(), 1)
+  const before = accepted.drafts.list(pipeline, mode).feedback
+  assert.deepEqual(before, {
+    total: 1, more: false, noTrade: 1, insufficientData: 0, unclassified: 0,
+    failed: 0, stopped: 0, timeout: 0, awaiting: 0, unknown: 0,
+  })
+
+  let rejectedCalls = 0
+  const rejectedRun = accepted.armable(() => { rejectedCalls++; return output }, { slotMs: 2_200 })
+  assert(rejectedRun.arm())
+  accepted.advance(1_101)
+  accepted.timers[1].wake()
+  assert.equal(rejectedRun.state, 'stale')
+  assert.equal(rejectedRun.outcome, null)
+  assert.equal(rejectedCalls, 0)
+  assert.equal(accepted.grants(), 1)
+  assert.deepEqual(accepted.pending(), [{ runId: acceptedRun.outcome.runId, ...dto }])
+  assert.deepEqual(accepted.drafts.list(pipeline, mode).feedback, before)
+  const afterDb = new DatabaseSync(accepted.dbPath, { readOnly: true })
+  try { assert.deepEqual(afterDb.prepare('SELECT task_id, slot_ms FROM one_shot_claim ORDER BY slot_ms').all().map(row => ({ ...row })), [{ task_id: 'test-slot', slot_ms: 1_100 }]) }
+  finally { afterDb.close() }
+})
