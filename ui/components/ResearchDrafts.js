@@ -1,5 +1,5 @@
 // Operator review of bounded research data, separate from the trading lifecycle.
-define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
+define('components/ResearchDrafts', ['core/locale','core/researchFeedback'], ({ t }, { researchFeedbackView }) => {
   // Render only a scoped, manually fetched snapshot. Never echo worker errors.
   function scheduleMessage({ state, code }) {
     if (state === 'denied') {
@@ -47,35 +47,60 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
       schedule === undefined ? t('panel.research.absent', '当前模式和管线没有可显示的计划。') : scheduleMessage(valid ? schedule : {}))
   }
 
-  function ResearchFeedback({ data }) {
+  function ResearchFeedback({ data, weeks }) {
     if (data === undefined || data === null) return h('p', { className: 'lbt-muted', role: 'status' },
       data === null ? t('panel.research.historyEmpty', '当前模拟模式、计划和规则版本下暂无获授权的研究记录。') : t('panel.research.historyMissing', '本次未返回研究复盘，请检查插件版本。'))
+    const view = researchFeedbackView(data, weeks)
+    if (view.state === 'invalid' || !view.summary) return h('p', { className: 'lbt-muted' }, t('panel.research.historyInvalid', '研究复盘数据不完整，请重新读取。'))
+    const summary = view.summary
+    const label = {
+      noTrade: t('panel.research.noTrade','建议不交易'),
+      insufficientData: t('panel.research.insufficientData','资料不足'),
+      unclassified: t('panel.research.unclassified','草稿未记录判断'),
+      failed: t('panel.research.failed','研究失败'),
+      timeout: t('panel.research.timeoutCount','已超时'),
+      stopped: t('panel.research.stoppedCount','已停止'),
+      unknown: t('panel.research.unresolved','结果未确认'),
+      awaiting: t('panel.research.awaiting','等待结果'),
+    }
     const votes = [
-      ['noTrade', t('panel.research.noTrade', '建议不交易')],
-      ['insufficientData', t('panel.research.insufficientData', '资料不足')],
-      ['unclassified', t('panel.research.unclassified', '草稿未记录判断')],
+      ['noTrade', label.noTrade],
+      ['insufficientData', label.insufficientData],
+      ['unclassified', label.unclassified],
     ]
     const runs = [
-      ['failed', t('panel.research.failed', '研究失败')],
-      ['timeout', t('panel.research.timeoutCount', '已超时')],
-      ['stopped', t('panel.research.stoppedCount', '已停止')],
-      ['unknown', t('panel.research.unresolved', '结果未确认')],
-      ['awaiting', t('panel.research.awaiting', '等待结果')],
+      ['failed', label.failed],
+      ['timeout', label.timeout],
+      ['stopped', label.stopped],
+      ['unknown', label.unknown],
+      ['awaiting', label.awaiting],
     ]
-    const rows = [...votes, ...runs]
-    const valid = rows.every(([key]) => Number.isSafeInteger(data?.[key]) && data[key] >= 0) &&
-      data.total > 0 && data.total <= 100 && rows.reduce((n, [key]) => n + data[key], 0) === data.total &&
-      typeof data.more === 'boolean' && (!data.more || data.total === 100)
-    if (!valid) return h('p', { className: 'lbt-muted' }, t('panel.research.historyInvalid', '研究复盘数据不完整，请重新读取。'))
-    const counts = group => group.filter(([key]) => data[key] > 0).map(([key, title]) => title + ' ' + data[key]).join(' · ')
+    const counts = group => group.filter(([key]) => summary[key] > 0).map(([key, title]) => title + ' ' + summary[key]).join(' · ')
     const decisions = counts(votes), statuses = counts(runs)
+    const itemText = items => items.map(item => label[item.key] + ' ' + item.count).join(' · ')
+    const weekDetails = view.state === 'ready' ? h('details', { className: 'lbt-pilot-details' },
+      h('summary', null, t('panel.research.weeksTitle','按周查看研究结果（北京时间）')),
+      h('p', null, t('panel.research.weeksScope','按记录时的北京时间归周（周一 00:00 至下周一 00:00）。仅统计当前模式、计划和规则版本下已获授权的轮次；空白不代表没有研究，也不衡量收益或判断对错。')),
+      view.weeks.allEmpty
+        ? h('p', null, t('panel.research.weeksPendingOnly','本批暂无可归入各周的反馈：目前只有等待结果或结果未确认的轮次。'))
+        : h('div', null,
+          h('ul', { className: 'lbt-collab-roles lbt-research-drafts' }, ...view.weeks.rows.map(row =>
+            h('li', { key: row.monday },
+              h('time', { dateTime: row.monday }, row.monday), ' · ',
+              row.current ? h('strong', null, t('panel.research.weekCurrent','本周（尚未结束）')) : t('panel.research.weekPast','往期（周一至周日）'), ' · ',
+              row.items.length ? itemText(row.items) : t('panel.research.weekEmpty','本批暂无可归入这周的反馈。')))),
+          view.weeks.prior.total > 0 ? h('p', null, t('panel.research.weekEarlier','较早记录（八周之前）'), ' · ', itemText(view.weeks.prior.items)) : null,
+          view.weeks.undated.total > 0 ? h('p', null, t('panel.research.weekUndated','记录时间待核实（未计入各周）'), ' · ', itemText(view.weeks.undated.items)) : null)) : null
     return h('div', { 'aria-live': 'polite' },
-      h('p', null, h('strong', null, t('panel.research.history', '研究复盘')), ' · ', data.total, t('panel.research.historyUnit', ' 轮')),
+      h('p', null, h('strong', null, t('panel.research.history', '研究复盘')), ' · ', summary.total, t('panel.research.historyUnit', ' 轮')),
       decisions ? h('p', null, t('panel.research.historyVotes', 'Agent 判断'), ' · ', decisions) : null,
       statuses ? h('p', null, t('panel.research.historyRuns', '任务状态'), ' · ', statuses) : null,
-      data.failed ? h('p', { className: 'lbt-muted' }, t('panel.research.historyNote', '任务失败不代表建议不交易。')) : null,
-      data.unknown ? h('p', { className: 'lbt-banner', role: 'status' }, t('panel.research.checkHistory', '请重新读取核对未确认结果，不要重复触发任务。')) : null,
-      h('p', { className: 'lbt-muted' }, data.more ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
+      summary.failed ? h('p', { className: 'lbt-muted' }, t('panel.research.historyNote', '任务失败不代表建议不交易。')) : null,
+      summary.unknown ? h('p', { className: 'lbt-banner' }, t('panel.research.checkHistory', '请重新读取核对未确认结果，不要重复触发任务。')) : null,
+      view.state === 'weeksInvalid' ? h('p', { className: 'lbt-banner lbt-warn' }, t('panel.research.weeksInvalid','周明细数据异常，已隐藏周数字，请重新读取核对。')) : null,
+      view.state === 'ready' && summary.more ? h('p', { className: 'lbt-muted' }, t('panel.research.weekPartial','本批只统计截止时间最近的 100 轮，不代表覆盖全部八周。')) : null,
+      weekDetails,
+      h('p', { className: 'lbt-muted' }, summary.more && view.state !== 'ready' ? t('panel.research.last100', '仅列出截止时间最近的 100 轮。') + ' ' : '', t('panel.research.historyScope', '仅统计当前模拟模式、计划和规则版本下已获研究授权的轮次。已阅或忽略不会改变判断；不计入胜率、收益或模型训练。')))
   }
 
   function ResearchDrafts({ pipeline, planName, mode, disabled, onAction, receipt }) {
@@ -153,7 +178,7 @@ define('components/ResearchDrafts', ['core/locale'], ({ t }) => {
         : !notice && !busy ? h('p', { className: 'lbt-muted' }, t('panel.research.hintHistory', '查看一次性计划、研究结果和待审草稿。只读取记录，不会启动任务。')) : null,
       canStop ? h('div',{className:'lbt-pilot-actions'},h('p',{className:'lbt-muted'},boundary),
         h('button',{type:'button',className:'lbt-btn lbt-btn-danger-ghost',disabled:disabled || !!busy,onClick:stopSlot},stopLabel)) : null,
-      listing ? h(ResearchFeedback, { data: listing.feedback }) : null,
+      listing ? h(ResearchFeedback, { data: listing.feedback, weeks: listing.feedbackWeeks }) : null,
       notice ? h('p', { className: notice.error ? 'lbt-banner lbt-error' : 'lbt-operator-receipt', role: notice.error ? 'alert' : 'status' }, notice.text) : null,
       listing && !listing.drafts.length && !listing.more ? h('p', { className: 'lbt-muted', role: 'status' }, '当前没有待审研究草稿。') : null,
       listing?.more ? h('p', { className: 'lbt-muted', role: 'status' }, '本次最多显示 50 条。处理后可重新读取剩余草稿。') : null,
