@@ -2,7 +2,10 @@ using System;
 using System.Collections;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using Direction = Longbridge.IsolatedResearch.ResearchWindowsWire.Direction;
 using Frame = Longbridge.IsolatedResearch.ResearchWindowsWire.Frame;
 using Gate = Longbridge.IsolatedResearch.ResearchWindowsWire.Gate;
@@ -20,21 +23,57 @@ namespace Longbridge.IsolatedResearch
     {
         const int ErrorBudget = 32 * 1024;
         const int StopBudgetMs = 2000;
+        const uint DuplicateSameAccess = 0x00000002;
         static InvalidOperationException Failed() { return new InvalidOperationException("RESEARCH_WINDOWS_SUPERVISOR"); }
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        static extern bool DuplicateHandle(IntPtr sourceProcess, SafeFileHandle source, IntPtr targetProcess,
+            out SafeFileHandle target, uint desiredAccess, bool inherit, uint options);
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        static extern IntPtr GetCurrentProcess();
 
         // cleanup is trusted and must succeed after normal, verified tree exit
         // before a receipt may be written. Failed-run filesystem recovery is
         // the caller's responsibility, not a signal to relaunch the same run.
+        // desktopPin/asarPin are read-only, replace-refusing handles the entry
+        // point opened on the actual Desktop executable and resources/app.asar.
+        // Their locked bytes are hashed inside the timed window and the Host's
+        // first Challenge must carry those exact file digests. The Broker's
+        // Proof echoes the Challenge nonce (plus an identity digest the Host
+        // verifies) before any Boot is forwarded. There is no bare Boot.
         public static bool Relay(Stream hostInput, Stream hostOutput, string executable, string[] arguments,
-            string cwd, IDictionary environment, int timeoutMs, Action cleanup)
+            string cwd, IDictionary environment, int timeoutMs, Action cleanup,
+            SafeFileHandle desktopPin, SafeFileHandle asarPin)
         {
             if (hostInput == null || !hostInput.CanRead || hostOutput == null || !hostOutput.CanWrite ||
-                Object.ReferenceEquals(hostInput, hostOutput) || timeoutMs < 1 || timeoutMs > 60000 || cleanup == null) return false;
+                Object.ReferenceEquals(hostInput, hostOutput) || timeoutMs < 1 || timeoutMs > 60000 || cleanup == null ||
+                desktopPin == null || desktopPin.IsInvalid || asarPin == null || asarPin.IsInvalid) return false;
             var watch = Stopwatch.StartNew();
             var gate = new Gate(false);
             var failure = new Failure();
             try
             {
+                // Pre-hash the pinned identity inside the supervisor's deadline.
+                byte[] desktopDigest, asarDigest;
+                using (var sha = SHA256.Create())
+                {
+                    desktopDigest = HashPin(sha, desktopPin);
+                    asarDigest = HashPin(sha, asarPin);
+                }
+                var hostReader = new Reader(Direction.HostInput, hostInput);
+                Frame challenge = null;
+                var nonce = new byte[32];
+                var handshake = new Pump(failure, delegate {
+                    var frame = hostReader.Read();
+                    if (frame == null || frame.Type != Kind.Challenge) throw Failed();
+                    gate.Accept(Direction.HostInput, Kind.Challenge, frame.Body.Length);
+                    if (!Match(frame.Body, 32, desktopDigest) || !Match(frame.Body, 64, asarDigest)) throw Failed();
+                    Buffer.BlockCopy(frame.Body, 0, nonce, 0, 32); // Copy the nonce before the body is cleared.
+                    challenge = frame; // Retain the body to forward to the Broker.
+                });
+                handshake.Start();
+                Wait(watch, timeoutMs, failure, new[] { handshake });
+                if (challenge == null) throw Failed();
                 using (var job = new ResearchWindowsJob())
                 {
                     bool exited = false;
@@ -42,9 +81,12 @@ namespace Longbridge.IsolatedResearch
                     try
                     {
                         child = job.StartPiped(executable, arguments, cwd, environment);
+                        // The Broker must see the same Challenge the Host sent.
+                        ResearchWindowsWire.Write(Direction.HostInput, child.Input, challenge);
+                        Array.Clear(challenge.Body, 0, challenge.Body.Length);
                         var pumps = new[] {
-                            new Pump(failure, delegate { Requests(gate, hostInput, child.Input); }),
-                            new Pump(failure, delegate { Responses(gate, child.Output, hostOutput); }),
+                            new Pump(failure, delegate { Requests(gate, hostReader, child.Input); }),
+                            new Pump(failure, delegate { Responses(gate, child.Output, hostOutput, nonce); }),
                             new Pump(failure, delegate { DiscardErrors(child.Error); }),
                         };
                         foreach (var pump in pumps) pump.Start();
@@ -71,14 +113,34 @@ namespace Longbridge.IsolatedResearch
                 });
                 receipt.Start();
                 Wait(watch, timeoutMs, failure, new[] { receipt });
+                Array.Clear(nonce, 0, nonce.Length);
                 return true;
             }
             catch (Exception) { return false; }
         }
 
-        static void Requests(Gate gate, Stream host, Stream broker)
+        // Hash the locked bytes through a duplicate handle so the entry point's
+        // pin stays open (and replace-refusing) for the whole run.
+        static byte[] HashPin(SHA256 sha, SafeFileHandle pin)
         {
-            var reader = new Reader(Direction.HostInput, host);
+            SafeFileHandle duplicate;
+            if (!DuplicateHandle(GetCurrentProcess(), pin, GetCurrentProcess(), out duplicate, 0, false, DuplicateSameAccess)) throw Failed();
+            using (var stream = new FileStream(duplicate, FileAccess.Read))
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+                return sha.ComputeHash(stream);
+            }
+        }
+
+        static bool Match(byte[] body, int offset, byte[] digest)
+        {
+            if (body == null || body.Length < offset + digest.Length) return false;
+            for (int i = 0; i < digest.Length; i++) if (body[offset + i] != digest[i]) return false;
+            return true;
+        }
+
+        static void Requests(Gate gate, Reader reader, Stream broker)
+        {
             Frame frame;
             bool finished = false;
             while ((frame = reader.Read()) != null)
@@ -96,7 +158,7 @@ namespace Longbridge.IsolatedResearch
             broker.Dispose(); // Only actual Host EOF after Finish conveys broker EOF.
         }
 
-        static void Responses(Gate gate, Stream broker, Stream host)
+        static void Responses(Gate gate, Stream broker, Stream host, byte[] nonce)
         {
             var reader = new Reader(Direction.BrokerOutput, broker);
             Frame frame;
@@ -105,6 +167,10 @@ namespace Longbridge.IsolatedResearch
                 try
                 {
                     gate.Accept(Direction.BrokerOutput, frame.Type, frame.Body.Length);
+                    // Proof = nonce(32) || researchIdentityDigest(32). Bind the
+                    // nonce to this run's Challenge; the Host verifies the
+                    // identity digest (second segment), not the supervisor.
+                    if (frame.Type == Kind.Proof && !Match(frame.Body, 0, nonce)) throw Failed();
                     ResearchWindowsWire.Write(Direction.SupervisorOutput, host, frame);
                 }
                 finally { Array.Clear(frame.Body, 0, frame.Body.Length); }

@@ -1,14 +1,18 @@
-// Only this isolated test process substitutes the two Host filesystem checks.
-// The credential worker retains its real, independent check before launch.
+// Only this isolated test process substitutes the release probe. Host and its
+// credential worker share the probe's pin registry; the worker still performs
+// its own independent check before launch.
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { registerHooks } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import { suite } from '../unit/_harness.mjs'
 
-const parent = new URL('../../lib/team/timed-research-host.js', import.meta.url).href
+const parents = new Set([
+  new URL('../../lib/team/timed-research-host.js', import.meta.url).href,
+  new URL('../../lib/team/research-credential-worker.js', import.meta.url).href,
+])
 const hooks = registerHooks({ resolve(name, context, next) {
-  if (context.parentURL !== parent || name !== './research-release.js') return next(name,context)
+  if (!parents.has(context.parentURL) || name !== './research-release.js') return next(name,context)
   return {shortCircuit:true, url:new URL('./_release-probe.mjs',import.meta.url).href}
 } })
 const { boot, cleanup } = await import('./_env.mjs').finally(()=>hooks.deregister())

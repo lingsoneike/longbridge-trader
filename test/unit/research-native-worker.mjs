@@ -39,7 +39,7 @@ function mock({ intercept, teardown, timeoutMs = 2000, onRequest, ready = Promis
         const reply = result => ({ id: req.id, result })
         if (req.method === 'initialize') {
           assert.deepEqual(p, { cwd, ...researchNativeRoute })
-          frames = [reply({ serverInfo: { name: 'deepseek-harness-sdk-runtime' } })]
+          frames = [reply({ serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } })]
         } else if (req.method === 'session/prompt') {
           const spec = Object.values(researchNativeRoles).find(role => role.sessionId === p.sessionId)
           assert.deepEqual(p, { sessionId: spec.sessionId, contentBlocks: [{ type: 'text', text: spec.prompt }] })
@@ -96,6 +96,19 @@ for (const ready of [Promise.resolve(false), Promise.reject(new Error('private d
 }
 console.log('ok never writes SDK stdin until a verified private boot')
 
+for (const result of [
+  {serverInfo:{name:'deepseek-harness-sdk-runtime'}},
+  {serverInfo:{name:'deepseek-harness-sdk-runtime',version:'0.0.2'}},
+  {serverInfo:{name:'deepseek-harness-sdk-runtime',version:'0.0.1',extra:true}},
+  {serverInfo:{name:'deepseek-harness-sdk-runtime',version:'0.0.1'},tools:[]},
+]) {
+  const fixture = mock({ intercept: (req, frames) => req.method === 'initialize' ? [{id:req.id,result}] : frames })
+  await assert.rejects(fixture.run(),denied)
+  assert.deepEqual(fixture.calls.map(r => r.method),['initialize'])
+  assert.equal(fixture.stopped,1)
+}
+console.log('ok unknown SDK handshake stops before either role')
+
 let exit, returned = false
 const success = mock({ teardown(output, release) { output.end(); exit = release } })
 const decisions = []
@@ -127,6 +140,29 @@ for (const mutation of [
   assert.equal(fixture.stopped, 1)
 }
 console.log('ok rejects wrong session, missing idle, tool event, response skew, and invalid wire')
+
+for (const role of ['reader','reviewer']) {
+  for (const fault of ['role','event','overflow']) {
+    const fixture = mock({ intercept(req, frames) {
+      if (req.method !== 'session/wait' || req.params.sessionId !== researchNativeRoles[role].sessionId) return frames
+      const user = frames[2].params.event
+      if (fault === 'role') user.data.content[0].text = researchNativeRoles[role === 'reader' ? 'reviewer' : 'reader'].prompt
+      if (fault === 'event') user.type = 'unknown/receipt'
+      if (fault === 'overflow') {
+        const more = Array.from({length:61}, (_,i) => ({method:'session.event',params:{sessionId:req.params.sessionId,
+          event:{seq:i+5,type:'session/title',data:{}}}}))
+        frames.splice(5,0,...more)
+      }
+      return frames
+    } })
+    const votes = []
+    await assert.rejects(fixture.run({onDecision: value => votes.push(value)}),denied)
+    assert.equal(fixture.calls.length,role === 'reader' ? 3 : 5)
+    assert.deepEqual(votes,[])
+    assert.equal(fixture.stopped,1)
+  }
+}
+console.log('ok neither role accepts a swapped prompt, unknown event or 65th event')
 
 for (const teardown of [
   (output, close) => { output.end(); close({ code: 1, signal: null }) },

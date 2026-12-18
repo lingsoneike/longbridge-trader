@@ -135,6 +135,43 @@ test('scope drift during work blocks checkpoints and the final transaction even 
   assert.deepEqual(f.pending(), [])
 })
 
+test('release drift in a queued microtask after the worker returns blocks the final write', async t => {
+  const f = fixture(t)
+  let current = true, checks = 0
+  const run = f.armable((request, decide) => {
+    assert.equal(Object.hasOwn(request,'beforeRecord'),false)
+    decide('no-trade')
+    queueMicrotask(() => { current = false })
+    return output
+  }, { beforeRecord() {
+    checks++
+    if (!current) throw Object.assign(new Error(), { code:'RESEARCH_RELEASE_UNAVAILABLE' })
+  } })
+  assert(run.arm())
+  f.advance(100)
+  f.timers[0].wake()
+  await settle()
+  assert.equal(run.outcome.code,'RESEARCH_RELEASE_UNAVAILABLE')
+  assert.equal(checks,1)
+  assert.equal(f.grants(),1)
+  assert.deepEqual(f.pending(),[])
+  const feedback = f.drafts.list(pipeline,mode).feedback
+  assert.equal(feedback.failed,1)
+  assert.equal(feedback.noTrade,0)
+})
+
+test('a final guard must finish synchronously before committing', async t => {
+  const f = fixture(t)
+  assert.throws(() => f.armable(() => output, { beforeRecord: true }), TypeError)
+  const run = f.armable(() => output, { async beforeRecord() { throw Error('late') } })
+  assert(run.arm())
+  f.advance(100)
+  f.timers[0].wake()
+  await settle()
+  assert.equal(run.outcome.code, 'RESEARCH_SCOPE_UNAVAILABLE')
+  assert.deepEqual(f.pending(), [])
+})
+
 test('stopping before or during dispatch prevents any late draft', async t => {
   const f = fixture(t)
   const early = f.armable(() => assert.fail('stopped timer dispatched'))

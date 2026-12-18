@@ -1,0 +1,4 @@
+# The isolated runtime checks the exact asset bytes, including line endings.
+/lib/team/research-*.js text eol=lf
+/lib/team/research-native-sdk.patch.yml text eol=lf
+/test/desktop/*.mjs text eol=lf

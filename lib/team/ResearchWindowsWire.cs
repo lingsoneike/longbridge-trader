@@ -10,12 +10,14 @@ namespace Longbridge.IsolatedResearch
         const int HeaderBytes = 5;
         const int BootBytes = 24 * 1024, RequestBytes = 16 * 1024, OutputFrameBytes = 64 * 1024;
         const int RequestCount = 5, OutputBytes = 256 * 1024, OutputCount = 512;
+        // Fixed-length keyless pre-Boot frames: exactly these sizes, once per direction.
+        public const int ChallengeBytes = 96, ProofBytes = 64;
 
         public enum Direction { HostInput, BrokerOutput, SupervisorOutput }
         public enum Kind : byte
         {
-            Boot = 0x01, Request = 0x02, Finish = 0x03, Cancel = 0x04,
-            Ready = 0x81, Output = 0x82, End = 0x83, Clean = 0x84,
+            Boot = 0x01, Request = 0x02, Finish = 0x03, Cancel = 0x04, Challenge = 0x05,
+            Ready = 0x81, Output = 0x82, End = 0x83, Clean = 0x84, Proof = 0x85,
         }
         public sealed class Frame
         {
@@ -31,6 +33,13 @@ namespace Longbridge.IsolatedResearch
             int max;
             switch (kind)
             {
+                case Kind.Challenge:
+                    if (size != ChallengeBytes || direction != Direction.HostInput) throw Invalid();
+                    max = ChallengeBytes; break;
+                case Kind.Proof:
+                    // Broker emits the Proof; the supervisor forwards it to the Host.
+                    if (size != ProofBytes || direction == Direction.HostInput) throw Invalid();
+                    max = ProofBytes; break;
                 case Kind.Boot: max = BootBytes; break;
                 case Kind.Request: max = RequestBytes; break;
                 case Kind.Output: max = OutputFrameBytes; break;
@@ -77,8 +86,9 @@ namespace Longbridge.IsolatedResearch
                     uint size = (uint)header[1] << 24 | (uint)header[2] << 16 | (uint)header[3] << 8 | header[4];
                     Check(direction, kind, size);
                     bool incoming = direction == Direction.HostInput;
-                    if (++count > (incoming ? 1 + RequestCount + 2 : OutputCount + 3) ||
-                        (bytes += (int)size) > (incoming ? BootBytes + RequestCount * RequestBytes : OutputBytes)) throw Invalid();
+                    // Pre-Boot frames carry their own fixed budget; original budgets are unchanged.
+                    if (++count > (incoming ? 2 + RequestCount + 2 : OutputCount + 4) ||
+                        (bytes += (int)size) > (incoming ? BootBytes + RequestCount * RequestBytes + ChallengeBytes : OutputBytes + ProofBytes)) throw Invalid();
                     var body = new byte[(int)size];
                     try { Fill(stream, body, 0, body.Length); }
                     catch { Array.Clear(body, 0, body.Length); throw; }
@@ -120,8 +130,10 @@ namespace Longbridge.IsolatedResearch
         {
             readonly bool allowSupervisorClean;
             readonly object sync = new object();
-            bool boot, ready, finish, end, clean, rejected;
+            bool challenge, proof, boot, ready, finish, end, clean, rejected;
             int requests, outputFrames, outputBytes;
+            // Every leg sees the full handshake: Challenge in, Proof out or
+            // forwarded, then Boot. There is no path that skips it.
             public Gate(bool allowSupervisorClean) { this.allowSupervisorClean = allowSupervisorClean; }
 
             // Process both directions before forwarding; the caller must not
@@ -137,7 +149,9 @@ namespace Longbridge.IsolatedResearch
                         if (rejected || clean || (end && kind != Kind.Clean && kind != Kind.Cancel)) throw Invalid();
                         switch (kind)
                         {
-                            case Kind.Boot: if (boot) throw Invalid(); boot = true; break;
+                            case Kind.Challenge: if (challenge || proof || boot) throw Invalid(); challenge = true; break;
+                            case Kind.Proof: if (!challenge || proof || boot) throw Invalid(); proof = true; break;
+                            case Kind.Boot: if (!proof || boot) throw Invalid(); boot = true; break;
                             case Kind.Ready: if (!boot || ready) throw Invalid(); ready = true; break;
                             case Kind.Request: if (!ready || finish || ++requests > RequestCount) throw Invalid(); break;
                             case Kind.Output:

@@ -25,7 +25,12 @@ export function buildResearchWindows(stage) {
   const exe = join(stage, 'ResearchWindows.exe')
   const resource = join(stage, 'launch-plan.txt')
   const options = { cwd: stage, env: { SystemRoot: system, TEMP: stage, TMP: stage }, windowsHide: true, timeout: 15000 }
-  const plan = ['longbridge-windows-v1', exe, process.execPath]
+  // v2 records only the Desktop executable and archive paths. Their content
+  // digests are measured at run time against the Host challenge, never embedded
+  // here, so one staged build is not bound to a single runtime version.
+  const desktop = process.execPath
+  const archive = join(dirname(desktop), 'resources', 'app.asar')
+  const plan = ['longbridge-windows-v2', exe, desktop, archive]
   mkdirSync(stage)
   if (realpathSync.native(stage) !== stage) reject()
   function add(name, bytes) {
