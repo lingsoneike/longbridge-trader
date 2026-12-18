@@ -909,4 +909,628 @@ s.test('F4: unreplayable ledgers omit weekly fields and unreadable trial storage
   assert.deepEqual(restored.followUp,{ n:1, before:0.860256, after:0.808201 },'the original trial remain intact after recovery')
   assert.equal(restored.followUpWeeks.weeksWithSamples,1)
 })
+
+// S1/S2: the real 501-round cohort from the D01 record.  Round 31 (P000061 buy,
+// P000062 sell, 700.HK) and round 32 (P000063 buy, P000064 sell, 9988.HK)
+// close on the same millisecond at the left edge of the 500-sample window.
+// `swapWins` keeps every ID, timestamp and ledger amount internally consistent
+// while assigning the profit to the other tied round.
+function tieBoundaryCohort({ swapWins = false } = {}) {
+  const a = setup()
+  a.env.time = bj('2026-11-29T12:00:00')
+  const approval = a.inspect(true)
+  assert.equal(approval.code,'READY')
+  assert.equal(approval.generation,0)
+  assert.equal(a.commit(accept(approval)).generation,1)
+  const start = bj('2026-12-07T10:00:00')
+  for (let i = 0; i < 501; i++) {
+    addPair(a.paper, 31 + i, start + Math.max(i - 1, 0) * 60000)
+    const [buy, sell] = a.paper.state.orders.slice(-2)
+    if (i === 0) buy.createdAt = new Date(start - 7 * 86400000).toISOString()
+    if (i === 1) buy.symbol = sell.symbol = '9988.HK'
+    const win = swapWins ? (i === 0 || (i >= 2 && i <= 313)) : (i >= 1 && i <= 313)
+    if (win) {
+      sell.avgFillPrice = sell.notional = 105
+      sell.realizedPnl = 3
+      a.paper.state.cash.HKD += 6
+    }
+  }
+  a.env.time = bj('2026-12-17T15:00:00')
+  return a
+}
+const STABLE_REPORT_KEYS = ['code','canApply','canRevert','samples','excluded','older','parameters','candidate',
+  'validation','quality','followUp','followUpWeeks']
+const reportFields = view => Object.fromEntries(STABLE_REPORT_KEYS.map(key => [key, view[key]]))
+function fixedSeedShuffle(orders, seed = 0x5eed1234) {
+  let state = seed >>> 0
+  const random = () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = state
+    value = Math.imul(value ^ (value >>> 15), value | 1)
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61)
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296
+  }
+  for (let i = orders.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1))
+    ;[orders[i],orders[j]] = [orders[j],orders[i]]
+  }
+}
+const TIE_ORDER_VARIANTS = {
+  original: orders => { void orders },
+  reverseAll: orders => { orders.reverse() },
+  swapSells: orders => { [orders[61],orders[63]] = [orders[63],orders[61]] },
+  swapBuys: orders => { [orders[60],orders[62]] = [orders[62],orders[60]] },
+  fixedSeedShuffle: orders => fixedSeedShuffle(orders),
+}
+function assertFixedS1(view, label) {
+  const zero = { timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 }
+  assert.equal(view.code,'NO_IMPROVEMENT',`${label}: candidate must not improve`)
+  assert.equal(view.canApply,false,`${label}: cannot apply a tie-only conclusion`)
+  assert.equal(view.canRevert,true,`${label}: the original trial still offers rollback`)
+  assert.equal(view.samples,500,`${label}: window keeps 500 valid rounds`)
+  assert.equal(view.excluded,0,`${label}: no valid round is reclassified as excluded`)
+  assert.equal(view.older,31,`${label}: 30 pre-change rounds + the dropped P000062`)
+  assert.deepEqual(view.candidate,{ span:0.42, second:0.6, third:0.4 },`${label}: assessed candidate span 0.42`)
+  assert.deepEqual(view.parameters,{ span:0.42, second:0.6, third:0.4 },`${label}: the unchanged current model is still presented separately`)
+  assert.deepEqual(view.validation,{ n:150, before:0.808201, after:0.808201 },`${label}: fresh holdout does not improve`)
+  assert.deepEqual(view.quality,{ reasons:zero, open:0, training:350, reserved:150, overlaps:0,
+    minTraining:20, minFresh:8, symbols:2, decisionDays:1 },`${label}: unchanged public quality`)
+  assert.deepEqual(view.followUp,{ n:500, before:0.325026, after:0.308653 },`${label}: overall later rounds`)
+  const week = (monday,current,phase,cell={ n:0, decisionDays:0, symbols:0, before:null, after:null }) =>
+    ({ monday, current, phase, ...cell })
+  const occupied = { n:500, decisionDays:1, symbols:2, before:0.325026, after:0.308653 }
+  assert.deepEqual(view.followUpWeeks,{
+    weeks:[
+      week('2026-10-26',false,'before'), week('2026-11-02',false,'before'),
+      week('2026-11-09',false,'before'), week('2026-11-16',false,'before'),
+      week('2026-11-23',false,'change'), week('2026-11-30',false,'after'),
+      week('2026-12-07',false,'after',occupied), week('2026-12-14',true,'after'),
+    ],
+    prior:0, weeksWithSamples:1,
+  },`${label}: the dropped round is not counted in its earlier decision week`)
+  assert.equal('token' in view,false,`${label}: an ordinary report never exposes an approval`)
+  assert.equal(view.generation,1,`${label}: a read never advances the generation`)
+}
+s.test('S1/D01: 501-round tie boundary always retains P000064, keeps the original conclusion and refuses application',()=>{
+  for (const [name, permute] of Object.entries(TIE_ORDER_VARIANTS)) {
+    const a = tieBoundaryCohort()
+    assert.equal(a.paper.state.orders[61].id,'P000062')
+    assert.equal(a.paper.state.orders[63].id,'P000064')
+    assert.equal(a.paper.state.orders[61].filledAt,a.paper.state.orders[63].filledAt)
+    const originalOrderIds = a.paper.state.orders.map(order => order.id)
+    permute(a.paper.state.orders)
+    if (name === 'fixedSeedShuffle') assert.notDeepEqual(a.paper.state.orders.map(order => order.id),originalOrderIds,
+      'fixed-seed shuffle must actually change the raw order')
+    const before = readFileSync(a.file)
+    const trial = a.open()
+    const ordinary = trial.inspect()
+    assertFixedS1(ordinary,name)
+    assert.deepEqual(readFileSync(a.file),before,`${name}: a read never writes the trial store`)
+    const preview = trial.inspect(true)
+    assert.deepEqual(reportFields(preview),reportFields(ordinary),`${name}: preview shares the same public report`)
+    assert.equal(typeof preview.token,'string',`${name}: preview issues a confirmation credential for the pending revert`)
+    assert.ok(preview.token.length > 0,`${name}: preview token is non-empty`)
+    assert.equal(preview.canApply,false,`${name}: preview cannot be approved for application`)
+    assert.throws(()=>trial.commit(accept(preview)),{code:'TRIAL_CONFIRM'},`${name}: the same instance refuses an application vote`)
+    assert.deepEqual(readFileSync(a.file),before,`${name}: a refused application writes nothing`)
+    assert.equal(a.open().inspect().generation,1,`${name}: never advances generation`)
+  }
+})
+s.test('S2/fixed order is not a fixed conclusion: swapping only the tied wins still retains P000064 and becomes READY',()=>{
+  for (const [name, permute] of Object.entries(TIE_ORDER_VARIANTS)) {
+    const a = tieBoundaryCohort({ swapWins:true })
+    permute(a.paper.state.orders)
+    const before = readFileSync(a.file)
+    const view = a.open().inspect()
+    assert.equal(view.code,'READY',`${name}: swapping the tied results keeps the same retained cohort and yields a ready candidate`)
+    assert.equal(view.canApply,true,`${name}: a genuine candidate remains eligible`)
+    assert.equal(view.canRevert,true,`${name}: rollback eligibility is unchanged`)
+    assert.equal(view.samples,500,`${name}: still keeps the same 500 positions`)
+    assert.equal(view.excluded,0,`${name}: no newly excluded round`)
+    assert.equal(view.older,31,`${name}: the dropped winner is still outside the window`)
+    assert.deepEqual(view.parameters,{ span:0.42, second:0.6, third:0.4 },`${name}: the current model is untouched`)
+    assert.deepEqual(view.candidate,{ span:0.41, second:0.6, third:0.4 },`${name}: the assessed candidate span is 0.41`)
+    assert.deepEqual(view.validation,{ n:150, before:0.808201, after:0.79121 },`${name}: holdout improves after swap`)
+    assert.deepEqual(view.quality.reasons,{ timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 })
+    assert.equal(view.quality.training,350)
+    assert.equal(view.quality.reserved,150)
+    assert.equal(view.quality.overlaps,0)
+    assert.deepEqual(view.followUp,{ n:500, before:0.326736, after:0.310249 },`${name}: totals follow the retained rounds`)
+    assert.equal(view.followUpWeeks.weeksWithSamples,1)
+    assert.deepEqual(view.followUpWeeks.weeks[5],{ monday:'2026-11-30', current:false, phase:'after', n:0,
+      decisionDays:0, symbols:0, before:null, after:null },`${name}: no winner resurrected in the older week`)
+    assert.deepEqual(view.followUpWeeks.weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:500,
+      decisionDays:1, symbols:2, before:0.326736, after:0.310249 },`${name}: the current-week cohort is the same 500`)
+    assert.equal('token' in view,false)
+    assert.equal(view.generation,1,`${name}: an ordinary read is still unapproved and does not advance generation`)
+    assert.equal(a.open().inspect().generation,1)
+    assert.equal(a.open().inspect().canApply,true)
+    assert.deepEqual(readFileSync(a.file),before,`${name}: reading never changes stored trial bytes`)
+  }
+  // Swapping only the two sell IDs (leaving each position, amount and decision
+  // week where it is) assigns the older win to P000064 and the newer loss to
+  // P000062.  The loss is therefore dropped on its ID, not protected by its
+  // buy ID or price.  The retained set is original S1: P000064 win + 499 later.
+  const a = tieBoundaryCohort({ swapWins:true })
+  ;[a.paper.state.orders[61].id,a.paper.state.orders[63].id] = [a.paper.state.orders[63].id,a.paper.state.orders[61].id]
+  assert.equal(a.paper.state.orders[61].id,'P000064')
+  assert.equal(a.paper.state.orders[63].id,'P000062')
+  assert.equal(a.paper.state.orders[61].realizedPnl,3)
+  assert.equal(a.paper.state.orders[63].realizedPnl,-3)
+  const before = readFileSync(a.file)
+  const view = a.open().inspect()
+  assert.equal(view.code,'NO_IMPROVEMENT',`sell-ID-only swap: dropping the newer loss reverses the conclusion`)
+  assert.equal(view.canApply,false)
+  assert.equal(view.canRevert,true)
+  assert.equal(view.samples,500)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,31)
+  assert.deepEqual(view.parameters,{ span:0.42, second:0.6, third:0.4 })
+  assert.deepEqual(view.candidate,{ span:0.42, second:0.6, third:0.4 },`sell-ID-only swap: the candidate is no longer the 0.41 interval`)
+  assert.deepEqual(view.validation,{ n:150, before:0.808201, after:0.808201 })
+  assert.deepEqual(view.followUp,{ n:500, before:0.325026, after:0.308653 })
+  assert.deepEqual(view.quality,{ reasons:ZERO_REASONS, open:0, training:350, reserved:150, overlaps:0,
+    minTraining:20, minFresh:8, symbols:1, decisionDays:2 },`sell-ID-only swap: the older P000064 win and later rounds remain`)
+  assert.equal(view.followUpWeeks.weeksWithSamples,2)
+  assert.equal(view.followUpWeeks.prior,0)
+  const weeks = view.followUpWeeks.weeks
+  assert.equal(weeks[4].n,0)
+  assert.deepEqual(weeks[5],{ monday:'2026-11-30', current:false, phase:'after', n:1,
+    decisionDays:1, symbols:1, before:0.005256, after:0.010201 },`sell-ID-only swap: P000064 carries one prior-week win`)
+  assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:499,
+    decisionDays:1, symbols:1, before:0.325667, after:0.309251 },`sell-ID-only swap: 499 current-week rounds, not 500`)
+  assert.equal('token' in view,false)
+  assert.equal(view.generation,1)
+  assert.deepEqual(readFileSync(a.file),before)
+})
+const ZERO_REASONS = { timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 }
+const reportWeeks = view => view.followUpWeeks.weeks
+// Three different symbols close together at the left edge of the window.  The
+// decisions fall in three different Beijing weeks, so the weekly report proves
+// which IDs survived rather than merely how many rows remain.
+function s3TrioCohort(delayP02 = false) {
+  const a = followUpBase()
+  const T = bj('2026-12-07T14:00:00')
+  addFilledRound(a,31,{ decision:bj('2026-11-29T13:00:00'), buyFill:bj('2026-12-07T13:00:00'),
+    sellFill:T + (delayP02 ? 1 : 0), symbol:'P02.HK', win:true })
+  addFilledRound(a,32,{ decision:bj('2026-11-30T10:00:00'), buyFill:bj('2026-12-07T13:00:00'),
+    sellFill:T, symbol:'KEEP10.HK', win:false })
+  addFilledRound(a,33,{ decision:bj('2026-12-07T12:00:00'), buyFill:bj('2026-12-07T13:00:00'),
+    sellFill:T, symbol:'KEEP2.HK', win:true })
+  a.paper.state.orders[61].id = 'P02'
+  a.paper.state.orders[63].id = 'P10'
+  a.paper.state.orders[65].id = 'P2'
+  for (let j = 0; j < 498; j++) {
+    addFilledRound(a,34 + j,{ decision:T + 60000 * (j + 1), buyFill:T + 60000 * (j + 1),
+      sellFill:T + 60000 * (j + 1) + 1000, win:j % 2 === 1, symbol:'LATER.HK' })
+  }
+  return a
+}
+s.test('S3/string order: six permutations of P02, P10 and P2 at the same close retain P10 and P2 in their weeks',()=>{
+  const a = s3TrioCohort()
+  const slots = [61,63,65]
+  const canonical = a.paper.state.orders
+  assert.deepEqual(slots.map(i => canonical[i].id),['P02','P10','P2'])
+  const sells = slots.map(i => structuredClone(canonical[i]))
+  const permutations = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
+  for (const permutation of permutations) {
+    const orders = a.paper.state.orders
+    permutation.forEach((source,slot) => { orders[slots[slot]] = structuredClone(sells[source]) })
+    assert.deepEqual(slots.map(i => orders[i].id),permutation.map(i => sells[i].id))
+    const before = readFileSync(a.file)
+    const view = a.open().inspect()
+    const label = permutation.map(i => sells[i].id).join(',')
+    assert.equal(view.code,'READY',`${label}: unchanged candidate conclusion`)
+    assert.equal(view.canApply,true,`${label}: unchanged eligibility`)
+    assert.equal(view.canRevert,true,`${label}: unchanged rollback eligibility`)
+    assert.equal(view.samples,500,`${label}: keeps exactly 500 valid rounds`)
+    assert.equal(view.excluded,0,`${label}: no tied valid round is excluded`)
+    assert.equal(view.older,31,`${label}: exactly 30 baseline + the lexicographically smallest P02 are outside`)
+    assert.deepEqual(view.validation,{ n:150, before:0.409201, after:0.38727 },`${label}: holdout is unchanged`)
+    assert.deepEqual(view.followUp,{ n:500, before:0.432756, after:0.409201 },`${label}: later totals keep P10 and P2`)
+    assert.deepEqual(view.quality,{ reasons:ZERO_REASONS, open:0, training:350, reserved:150, overlaps:0,
+      minTraining:20, minFresh:8, symbols:3, decisionDays:2 },`${label}: quality keeps P10, P2 and the later symbol`)
+    assert.equal(view.followUpWeeks.weeksWithSamples,2,`${label}: two decision weeks remain`)
+    assert.equal(view.followUpWeeks.prior,0,`${label}: no earlier follow-up rows`)
+    const weeks = reportWeeks(view)
+    assert.equal(weeks[4].monday,'2026-11-23')
+    assert.equal(weeks[4].n,0,`${label}: dropped P02 must not appear in the change week`)
+    assert.deepEqual(weeks[5],{ monday:'2026-11-30', current:false, phase:'after', n:1,
+      decisionDays:1, symbols:1, before:0.860256, after:0.808201 },`${label}: P10 is the only prior-week row`)
+    assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:499,
+      decisionDays:1, symbols:2, before:0.4319, after:0.408401 },`${label}: P2 stays alongside 498 later rounds`)
+    assert.equal(weeks.reduce((n,w) => n + w.n,0) + view.followUpWeeks.prior,view.followUp.n,`${label}: weekly rows reconcile`)
+    assert.equal(view.generation,1)
+    assert.equal('token' in view,false)
+    assert.deepEqual(readFileSync(a.file),before,`${label}: reads never rewrite the trial store`)
+  }
+})
+s.test('S3/1 ms later: delaying P02 past the P10/P2 tie retains P2 and P02, never the earlier-ending P10',()=>{
+  const a = s3TrioCohort(true)
+  assert.equal(a.paper.state.orders[61].id,'P02')
+  assert.equal(new Date(a.paper.state.orders[61].filledAt).getTime(),bj('2026-12-07T14:00:00') + 1)
+  assert.equal(new Date(a.paper.state.orders[63].filledAt).getTime(),bj('2026-12-07T14:00:00'))
+  assert.equal(new Date(a.paper.state.orders[65].filledAt).getTime(),bj('2026-12-07T14:00:00'))
+  const before = readFileSync(a.file)
+  const view = a.open().inspect()
+  assert.equal(view.code,'READY')
+  assert.equal(view.canApply,true)
+  assert.equal(view.canRevert,true)
+  assert.equal(view.samples,500,`one earliest close is dropped`)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,31,`drops P10, not the later-ending P02 whose ID sorts first`)
+  assert.deepEqual(view.parameters,{ span:0.42, second:0.6, third:0.4 })
+  assert.deepEqual(view.candidate,{ span:0.39, second:0.6, third:0.4 },`the later win changes the assessed interval`)
+  assert.deepEqual(view.validation,{ n:150, before:0.409201, after:0.38727 })
+  assert.deepEqual(view.followUp,{ n:500, before:0.431046, after:0.407605 },`includes P02's older win; excludes P10's loss`)
+  assert.deepEqual(view.quality,{ reasons:ZERO_REASONS, open:0, training:350, reserved:150, overlaps:0,
+    minTraining:20, minFresh:8, symbols:3, decisionDays:2 },`P02 is now a retained symbol`)
+  assert.equal(view.followUpWeeks.weeksWithSamples,2)
+  assert.equal(view.followUpWeeks.prior,0)
+  const weeks = reportWeeks(view)
+  assert.deepEqual(weeks[4],{ monday:'2026-11-23', current:false, phase:'change', n:1,
+    decisionDays:1, symbols:1, before:0.005256, after:0.010201 },`P02's win makes the change week non-empty`)
+  assert.equal(weeks[5].n,0,`P10 is the one dropped round`)
+  assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:499,
+    decisionDays:1, symbols:2, before:0.4319, after:0.408401 },`P2 and 498 later rounds remain`)
+  assert.equal(weeks.reduce((n,w) => n + w.n,0) + view.followUpWeeks.prior,view.followUp.n)
+  assert.deepEqual(readFileSync(a.file),before)
+})
+function s3NoTieCohort(reverseRaw) {
+  const a = followUpBase()
+  const T = bj('2026-12-07T10:00:00')
+  for (let i = 0; i < 501; i++) {
+    addFilledRound(a,31 + i,{ decision:T + i * 60000, buyFill:T + i * 60000,
+      sellFill:T + i * 60000 + 1000, win:i % 3 === 0, symbol:i % 2 ? '9988.HK' : '700.HK' })
+  }
+  if (reverseRaw) a.paper.state.orders.reverse()
+  return a
+}
+s.test('S3/no ties: 501 strictly ordered closes are unchanged by reversing the raw ledger',()=>{
+  for (const reverseRaw of [false,true]) {
+    const label = reverseRaw ? 'reversed' : 'original'
+    const view = s3NoTieCohort(reverseRaw).open().inspect()
+    assert.equal(view.code,'READY',`${label}: unchanged candidate conclusion`)
+    assert.equal(view.canApply,true)
+    assert.equal(view.canRevert,true)
+    assert.equal(view.samples,500,`${label}: keeps the latest 500`)
+    assert.equal(view.excluded,0)
+    assert.equal(view.older,31,`${label}: drops exactly the first valid close`)
+    assert.deepEqual(view.validation,{ n:150, before:0.542201, after:0.51077 })
+    assert.deepEqual(view.followUp,{ n:500, before:0.576396, after:0.543265 })
+    assert.deepEqual(view.quality,{ reasons:ZERO_REASONS, open:0, training:350, reserved:150, overlaps:0,
+      minTraining:20, minFresh:8, symbols:2, decisionDays:1 })
+    assert.equal(view.followUpWeeks.weeksWithSamples,1)
+    assert.equal(view.followUpWeeks.prior,0)
+    const weeks = reportWeeks(view)
+    assert.equal(weeks[4].n,0)
+    assert.equal(weeks[5].n,0)
+    assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:500,
+      decisionDays:1, symbols:2, before:0.576396, after:0.543265 },`${label}: same-selected week and errors`)
+  }
+})
+function s3ExcludedCohort() {
+  const a = followUpBase()
+  const first = bj('2026-12-01T10:00:00')
+  for (let i = 0; i < 250; i++) {
+    addFilledRound(a,31 + i,{ decision:first + i * 60000, buyFill:first + i * 60000,
+      sellFill:first + i * 60000 + 1000, win:i % 2 === 0, symbol:i % 2 ? '9988.HK' : '700.HK' })
+  }
+  const second = bj('2026-12-08T10:00:00')
+  for (let i = 0; i < 250; i++) {
+    addFilledRound(a,281 + i,{ decision:second + i * 60000, buyFill:second + i * 60000,
+      sellFill:second + i * 60000 + 1000, win:i % 3 === 0, symbol:i % 2 ? '9988.HK' : '700.HK' })
+  }
+  const excluded = bj('2026-12-09T10:00:00')
+  for (let i = 0; i < 2; i++) {
+    addFilledRound(a,531 + i,{ decision:excluded + i * 60000, buyFill:excluded + i * 60000,
+      sellFill:excluded + i * 60000 + 1000, win:true, unverified:true, symbol:'BADS.HK' })
+  }
+  addFilledRound(a,533,{ decision:bj('2026-12-09T10:02:00'), buyFill:bj('2026-12-09T10:02:00'),
+    sellFill:bj('2026-12-09T10:02:01'), flat:true, symbol:'FLAT.HK' })
+  return a
+}
+s.test('S3/excluded: later unverified and flat rounds keep their original reasons and never displace 500 valid rounds',()=>{
+  const view = s3ExcludedCohort().open().inspect()
+  assert.equal(view.code,'READY')
+  assert.equal(view.canApply,true)
+  assert.equal(view.canRevert,true)
+  assert.equal(view.samples,500,`exclusions do not consume the five-hundred slots`)
+  assert.equal(view.excluded,3)
+  assert.equal(view.older,30,`only the 30 pre-change baseline rounds age out`)
+  assert.deepEqual(view.validation,{ n:150, before:0.542201, after:0.51077 })
+  assert.deepEqual(view.followUp,{ n:500, before:0.502866, after:0.474637 })
+  assert.deepEqual(view.quality,{ reasons:{ ...ZERO_REASONS, unverified:2, flat:1 }, open:0, training:350,
+    reserved:150, overlaps:0, minTraining:20, minFresh:8, symbols:2, decisionDays:2 },`original reason counts are retained`)
+  assert.equal(view.followUpWeeks.weeksWithSamples,2)
+  assert.equal(view.followUpWeeks.prior,0)
+  const weeks = reportWeeks(view)
+  assert.equal(weeks[4].n,0)
+  assert.deepEqual(weeks[5],{ monday:'2026-11-30', current:false, phase:'after', n:250,
+    decisionDays:1, symbols:2, before:0.432756, after:0.409201 },`all 250 valid earlier-week rounds remain`)
+  assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:250,
+    decisionDays:1, symbols:2, before:0.572976, after:0.540073 },`later invalid rounds are absent, not substituted`)
+  assert.equal(weeks.reduce((n,w) => n + w.n,0) + view.followUpWeeks.prior,view.followUp.n)
+})
+function s3ShortCohort(reorder) {
+  const a = followUpBase()
+  const T = bj('2026-12-07T10:00:00')
+  addFilledRound(a,31,{ decision:T, buyFill:T, sellFill:T + 1000, win:false, symbol:'700.HK' })
+  addFilledRound(a,32,{ decision:T, buyFill:T, sellFill:T + 1000, win:true, symbol:'9988.HK' })
+  addFilledRound(a,33,{ decision:bj('2026-12-08T10:00:00'), buyFill:bj('2026-12-08T10:00:00'),
+    sellFill:bj('2026-12-08T10:00:01'), win:false, symbol:'700.HK' })
+  if (reorder === 'swap') [a.paper.state.orders[61],a.paper.state.orders[63]] = [a.paper.state.orders[63],a.paper.state.orders[61]]
+  if (reorder === 'reverse') a.paper.state.orders.reverse()
+  return a
+}
+s.test('S3/short ledger: fewer than 500 valid rounds are all kept, including a cross-symbol tie, and reopening after reorder agrees',()=>{
+  const reports = {}
+  for (const reorder of ['canonical','swap','reverse']) {
+    const a = s3ShortCohort(reorder)
+    const before = readFileSync(a.file)
+    const first = a.open().inspect()
+    const reopened = a.open().inspect()
+    const view = reportFields(first)
+    assert.equal(view.code,'HOLDOUT_EXHAUSTED',`${reorder}: unchanged candidate outcome`)
+    assert.equal(view.canApply,false,`${reorder}: cannot apply`)
+    assert.equal(view.samples,33,`${reorder}: all 30 baseline + 3 new valid rounds are kept`)
+    assert.equal(view.excluded,0)
+    assert.equal(view.older,0,`${reorder}: no row is truncated below the window`)
+    assert.deepEqual(view.validation,undefined)
+    assert.deepEqual(view.followUp,{ n:3, before:0.575256, after:0.542201 })
+    assert.deepEqual(view.quality,{ reasons:ZERO_REASONS, open:0, training:23, reserved:10, overlaps:7,
+      minTraining:20, minFresh:8, symbols:2, decisionDays:3 },`${reorder}: both tied symbols and all three days are present`)
+    assert.equal(view.followUpWeeks.weeksWithSamples,1)
+    assert.equal(view.followUpWeeks.prior,0)
+    const weeks = reportWeeks(first)
+    assert.equal(weeks[4].n,0)
+    assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:3,
+      decisionDays:2, symbols:2, before:0.575256, after:0.542201 },`${reorder}: all 3 rounds share the current decision week`)
+    assert.equal(weeks.reduce((n,w) => n + w.n,0) + first.followUpWeeks.prior,first.followUp.n,`${reorder}: every round is in a week`)
+    assert.deepEqual(reportFields(reopened),view,`${reorder}: reopening at the same instant agrees`)
+    assert.deepEqual(readFileSync(a.file),before,`${reorder}: reads do not rewrite storage`)
+    reports[reorder] = view
+  }
+  assert.deepEqual(reports.swap,reports.canonical,`swapping the tied closes keeps every public field`)
+  assert.deepEqual(reports.reverse,reports.canonical,`reversing the short ledger keeps every public field`)
+})
+
+// S4: the existing exclusion rules still apply after tie stabilisation.  These
+// fixtures use only synthetic paper rounds; duplicate IDs and ambiguous cycles
+// must stay visible as refusals rather than being silently repaired or deduped.
+s.test('S4/ambiguity: a same-symbol close-then-rebuy stays excluded while another symbol at the same instant remains valid',()=>{
+  const T = bj('2026-12-07T10:00:00')
+  const expected = {
+    code:'READY', canApply:true, canRevert:false, samples:31, excluded:1, older:0,
+    parameters:{ span:0.45, second:0.6, third:0.4 },
+    candidate:{ span:0.42, second:0.6, third:0.4 },
+    validation:{ n:10, before:0.774756, after:0.728401 },
+    quality:{ reasons:{ ...ZERO_REASONS, timing:1 }, open:0, training:21, reserved:10, overlaps:0,
+      minTraining:20, minFresh:8, symbols:2, decisionDays:2 },
+  }
+  for (const reorder of ['canonical','reverse']) {
+    const a = setup()
+    a.env.time = bj('2026-12-17T15:00:00')
+    // A closes 700.HK at T, then B immediately reopens and closes 700.HK at T.
+    // The same-symbol entry is touched twice at one instant: one timing
+    // exclusion, not two valid votes.  C closes a different symbol at T.
+    addFilledRound(a,31,{ decision:bj('2026-12-07T09:00:00'), buyFill:bj('2026-12-07T09:00:00'),
+      sellFill:T, win:false, symbol:'700.HK' })
+    addFilledRound(a,32,{ decision:T, buyFill:T, sellFill:bj('2026-12-07T10:01:00'), win:true, symbol:'700.HK' })
+    addFilledRound(a,33,{ decision:bj('2026-12-07T09:30:00'), buyFill:bj('2026-12-07T09:30:00'),
+      sellFill:T, win:true, symbol:'9988.HK' })
+    if (reorder === 'reverse') a.paper.state.orders.reverse()
+    const before = dbBytes(a)
+    const view = a.open().inspect()
+    assert.equal(view.code,expected.code,`${reorder}: independent valid rounds keep the cohort evaluable`)
+    assert.equal(view.canApply,expected.canApply,`${reorder}: a genuine candidate remains eligible`)
+    assert.equal(view.canRevert,expected.canRevert,`${reorder}: no approved generation to revert`)
+    assert.equal(view.samples,expected.samples,`${reorder}: 30 baseline + only C is valid`)
+    assert.equal(view.excluded,expected.excluded,`${reorder}: A+B is still exactly one time-ambiguous cycle`)
+    assert.equal(view.older,expected.older,`${reorder}: below the window nothing ages out`)
+    assert.deepEqual(view.parameters,expected.parameters,`${reorder}: current model is unchanged`)
+    assert.deepEqual(view.candidate,expected.candidate,`${reorder}: candidate comes from the valid cohort`)
+    assert.deepEqual(view.validation,expected.validation,`${reorder}: holdout still evaluates normally`)
+    assert.deepEqual(view.quality,expected.quality,`${reorder}: only timing is excluded; the independent symbol contributes`)
+    assert.equal(view.followUp,undefined,`${reorder}: no approved generation is scored as follow-up`)
+    assert.equal(view.followUpWeeks,undefined,`${reorder}: weekly follow-up is only for an approved generation`)
+    assert.equal('token' in view,false,`${reorder}: ordinary read issues no token`)
+    assert.deepEqual(dbBytes(a),before,`${reorder}: reading never writes the trial store`)
+  }
+})
+s.test('S4/duplicate sell IDs: ledger authentication refusal remains LEDGER with no candidate, week table, token or write',()=>{
+  const a = setup()
+  a.env.time = bj('2026-12-17T15:00:00')
+  addFilledRound(a,31,{ decision:bj('2026-11-30T10:00:00'), buyFill:bj('2026-11-30T10:00:00'),
+    sellFill:bj('2026-11-30T10:00:01'), win:true })
+  addFilledRound(a,32,{ decision:bj('2026-12-07T10:00:00'), buyFill:bj('2026-12-07T10:00:00'),
+    sellFill:bj('2026-12-07T10:00:01'), win:false, symbol:'9988.HK' })
+  const originalSellId = a.paper.state.orders[63].id
+  a.paper.state.orders[63].id = 'P000062'
+  assert.equal(a.paper.state.orders[61].id,'P000062')
+  assert.equal(originalSellId,'P000064')
+  assert.equal(a.paper.state.orders.filter(order => order.id === 'P000062' && order.side === 'Sell').length,2)
+  const before = dbBytes(a)
+  const trial = a.open()
+  const ordinary = trial.inspect()
+  assert.equal(ordinary.code,'LEDGER',`two sell fills share one order ID must fail closed, not dedupe`)
+  assert.equal(ordinary.canApply,false,`LEDGER cannot be applied`)
+  assert.equal(ordinary.canRevert,false,`a generation-0 ledger cannot be reverted`)
+  for (const key of ['samples','excluded','older']) assert.equal(ordinary[key],null,`${key} must stay null, not a repaired count`)
+  for (const key of ['quality','candidate','validation','followUp','followUpWeeks','token']) {
+    assert.equal(key in ordinary,false,`${key} must be absent from a LEDGER report`)
+  }
+  assert.deepEqual(ordinary.parameters,{ span:0.45, second:0.6, third:0.4 },`current model can still be reported`)
+  const preview = trial.inspect(true)
+  assert.deepEqual(reportFields(preview),reportFields(ordinary),`preview keeps the same LEDGER report`)
+  assert.equal(preview.token,undefined,`LEDGER issues no approval credential`)
+  const bytesBeforeCommit = dbBytes(a)
+  assert.deepEqual(bytesBeforeCommit,before,`inspection never writes storage`)
+  assert.throws(()=>trial.commit(accept(preview)),{code:'TRIAL_CONFIRM'},`same instance refuses a tokenless apply`)
+  assert.throws(()=>trial.commit(rollback(preview)),{code:'TRIAL_CONFIRM'},`same instance refuses a tokenless revert`)
+  assert.deepEqual(dbBytes(a),before,`refused confirmations never change storage`)
+  assert.equal(a.open().inspect().code,'LEDGER',`reopening reports the same refusal`)
+})
+// S4 boundary fixture: 30 baseline + 470 new rounds fill the 500-sample window
+// exactly.  Training is the first 350, holdout the last 150.  The 350th and
+// 351st closes tie at T on different symbols, so both are individually valid.
+// The holdout's first decision is earlier than T, making the sole overlap real.
+function boundaryOverlapCohort() {
+  const a = followUpBase()
+  const T = bj('2026-12-07T12:00:00')
+  for (let j = 0; j < 470; j++) {
+    let decision, buyFill, sellFill
+    if (j < 319) {
+      decision = bj('2026-11-30T09:00:00') + j * 60000
+      buyFill = decision
+      sellFill = decision + 1000
+    } else if (j === 319) {
+      decision = bj('2026-12-01T10:00:00')
+      buyFill = decision
+      sellFill = T
+    } else if (j === 320) {
+      decision = bj('2026-12-02T10:00:00')
+      buyFill = decision
+      sellFill = T
+    } else {
+      decision = T + (j - 320) * 60000
+      buyFill = decision
+      sellFill = decision + 1000
+    }
+    addFilledRound(a,31 + j,{ decision, buyFill, sellFill, win:j % 3 !== 0, symbol:j === 319 ? '9988.HK' : '700.HK' })
+  }
+  return a
+}
+s.test('S4/boundary overlap: a training-last and holdout-first tie keeps OVERLAP and refuses use despite sufficient data',()=>{
+  const a = boundaryOverlapCohort()
+  const T = bj('2026-12-07T12:00:00')
+  const trainBuy = a.paper.state.orders.find(order => order.id === 'P000699')
+  const trainSell = a.paper.state.orders.find(order => order.id === 'P000700')
+  const holdoutBuy = a.paper.state.orders.find(order => order.id === 'P000701')
+  const holdoutSell = a.paper.state.orders.find(order => order.id === 'P000702')
+  assert.equal(trainBuy.symbol,'9988.HK')
+  assert.equal(trainSell.symbol,'9988.HK')
+  assert.equal(holdoutBuy.symbol,'700.HK')
+  assert.equal(holdoutSell.symbol,'700.HK')
+  assert.equal(Date.parse(trainBuy.createdAt),bj('2026-12-01T10:00:00'),`fixture: training-last decision`)
+  assert.equal(Date.parse(holdoutBuy.createdAt),bj('2026-12-02T10:00:00'),`fixture: holdout-first decision`)
+  assert.equal(Date.parse(trainSell.filledAt),T,`fixture: training-last sells at T`)
+  assert.equal(Date.parse(holdoutSell.filledAt),T,`fixture: holdout-first sells at T`)
+  assert.equal(Date.parse(holdoutBuy.createdAt) <= T,true,`fixture: holdout-first decision is not later than the cutoff`)
+  const before = readFileSync(a.file)
+  const trial = a.open()
+  const ordinary = trial.inspect()
+  assert.equal(ordinary.code,'OVERLAP',`same-instant boundary tie must remain OVERLAP, never treat ID order as time order`)
+  assert.equal(ordinary.canApply,false,`OVERLAP must not be usable even though the tie order is deterministic`)
+  assert.equal(ordinary.canRevert,true,`the previously approved generation still allows a separate rollback preview`)
+  assert.equal(ordinary.samples,500,`all 500 rounds are valid and fill the window`)
+  assert.equal(ordinary.excluded,0,`both boundary rounds use different symbols, so neither is timing excluded`)
+  assert.equal(ordinary.older,0,`30 baseline + 470 new rounds age out none`)
+  assert.deepEqual(ordinary.parameters,{ span:0.42, second:0.6, third:0.4 },`current model is unchanged`)
+  assert.deepEqual(ordinary.quality,{
+    reasons:{ ...ZERO_REASONS }, open:0, training:350, reserved:150, overlaps:1,
+    minTraining:20, minFresh:8, symbols:2, decisionDays:5,
+  },`data volume, freshness and every other quality check are sufficient; only overlap blocks use`)
+  assert.equal('candidate' in ordinary,false,`no candidate may be authorised by a non-fresh holdout`)
+  assert.equal('validation' in ordinary,false,`no validation assessment may be shown for the overlapped cohort`)
+  assert.deepEqual(ordinary.followUp,{ n:470, before:0.290863, after:0.276767 },`later rounds are still reported without approving use`)
+  assert.equal(ordinary.followUpWeeks.weeksWithSamples,2)
+  assert.equal(ordinary.followUpWeeks.prior,0)
+  const weeks = reportWeeks(ordinary)
+  assert.deepEqual(weeks[5],{ monday:'2026-11-30', current:false, phase:'after', n:321,
+    decisionDays:3, symbols:2, before:0.290256, after:0.276201 },`the two tied symbols are both in the earlier week`)
+  assert.deepEqual(weeks[6],{ monday:'2026-12-07', current:false, phase:'after', n:149,
+    decisionDays:1, symbols:1, before:0.292169, after:0.277986 },`later rounds remain distinct from the tied boundary`)
+  assert.equal('token' in ordinary,false,`ordinary reads never expose approval`)
+  assert.equal(ordinary.generation,1,`reading never advances the generation`)
+  const beforePreview = readFileSync(a.file)
+  const preview = trial.inspect(true)
+  assert.deepEqual(reportFields(preview),reportFields(ordinary),`preview shares the OVERLAP report`)
+  assert.equal(typeof preview.token,'string',`the revert preview is still credentialled`)
+  assert.ok(preview.token.length > 0)
+  assert.equal(preview.canApply,false)
+  assert.throws(()=>trial.commit(accept(preview)),{code:'TRIAL_CONFIRM'},`a revert-only token cannot approve apply on OVERLAP`)
+  assert.deepEqual(readFileSync(a.file),beforePreview,`refused apply writes nothing`)
+  assert.deepEqual(readFileSync(a.file),before,`ordinary and preview reads wrote nothing`)
+  assert.equal(a.open().inspect().generation,1,`the trial never advances`)
+})
+s.test('S5: raw-order changes invalidate an approval without changing the same instance report; restored input cannot revive it',()=>{
+  const swapSells = orders => { [orders[61],orders[63]] = [orders[63],orders[61]] }
+  for (const change of ['apply','revert']) {
+    const a = tieBoundaryCohort({ swapWins:change==='apply' })
+    const voteFor = change==='apply' ? accept : rollback
+    const rawBeforePreview = structuredClone(a.paper.state.orders)
+    const preview = a.inspect(true)
+    assert.deepEqual(a.paper.state.orders,rawBeforePreview,`${change}: preview must not rewrite raw paper order`)
+    assert.equal(preview.generation,1,`${change}: the prior approval is generation 1`)
+    assert.equal(preview.code,change==='apply' ? 'READY' : 'NO_IMPROVEMENT',`${change}: the pending action uses the applicable conclusion`)
+    assert.equal(preview.canApply,change==='apply',`${change}: canApply matches the pending action`)
+    assert.equal(preview.canRevert,true,`${change}: the prior approval can still be rolled back`)
+    assert.equal(typeof preview.token,'string',`${change}: preview issues the one-time credential`)
+    assert.equal(a.paper.state.orders[61].side,'Sell',`${change}: first tied raw position is a sell`)
+    assert.equal(a.paper.state.orders[63].side,'Sell',`${change}: second tied raw position is a sell`)
+    assert.equal(a.paper.state.orders[61].filledAt,a.paper.state.orders[63].filledAt,`${change}: fixture sells tie`)
+    const beforeOrderIds = a.paper.state.orders.map(order => order.id)
+    const beforeOrders = structuredClone(a.paper.state.orders)
+    const beforeDb = dbBytes(a)
+    const previewReport = reportFields(preview)
+    swapSells(a.paper.state.orders)
+    assert.notDeepEqual(a.paper.state.orders.map(order => order.id),beforeOrderIds,`${change}: fixture must change raw filled-order order`)
+    const ordinary = a.inspect()
+    assert.deepEqual(reportFields(ordinary),previewReport,`${change}: reordered raw input gives the same public report in the same instance`)
+    assert.equal('token' in ordinary,false,`${change}: an ordinary read never leaks the credential`)
+    assert.equal(ordinary.generation,1,`${change}: a read does not advance generation`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: ordinary read does not write trial storage`)
+    swapSells(a.paper.state.orders)
+    assert.deepEqual(a.paper.state.orders,beforeOrders,`${change}: fixture restores the exact raw order positions`)
+    assert.throws(()=>a.commit(voteFor(preview)),{code:'TRIAL_CONFIRM'},`${change}: restoring raw order cannot revive the confirmation invalidated by the same-instance read`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: rejected confirmation writes nothing`)
+    const after= a.inspect()
+    assert.equal(after.generation,1,`${change}: violated confirmation does not advance generation`)
+    assert.deepEqual(reportFields(after),previewReport,`${change}: restored report equals the original report`)
+    const reopened = a.open()
+    assert.equal(reopened.inspect().generation,1,`${change}: reopening keeps the unchanged generation`)
+    assert.throws(()=>reopened.commit(voteFor(preview)),{code:'TRIAL_CONFIRM'},`${change}: reopening cannot revive the invalidated approval`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: rejected replay after reopen writes nothing`)
+    const hidden = tieBoundaryCohort({ swapWins:change==='apply' })
+    const hiddenRawBeforePreview = structuredClone(hidden.paper.state.orders)
+    const hiddenPreview = hidden.inspect(true)
+    assert.deepEqual(hidden.paper.state.orders,hiddenRawBeforePreview,`${change}: hidden-input preview must not rewrite raw paper order`)
+    const hiddenReport = reportFields(hiddenPreview)
+    const hiddenDb = dbBytes(hidden)
+    assert.equal(hidden.paper.state.orders[0].claimedConfidence,0.95,`${change}: fixture starts with an outside-window confidence`)
+    hidden.paper.state.orders[0].claimedConfidence = 0.5
+    const hiddenRead = hidden.inspect()
+    assert.deepEqual(reportFields(hiddenRead),hiddenReport,`${change}: changing an outside-window order confidence leaves the report equal`)
+    assert.equal('token' in hiddenRead,false,`${change}: hidden-input ordinary read exposes no credential`)
+    assert.equal(hiddenRead.generation,1,`${change}: hidden-input ordinary read does not advance generation`)
+    assert.deepEqual(dbBytes(hidden),hiddenDb,`${change}: hidden-input ordinary read writes nothing`)
+    hidden.paper.state.orders[0].claimedConfidence = 0.95
+    assert.throws(()=>hidden.commit(voteFor(hiddenPreview)),{code:'TRIAL_CONFIRM'},`${change}: restoring an outside-window input cannot revive its invalidated confirmation`)
+    assert.deepEqual(dbBytes(hidden),hiddenDb,`${change}: hidden-input rejected confirmation writes nothing`)
+    assert.equal(hidden.inspect().generation,1,`${change}: hidden-input rejection does not advance generation`)
+  }
+  for (const change of ['apply','revert']) {
+    const a = tieBoundaryCohort({ swapWins:change==='apply' })
+    const voteFor = change==='apply' ? accept : rollback
+    const rawBeforePreview = structuredClone(a.paper.state.orders)
+    const preview = a.inspect(true)
+    assert.deepEqual(a.paper.state.orders,rawBeforePreview,`${change}: direct preview must not rewrite raw paper order`)
+    const vote = voteFor(preview)
+    const beforeOrders = structuredClone(a.paper.state.orders)
+    const beforeDb = dbBytes(a)
+    swapSells(a.paper.state.orders)
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CHANGED'},`${change}: a direct submit after a raw-order change is TRIAL_CHANGED`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: a changed first submit writes nothing`)
+    assert.equal(a.open().inspect().generation,1,`${change}: a changed first submit does not advance generation`)
+    swapSells(a.paper.state.orders)
+    assert.deepEqual(a.paper.state.orders,beforeOrders,`${change}: fixture restores the bound raw order`)
+    assert.throws(()=>a.commit(vote),{code:'TRIAL_CONFIRM'},`${change}: restoring the raw order cannot revive the consumed approval`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: replay after restore writes nothing`)
+    const reopened = a.open()
+    assert.equal(reopened.inspect().generation,1,`${change}: generation stays 1 after both refusals and reopen`)
+    assert.throws(()=>reopened.commit(vote),{code:'TRIAL_CONFIRM'},`${change}: reopen does not revive a directly consumed approval`)
+    assert.deepEqual(dbBytes(a),beforeDb,`${change}: rejected replay after reopen writes nothing`)
+  }
+})
 await s.run()

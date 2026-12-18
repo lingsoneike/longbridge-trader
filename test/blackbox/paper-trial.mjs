@@ -48,6 +48,22 @@ function f5Ledger(rounds = []) {
   rounds.forEach((round, i) => f5Round(paper, i + 31, round))
   return paper
 }
+function s5Ledger({ swapWins = false } = {}) {
+  const paper = trialLedger()
+  const start = bjTime('2026-12-07T10:00:00')
+  for (let i = 0; i < 501; i++) {
+    addPair(paper, 31 + i, start + Math.max(i - 1, 0) * 60000)
+    const [buy, sell] = paper.state.orders.slice(-2)
+    if (i === 0) buy.createdAt = new Date(start - 7 * 86400000).toISOString()
+    if (i === 1) buy.symbol = sell.symbol = '9988.HK'
+    if (swapWins ? (i === 0 || (i >= 2 && i <= 313)) : (i >= 1 && i <= 313)) {
+      sell.avgFillPrice = sell.notional = 105
+      sell.realizedPnl = 3
+      paper.state.cash.HKD += 6
+    }
+  }
+  return paper
+}
 const F5_EARLY = [
   { at: '2026-11-29T13:00:00.000' },
   { at: '2026-11-29T13:01:00.000' },
@@ -925,7 +941,130 @@ try {
     assert.deepEqual(readFileSync(dbT),dbTBeforeTie,'F5 tie week: preview, read, JSON and text must not write trial storage')
     await close()
   }
+  // S5: both fixtures start from generation 1 applied to the 30-round seed,
+  // then reload S1 (rollback) or S2 (trial). The HTTP layer rejects a direct
+  // on-disk order swap as unreplayable; a fresh restart replays the swapped
+  // valid ledger and must expose the same public report. The unchanged ledger
+  // remains a positive 200 then 400 control. Same-instance raw-order equality
+  // is covered by the unit trial suite.
+  for (const change of ['apply','revert']) {
+    await close()
+    const tag = `s5-${change}`, cellPaper = join(home(),`s5-paper-${tag}.json`), cellModel = join(home(),`s5-model-${tag}.json`)
+    const dbPath = cellModel + '.paper-trial.sqlite'
+    fixtureTime = bjTime('2026-11-29T12:00:00.000')
+    writeFileSync(cellPaper, JSON.stringify(trialLedger().state))
+    app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
+    const seed = await ok(preview)
+    assert.equal(seed.generation,0,`${tag}: seed is generation 0`)
+    assert.equal(seed.canApply,true,`${tag}: seed offers a trial`)
+    assert.equal((await ok(vote(seed.token,'apply'))).generation,1,`${tag}: seed apply commits generation 1`)
+    await close()
+    fixtureTime = bjTime('2026-12-17T15:00:00.000')
+    writeFileSync(cellPaper, JSON.stringify(s5Ledger({swapWins:change==='apply'}).state))
+    app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
+    const generation = 1
+    const beforeLearning = await observe('learning')
+    const originalRaw = readFileSync(cellPaper,'utf8')
+    const original = JSON.parse(originalRaw)
+    assert.equal(original.orders[61].side,'Sell')
+    assert.equal(original.orders[63].side,'Sell')
+    assert.equal(original.orders[61].filledAt,original.orders[63].filledAt,`${tag}: fixture sells tie`)
+    const originalIds = original.orders.map(order => order.id)
+    const swapped = JSON.parse(originalRaw)
+    ;[swapped.orders[61],swapped.orders[63]] = [swapped.orders[63],swapped.orders[61]]
+    assert.notDeepEqual(swapped.orders.map(order => order.id),originalIds,`${tag}: fixture changes raw sell order`)
+    const first = await ok(preview)
+    assert.equal(first.generation,generation,`${tag}: preview is on the expected generation`)
+    assert.equal(first.code,change==='apply' ? 'READY' : 'NO_IMPROVEMENT',`${tag}: S2 is ready and S1 is not an improvement`)
+    assert.equal(change === 'apply' ? first.canApply : first.canRevert,true,`${tag}: preview must offer ${change}`)
+    assert.equal(typeof first.token,'string',`${tag}: preview issues an approval credential`)
+    const { token, expiresAt, ...publicView } = first
+    assert.ok(token && expiresAt,`${tag}: preview carries credential metadata`)
+    const saved = existsSync(dbPath) ? readFileSync(dbPath) : null
+    assert.ok(saved,`${tag}: the seeded generation 1 is persisted`)
+    writeFileSync(cellPaper,JSON.stringify(swapped))
+    const panel = await ok(read)
+    assert.equal(panel.code,'LEDGER',`${tag}: direct disk swap is refused as unreplayable in the panel`)
+    assert.equal(panel.readOnly,false,`${tag}: the panel call is an operator read`)
+    assert.equal(panel.samples,null,`${tag}: unreplayable disk swap reports no samples`)
+    assert.equal(panel.canApply,false,`${tag}: unreplayable disk swap cannot apply`)
+    assert.equal(panel.canRevert,false,`${tag}: unreplayable disk swap cannot revert`)
+    assert.equal('token' in panel,false,`${tag}: panel report includes no credential`)
+    assert.equal('candidate' in panel || 'validation' in panel || 'followUp' in panel || 'followUpWeeks' in panel,false,
+      `${tag}: unreplayable disk swap returns no assessment or weekly report`)
+    const { readOnly: panelReadOnly, ...panelPublic } = panel
+    assert.equal(panelReadOnly,false)
+    assert.deepEqual(await observe(),panelPublic,`${tag}: the tool has the same public disk-drift fields as the panel without readOnly`)
+    assert.doesNotMatch(JSON.stringify(panel),/PRIVATE|P000|700\.HK|"token"|"expiresAt"/,`${tag}: disk-drift report leaks no private identifiers or credential`)
+    assert.deepEqual(readFileSync(dbPath),saved,`${tag}: consistent read after swap does not write trial bytes`)
+    writeFileSync(cellPaper,originalRaw)
+    const stale = await post(vote(token,change))
+    assert.equal(stale.status,400,`${tag}: restoring the raw order must not revive the invalidated ${change} confirmation`)
+    assert.equal(stale.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,generation,`${tag}: invalidated confirmation does not advance generation`)
+    assert.deepEqual(readFileSync(dbPath),saved,`${tag}: invalidated confirmation leaves trial bytes unchanged`)
+    const second = await ok(preview)
+    assert.equal(second.generation,generation,`${tag}: a fresh preview is still available after restoration`)
+    assert.equal(typeof second.token,'string',`${tag}: a fresh preview issues a new credential`)
+    assert.equal(second.code,first.code,`${tag}: restored ledger reproduces the original conclusion`)
+    const fresh = vote(second.token,change)
+    writeFileSync(cellPaper,JSON.stringify(swapped))
+    const direct = await post(fresh)
+    assert.equal(direct.status,409,`${tag}: changed raw order discovered only at submit must be TRIAL_CHANGED`)
+    assert.equal(direct.json.error.code,'TRIAL_CHANGED')
+    assert.deepEqual(readFileSync(dbPath),saved,`${tag}: changed first submit leaves trial bytes unchanged`)
+    writeFileSync(cellPaper,originalRaw)
+    const replay = await post(fresh)
+    assert.equal(replay.status,400,`${tag}: restoring raw order must not revive the consumed ${change} confirmation`)
+    assert.equal(replay.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,generation,`${tag}: refused direct submit and replay do not advance generation`)
+    assert.equal((await observe()).token,undefined,`${tag}: report does not expose a credential`)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: raw order changes and refused votes do not change trading learning state`)
+    assert.equal(readFileSync(cellPaper,'utf8'),originalRaw,`${tag}: simulated ledger bytes are restored and unchanged`)
+    assert.deepEqual(readFileSync(dbPath),saved,`${tag}: refused votes leave existing trial bytes unchanged`)
+    assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0,`${tag}: no real or fake order write`)
+    // A fresh process replays the reordered valid ledger; the public report is
+    // the same and the ordinary/tool views differ only by the panel readOnly flag.
+    writeFileSync(cellPaper,JSON.stringify(swapped))
+    await close()
+    app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
+    const reorderedPanel = await ok(read)
+    assert.deepEqual(reorderedPanel,{...publicView,readOnly:false},`${tag}: restart on reordered raw ledger keeps the same panel report`)
+    assert.equal('token' in reorderedPanel,false,`${tag}: ordinary reordered panel read leaks no credential`)
+    assert.deepEqual(await observe(),publicView,`${tag}: restart on reordered raw ledger keeps the same tool report`)
+    const restarted = await ok(preview)
+    const { token: restartToken, expiresAt: restartExpiresAt, ...restartPublic } = restarted
+    assert.ok(restartToken && restartExpiresAt,`${tag}: reordered restart can still preview its action`)
+    assert.deepEqual(restartPublic,publicView,`${tag}: reordered restart preview has the same public fields`)
+    assert.equal(restartPublic.generation,generation)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: reordered restart does not change trading learning state`)
+    // Positive control on the unchanged original ledger: one confirmation is
+    // accepted (200), then the exact replay is rejected (400) with no further write.
+    await close()
+    writeFileSync(cellPaper,originalRaw)
+    app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: unchanged restart keeps trading learning state`)
+    const control = await ok(preview)
+    assert.equal(control.generation,generation,`${tag}: unchanged control is still generation 1`)
+    assert.equal(control.code,first.code,`${tag}: unchanged control keeps the original conclusion`)
+    const controlVote = vote(control.token,change)
+    const accepted = await post(controlVote)
+    assert.equal(accepted.status,200,`${tag}: unchanged original ledger accepts the ${change} once`)
+    assert.equal(accepted.json.data.generation,2,`${tag}: accepted control advances to generation 2`)
+    assert.equal(accepted.json.data.change,change,`${tag}: accepted control records the requested action`)
+    const afterAcceptDb = readFileSync(dbPath)
+    const controlReplay = await post(controlVote)
+    assert.equal(controlReplay.status,400,`${tag}: replay of the accepted unchanged control is rejected`)
+    assert.equal(controlReplay.json.error.code,'TRIAL_CONFIRM')
+    assert.equal((await observe()).generation,2,`${tag}: replay does not add another generation`)
+    assert.equal((await observe()).token,undefined,`${tag}: ordinary read after control exposes no token`)
+    assert.deepEqual(readFileSync(dbPath),afterAcceptDb,`${tag}: rejected control replay leaves trial bytes unchanged`)
+    assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,original.orders,`${tag}: positive control does not reorder paper fills`)
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: positive control changes only trial scoring state, not trading learning state`)
+    assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0,`${tag}: positive control performs no broker order write`)
+    await close()
+  }
   await close()
   assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0)
-  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged; F5 weekly follow-up tool/panel/preview agree on eight weeks, only-empty and only-earlier cases, Chinese text names every non-empty Monday with direction and both worse weeks, cross-week consistent reads keep the original revert credential, expiry/mode fences write nothing, rollback reverses follow-ups, replays 400 and simulated orders unchanged')
+  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged; F5 weekly follow-up tool/panel/preview agree on eight weeks, only-empty and only-earlier cases, Chinese text names every non-empty Monday with direction and both worse weeks, cross-week consistent reads keep the original revert credential, expiry/mode fences write nothing, rollback reverses follow-ups, replays 400 and simulated orders unchanged; S5 seeded S1/S2 direct disk swaps are LEDGER/refused, restored old tickets are 400/409, fresh restart on reordered ledger keeps the same panel/tool report, unchanged control applies/reverts once 200 then replay 400 without broker or learning writes')
 } finally { Date.now=wall; await close(); fake.restore(); cleanup() }

@@ -1242,6 +1242,73 @@ try {
 
 `node scripts/verify-investment.mjs --record`（12 月 17 日 23:30–23:32，北京时间）一次通过 15 个目标、71/71 条命令，检查期间指纹未变。次日 `node scripts/verify-investment.mjs --check run-2026-12-17T15-30-48-287Z.md` 与[回执](evidence/run-2026-12-17T15-30-48-287Z.md)匹配，SHA256 `01d8f4911963bb7c631010fd0dd298c6e691b487dc5f0b10fe6fb044401e3e22`，未重复计次。4.1 五个文件摘要复核一致；`openspec validate --changes --strict` 12/12，`git diff --check` 通过。交付的两处运行时代码只在原模拟复盘报告中追加统计和中文说明，未改交易入口、权限、账本或训练，未发现私人数据。周报变更通过；上述同刻留存问题另行处理。测试不证明长期学习有效，也不表示已部署或连接真实券商。
 
+### 2026-12-18 · Flash 实施 stabilize-paper-trial-ties（1.1–3.2）
+
+**1.1 / S1、S2 夹具与旧版红证（待验 → 已落地）**
+
+- 版本：改动前 `lib/paper-trial.js` SHA256 `a3b81f16e172a92f0f58ac8780c14e4c00c26922a8a6280d234fbd2bc02ed16e`、`test/unit/paper-trial.mjs` `7fc0679caf98340608de835dde824a8f4a682e0bcc81bf34c5c64f262e3e82ab`、`lib/learning.js` `cf9ad76ef22e69db1597b5aeb74ca02887b1d5057f005285a2a2088d4c47049f`，与“待修复 D01”记录一致。
+- 内容：仅在单测末尾、`await s.run()` 前新增 `tieBoundaryCohort` 与 S1、S2。S1 使用原 D01 的 30 轮初始试用 + 501 轮后续（P000062 负、P000064 胜，紧接 312 胜再 187 负，仅首轮早一周决策），分别以原序、整表倒序、仅交换两条卖单、仅交换两条买单及固定种子乱序读取（复核后补乱序）。锁定 `samples=500`、`older=31`、`excluded=0`、`followUp.n=500`、`quality.training=350/reserved=150/overlaps=0`、`candidate.span=0.42`、当前模型 `parameters.span=0.42`、验证 `0.808201 → 0.808201`、`NO_IMPROVEMENT`、`canApply=false`、`canRevert=true`、12-07 周 `n=500` 而 11-30 周为空，及无法应用、生成代次不变、不写库。S2 保持编号/时间、按实修正双边金额、只互换这两轮胜负（P000062 胜、P000064 负，后面 312 胜）；锁定 `READY`、`canApply=true`、`canRevert=true`、验证 `0.808201 → 0.791210`、总对照 `0.326736 → 0.310249`、唯一非空周 `n=500`、`older=31`，同样要求各排列一致且未确认不推进代次。
+- 证据类型及复验：合成临时账本单测；`node test/unit/paper-trial.mjs > /tmp/red-s12.txt 2>&1`（退出码 1，属预期旧版失败）。旧版 `FAIL S1… reverseAll: candidate must not improve`（实际 `READY`，期望 `NO_IMPROVEMENT`），以及 `FAIL S2… reverseAll: the retained loss is followed by enough improvement for evaluation`（实际 `NO_IMPROVEMENT`，期望 `READY`）；42 项中 2 项失败、40 项通过，包括旧 F1–F4。原序在这两组恰好都通过，证明只测原序会漏掉“同刻输入顺序决定入选者”；两个方向的失败均来自整表倒序，符合预期。
+- 失败、未验证边界与下一步：此时尚未改运行时代码，红证保留；下一步补 S3/S4，再仅改有效样本入选处。未验证安装版/桌面/真实券商；本记录不表示已通过验收。
+
+**1.1 复核加固（按主代理复核改正后重跑）**
+
+- 同一实例的确认绑定：S1 改为 `const trial = a.open()` 后先 `trial.inspect()`，再 `trial.inspect(true)` 取得预览，断言 `typeof preview.token === 'string'` 且非空，然后由同一个 `trial.commit(accept(preview))` 提交应用票并断言 `TRIAL_CONFIRM`。不再用两个新实例导致无票的恒真拒绝；预览与普通读的公共报告深等，拒绝后库字节、代次仍不变。
+- 区分候选与当前模型：`candidate` 纳入 `STABLE_REPORT_KEYS`；旧文案把 `parameters.span` 当作候选是错误的。独立读取旧版 S1 得 `candidate={span:0.42,second:0.6,third:0.4}`、`parameters` 同；旧版 S2 得 `candidate={span:0.41,second:0.6,third:0.4}`，而 `parameters` 仍是当前模型 `{span:0.42,second:0.6,third:0.4}`。单测现分别断言二者，并改正 S2 的结论文案为“互换同刻胜负后保留同一批样本，得到 READY 候选”，不再把保留亏损说成改进原因。
+- 固定种子乱序：新增 `fixedSeedShuffle`（mulberry32，种子 `0x5eed1234`，按 Fisher–Yates 就地重排原始 `orders`），作为 S1/S2 的 `fixedSeedShuffle` 变体；断言原数组确实被改变，并验证所有公共报告一致，防止只对三种手工换位巧合通过。
+- 只换卖单 ID 的 S2 变体：在原 S2（旧轮胜、新轮负）上仅互换 `orders[61].id` 与 `orders[63].id`，位置、金额、时间、决策周均不动；断言 P000064 带旧周胜、P000062 带新周负。旧版按原始次序仍保留新轮负而错误 `READY`，修复后按完整 ID 应丢 P000062、留 P000064+499 更晚：`NO_IMPROVEMENT`、`canApply=false`、`canRevert=true`、`candidate/parameters.span=0.42`、验证 `0.808201 → 0.808201`、总对照 `0.325026 → 0.308653`、质量 `training=350/reserved=150/symbols=1/decisionDays=2`、11-30 周 1 轮（`0.005256 → 0.010201`）和 12-07 周 499 轮（`0.325667 → 0.309251`）。
+
+**1.2 / S3 边界夹具（旧版红 → 修复后绿）**
+
+- 新增五类 `S3` 场景（六种排列是场景①内的六个循环）：① 三个跨标的卖单同刻（短 ID `P02/P10/P2`，各在不同决策周），遍历六种卖单排列，断言只留 `P10` 与 `P2`，核对两周 `n=1/499`、决策日/标的数、前后误差、质量、`older=31`、只读不写；② 将 `P02` 的卖出调晚 1 ms，断言留 `P2` 与 `P02`、丢 `P10`，其旧周胜使 11-23 周非空（n=1，`0.005256 → 0.010201`），12-07 周 n=499，总 `0.431046 → 0.407605`、`candidate.span=0.39`；③ 501 个无并列回合正/倒序两份账本公共字段逐个深等，保留末尾 500、`older=31`、总 `0.576396 → 0.543265`；④ 后加 2 个 unverified 与 1 个 flat 不占 500 名额，排除计数仍为 `unverified=2,flat=1`，有效 500 分两周各 250；⑤ 33 个有效回合（含同刻跨标的并列）不足窗口时全部保留、`HOLDOUT_EXHAUSTED` 不可应用、质量 `training=23/reserved=10/overlaps=7/symbols=2`，原序/互换/倒序在同一时刻重开公共字段深等。
+- 修复前证据：`node test/unit/paper-trial.mjs > /tmp/red-s3d.txt 2>&1`（退出 1），47 项中 3 项失败：S1、S2 及 S3 六种排列的第二个排列 `P10,P02,P2` 断言失败（实际 `followUp {before:0.431046,after:0.407605}`，期望 `{0.432756,0.409201}`，即旧代码误留 P02 而不是 P2）；晚 1 ms、无并列、排除项、不足 500 及旧 F1–F4 通过，说明保持项成立且新测试能定位错误入选者。
+- 修复后证据：仅在 `lib/paper-trial.js` 的有效样本形成后、截断前加入 `samples.sort((a,b) => a.at - b.at || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0))`（完整字符串字典序，不解析数字；排序的是新建 `samples` 数组）。`node test/unit/paper-trial.mjs > /tmp/green-unit1.txt 2>&1` 退出 0，47/47 通过，S1/S2/S3 全部转绿、旧 F1–F4 通过。
+
+**1.3 / S4 保持夹具（旧版与修复版均通过）**
+
+- 版本：基线 `HEAD f7582fa`；本项结束时 `lib/paper-trial.js` SHA256 `dc8f39a6e520a32bd38ca9be33466475a890e8501afef1b3a2a6d91976ceea63`、`test/unit/paper-trial.mjs` `357dd2c44b76e5de623ebe9d19b129828d8c2d6cc9c4dc6cdfe873b348cbcc95`。只新增合成单测，不改权限、排除规则或运行时代码。
+- S4 同标的歧义与跨标的独立：在 generation 0 的 30 个基线回合后加三轮（2026-12-07T10:00:00 北京时间 T）：A（700.HK）09:00 决策并成交买入、T 卖出亏损；B（700.HK）T 买入并在 10:01 卖出盈利；C（9988.HK）09:30 买入并在 T 卖出。A 先平仓、B 紧接同刻再开仓，构成同标的歧义周期，整条只计 `timing=1`；C 在不同标的同时平仓仍是独立有效回合。原序与整表倒序都断言 `READY`、`canApply=true`、`canRevert=false`、`samples=31`、`excluded=1`、`older=0`、`quality.reasons={timing:1,其余0}`、`training=21/reserved=10/overlaps=0/symbols=2/decisionDays=2`、验证 `n=10,0.774756→0.728401`、`parameters.span=0.45` 与 `candidate.span=0.42` 分离；普通读无 token、不建也不写库。
+- S4 重复卖单编号：加两个正常有效回合后，把 `orders[63]` 的卖单 ID 改成与 `orders[61]` 相同的 `P000062`，确认两条 Sell 共用该编号。旧、新实现均返回 `LEDGER`、`canApply=false`、`canRevert=false`、`samples/excluded/older=null`，`quality/candidate/validation/followUp/followUpWeeks/token` 均缺席，仅 `parameters` 仍为当前模型。`inspect()` 与 `inspect(true)` 公共报告深等；同实例分别提交 tokenless apply/revert 均 `TRIAL_CONFIRM`，库字节不变，重开仍 `LEDGER`（不去重、不补候选、不写周表）。
+- S4 训练边界并列：在 `followUpBase()`（已应用至 generation 1）后的 500 个有效回合为 30 基线 + 470 新回合，`training=350/reserved=150`。新回合计 j=0..469、round=31+j：j<319 在 11-30 买且结束于同日前 319 分钟；j=319（round 350，9988.HK，买 `P000699`、卖 `P000700`）在 12-01 10:00 决策并结束于 T=`2026-12-07T12:00:00`；j=320（round 351，700.HK，买 `P000701`、卖 `P000702`）在 12-02 10:00 决策并结束于同一 T；j>320 在 T 后逐分钟决策/结束。因此第 350 条（训练末轮）与第 351 条（验证首轮）同为 T 结束、跨标的均有效，验证首轮决策（12-02 10:00）不晚于截止 T，构成真实 1 个重叠。断言 `OVERLAP`、`canApply=false`、`canRevert=true`、`samples=500`、`excluded=0`、`older=0`、`parameters.span=0.42`、`quality={reasons:全0,open:0,training:350,reserved:150,overlaps:1,minTraining:20,minFresh:8,symbols:2,decisionDays:5}`——其余量化条件均满足，唯一阻断是重叠；`candidate/validation` 缺席、`followUp={n:470,before:0.290863,after:0.276767}`、11-30 周 `n=321/decisionDays=3/symbols=2/0.290256→0.276201`、12-07 周 `n=149/decisionDays=1/symbols=1/0.292169→0.277986`。普通读无 token；`inspect(true)` 因仍可回滚而给非空 token，但同实例 `commit(accept(preview))` 为 `TRIAL_CONFIRM`，读和拒绝均不改字节、代次保持 1。首次夹具尝试因边界两轮同为 700.HK 被正确计为同标的歧义（`excluded=1,timing=1`），已改为不同标的，未把该错误夹具充作通过证据。
+- 红/保持/绿证据：用原版 `git show HEAD:lib/paper-trial.js` 在系统临时目录独立副本跑同一套测试，退出 1、`3/50` 失败，恰为 S1、S2、S3 六种排列；三个 S4 以及旧 F1–F4 全部通过，证明 S4 锁定既有排除、认证拒绝与 OVERLAP 语义未被修复改变。在原副本运行 `node test/unit/paper-trial.mjs` 退出 0、`50 paper-trial checks passed`（47+3）。未验证黑盒 S5、更新后的 D01/D02 文案与五套回归，下一步执行 S5 与文档 2.2。
+
+**2.1 / 仅有效样本定序（绿）**
+
+- 生产改动仅位于 `lib/paper-trial.js:98-102` 的 `outcomes`：在 `cycles(fills)` 完成全部资格/歧义/证据/盈亏校验并 `samples.push({ ...row, opened })` 之后、`samples.slice(-MAX_SAMPLES)` 之前执行 `samples.sort((a,b) => a.at - b.at || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0))`。先按结束毫秒升序，再按完整卖单 ID 字符串 ASCII 升序，不解析数字；不是按决策周、盈亏或起始顺序。`samples` 为新数组，`filledOrders` 返回过滤后的新数组，原始 `paper.state.orders` 未被重排。
+- 保持项：未改 `outcomes` 中任何一条有效性规则（`entry.qty/tied/count/side/createdAt/confidence/evidence/pnl/flat/mismatch`），未改 `slice(-500)` 的窗口语义；`inputDigest:digest(fills)` 仍基于原排序的完整成交集合（`lib/paper-trial.js:104`），未用排序后的 `samples` 代替。`lib/learning.js` SHA256 仍为改动前记录的 `cf9ad76ef22e69db1597b5aeb74ca02887b1d5057f005285a2a2088d4c47049f`，`git diff --quiet -- lib/learning.js` 退出 0；`git diff --name-only` 只有验收记录、`lib/paper-trial.js`、任务清单、单测四个文件。最终 `lib/paper-trial.js` `dc8f39a6e520a32bd38ca9be33466475a890e8501afef1b3a2a6d91976ceea63`；单测 `357dd2c44b76e5de623ebe9d19b129828d8c2d6cc9c4dc6cdfe873b348cbcc95`。
+- 复验：`node test/unit/paper-trial.mjs`（退出 0）`50 paper-trial checks passed`；S1/S2 五类输入变体、S3 六排列/晚 1ms/无并列/排除/不足 500、S4 三项以及旧 F1–F4、旧权限/存储/确认拒绝全部通过。S4 复跑原版为保持通过，原版失败仅 3 项（S1、S2、S3 第二排列）。未验证 S5 黑盒、D01/D02 更新与最终五套回归，下一步 2.2、3.1、3.2。
+
+**2.2 / D01、D02 规则同步（完成）**
+
+- 版本：`docs/investment-goals.md` 改后 SHA256 `ff6ee9f0525d21f0f857be0621990132c9179118531826696f4823c214975706`；工作区为独立副本，未提交。D01 将旧的“跨标的同刻结束卡在留存边界时沿用旧筛选口径，入选集合可能随输入顺序改变”替换为“先定序再截断”：卖清结束时刻升序、同毫秒完整卖单编号 ASCII 字符串升序，不解析数字、不按决策周/盈亏/起始顺序，跨标的同刻也按固定全序取舍且不因原始输入顺序、展示顺序或重开而变。D02 在一次性确认绑定的完整回合输入中补明“原始成交次序”，并写明同实例仅互换同刻卖单、报告字段完全相同时仍作废旧确认，恢复不能复活。其余目标、历史证据未删；与 `HEAD` 对照目标编号均 15 个（A01–A07、B01–B03、C01–C03、D01、D02）且逐个一致。
+- 复核：S1、S2 各自的原序、仅换两卖单、仅换两买单、倒序、固定种子乱序仍同报。仅交换卖单编号而非记录位置是另一个反例，预期入选回合随编号改变。S3 六排列只留 `P10`、`P2`，晚 1ms、无并列、排除项、不足 500 全绿；S4 同标的歧义、跨标的独立、重复 ID 的 LEDGER、训练边界 OVERLAP 全绿。
+
+**3.1 / S5 确认隔离、恢复与两套夹具（完成）**
+
+- 版本：`lib/paper-trial.js` SHA256 `dc8f39a6e520a32bd38ca9be33466475a890e8501afef1b3a2a6d91976ceea63`（生产代码未再改）；`test/unit/paper-trial.mjs` `af6f47d7cf143700e614c8f5c946e03757c0ed36d32fa037ce5254d066a03273`；`test/blackbox/paper-trial.mjs` `eaf01e243075c2b7453de57f880108b86d5e067fb32b75e45f3b5cf4c127d652`；`lib/learning.js` 仍未改（`cf9ad76ef22e69db1597b5aeb74ca02887b1d5057f005285a2a2088d4c47049f`）。
+- 单测 `S5`：可试用 S2 与可回滚 S1 各运行。预览后互换两条同刻卖单，用**同一实例** `a.inspect()` 普通读取：报告公共字段深等、无凭据、代次 1、库字节不变；恢复次序后旧预览票据提交必须 `TRIAL_CONFIRM`、库与代次不变，重新 `a.open()` 也不能复活。同一循环再把 500 条窗口外最旧订单的 `claimedConfidence` 从 `0.95` 临时改为 `0.5`（不换序），同实例读到的报告仍同值、无凭据且不写库；恢复 `0.95` 后该旧票仍拒绝。独立直接提交组：预览→互换→同票提交 `TRIAL_CHANGED`、库/代次不变→恢复→同票重放 `TRIAL_CONFIRM`。仅独立的未变化正对照可成功一次。另断言预览不得重排原始 `paper.state.orders` 或改写原始条目。最终 `node test/unit/paper-trial.mjs` 退出 0、`51 paper-trial checks passed`。
+- 黑盒 S5：黑盒首稿误把外部磁盘换序当同报告，实际按现有账本回放保护返回 `LEDGER`（`samples:null`、不可试用/回滚、无候选/周报/凭据）；未放松生产，改为三路。① 磁盘保护：先用 2026-11-29 的 30 条种子应用到 gen1，关闭并载入 S1/S2 501 轮夹具；预览后仅外部互换同刻 `orders[61]`/`orders[63]`，面板与 `lb_observe` 工具报告一致为 `LEDGER`、无敏感字段；恢复文件后旧票仍拒绝，库字节不变。S1 可回滚、S2 可试用分别核对 `NO_IMPROVEMENT`/`READY` 与资格字段。② 提交保护：全新预览后首次提交前换序，返回 409 `TRIAL_CHANGED` 且不写库；恢复后重放同票 400 `TRIAL_CONFIRM`；独立不变正对照则 200 应用/回滚一次、代次推进再重放 400，无凭据或二次推进。③ 重启报告：仅外部换序的账本独立重启后，面板与工具周报与未改序公共报告及复开预览一致（不把被回放保护拒绝的磁盘变更称为已接受），无凭据泄露；恢复后正常。全程临时目录、假券商，学习记录不变、假券商零提交/零撤单，拒绝时评分库与账本字节不变；S1/S2 均退出通过。
+
+**3.2 / 五套回归与交接核对（完成，最终勾选前复核）**
+
+- 2026-12-18 在本独立副本、Node `v24.18.0` 执行。版本/预期/结果：① `node test/unit/paper-trial.mjs`，预期 51 项含 S1–S5 全过，实际退出 0、`51 paper-trial checks passed`（S1/S2 红证、S3 旧红与 S4 原版保持见上）；② `node test/blackbox/paper-trial.mjs`，预期全部既有、F5 周报及 S5 两套夹具通过且零真实/假券商写入，实际退出 0、完整 `PASS`（含 S5 汇总）；③ `node test/unit/learning.mjs`，预期学习候选/重放语义不变，实际退出 0、`50 learning checks passed`；④ `node test/unit/paper-evaluation.mjs`，预期原账本与评价规则保持，实际退出 0、`29 paper-evaluation checks passed`；⑤ `node test/unit/observe.mjs`，预期只读观察输出保持，实际退出 0、`10 unit-observe checks passed`。`openspec validate stabilize-paper-trial-ties --strict` 实际退出 0、`Change 'stabilize-paper-trial-ties' is valid`。测试前后三份代码/测试 SHA256 一致；`git diff --check` 退出 0。
+- 权限与范围核对：`git diff --name-only` 仅 `docs/investment-acceptance.md`、`docs/investment-goals.md`、`lib/paper-trial.js`、`openspec/changes/stabilize-paper-trial-ties/tasks.md`、`test/blackbox/paper-trial.mjs`、`test/unit/paper-trial.mjs` 六个授权文件；`git diff --quiet -- lib/learning.js` 退出 0；未改权限、交易入口、调度、授权、模型（除入选顺序外）或 4.1/4.2；未提交、未推送、未运行全量，无真实账户调用。M1–M6 的独立反向复验与最终裁定仍归主代理 4.1，本记录不代替该门。
+
+### 2026-12-18 · 主代理交叉复验 stabilize-paper-trial-ties（4.1）
+
+- 基线 `f7582fac28020ceb7c05ba3382785f86850017ff`。GLM 复算 350/150 切分及误差，Qwen 检查确认、到期和脱敏，第二位 Flash 检查反例。主代理退回后开发补齐同实例观察、候选与当前值分离、乱序、仅换卖单编号及窗口外变化。交接记录中两处表述已按断言纠正：仅交换买单位置不改变结论；被拒绝的旧确认恢复后没有一次成功机会。
+- 主代理独立复算：基线只换下标 61/63 的卖出记录，S1/S2 的可试用结论即向相反方向翻转。修复后两组各 28 种排列，送评的完整编号序列均为 P000064 至 P001062 的偶数；S1 训练 313 胜、候选 0.42，验证 0.808201 → 0.808201，不准试用；S2 训练 312 胜、候选 0.41，验证 0.808201 → 0.791210，只表示可以预览后人工确认。501 个回合同刻结束，7 种输入排列含等价时区表示，验证集 150 个重叠，仍拒绝。
+- 额外矩阵（系统洛杉矶、桌面东京）：6 个不同决策周的并列编号 P02、P10、P2、P9007199254740992、P9007199254740993、P99，延迟 1 ms 取无/第 1/第 4 个，留位 0–6、原序/倒序/固定乱序共 8 种，末尾另有未核实项。按预定周归属核对 168 组，基线各错 80，修复后各错 0。另检验 27+3 回合全部保留，验证尾部三卖单六种排列的历史摘要从 6 种变为 1 种；旧代码写入的六份历史在新版重开不被改写，旧确认不能复活，新预览回滚保留原历史。
+- 旧周报 528 组/4,224 行分别通过（去周字段摘要 `756a858d223ca8fbc6fcfe2fc1842ea1620d797fe5bcb66136183a1e5c339e17`），两环境各 6 种观察到变化后恢复的旧确认均失效。临时 HTTP、假券商跨周对照：试用与回滚分别在 119999 ms 同票并发四次仅一次 200、三次 400；在 120000 ms 普通读取后四次全 400。
+- 反向复验：`node --import` + `node:module.registerHooks` 各自新进程只替换 `lib/paper-trial.js` 一处，跑 `test/unit/paper-trial.mjs`。M1 去次键、M2 反转、M3 数字后缀、M4 先截断、M5 原始成交加编号次键、M6 取消重叠拒绝分别触发 4、5、2、4、1、3 项断言失败，分别命中 S1/S2、S1/S2、S3、S1/S3、S5、S4。M5 在 50 项时漏检，最终同实例读后恢复检查检出；额外仅将 `inputDigest` 改为摘要末 1,000 条成交也只在 S5 的窗口外反例中失败。各次唯一命中，无加载/语法错误；前后 3.1 四份文件 SHA256 不变，观察工具 `lib/tools/observe.js` 亦不变。
+- 仅写磁盘会触发回放保护，不作为同值换序的证明。另在临时进程加载 `index.js` 时于 `createPaperTrial` 调用前捕获合成账本引用，未改权限或检查逻辑。按 S1/S2 同步互换内存和临时磁盘中的两条卖单：面板或工具各自单独读取保持报告相同，恢复后旧确认 400；直接提交 409 再 400；不变正对照 200 再 400。两运行时均通过，拒绝无评分或账本改写，假券商零写。再独立注入 M5，试用/回滚 × 面板/工具/直接共六个进程各命中一次，均错误返回 200 而触发对应断言。
+- 交接后以系统 Node v24.18.0 和桌面 Electron 内置 Node v24.22.3（`ELECTRON_RUN_AS_NODE=1`）在临时目录分别重跑 3.2 五条测试命令：每套 51 + 50 + 29 + 10 = 140 项单测及试用黑盒通过。仅是合成回归，不是实盘、真实历史收益或长期模型有效性证据。
+
+### 2026-12-18 · 主代理最终裁定 stabilize-paper-trial-ties（4.2）
+
+- 通过。`node scripts/verify-investment.mjs --record` 在 Node v24.18.0 执行 15 项设计目标对应的 71/71 条命令，退出码全为 0。票据恢复测试中的损坏签名丢弃提示是拒绝路径，不是实际订单。`node scripts/verify-investment.mjs --check run-2026-12-18T04-04-36-306Z.md` 核对全部命令和源码指纹 `9f34e248eab1e7baeb048fa97a1f1c3a8da3294a90920a129449d1e3a9c04979` 匹配，不重复计为执行。`openspec validate --changes --strict` 13/13，`git diff --check` 无错误。
+- 只交付 3.2 的六个文件和离线回执。运行时代码仅增加一条有效样本排序和注释；原始成交按时间排序后仍保留同毫秒记录的输入次序，故同毫秒换序可以使旧确认失效，不应推断任意两个不同时刻的记录交换位置也一定使确认失效。复核新增内容未见账户数据或凭据。没有更改交易权限、模型参数或调度，没有部署或发送券商指令。长期实测与真实收益不在本次结论内。
+
 ## 后续记录格式
 
 每一步追加 **日期与编号 → 版本或摘要 → 完成内容 → 证据类型及复验命令 → 实测结果与预期对照 → 失败、未验证边界和下一步**。保留历史结论，不用新一次成功覆盖旧失败。没有验收凭证时写“待验”，不能写“已通过”。
