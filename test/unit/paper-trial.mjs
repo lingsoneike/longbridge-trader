@@ -609,9 +609,21 @@ s.test('F1: one improving overall follow-up hides opposite weekly directions in 
     // (4 * 0.808201    + 4 * 0.010201)    / 8 = 0.409201
     assert.deepEqual(view.followUp, { n:8, before:0.432756, after:0.409201 }, `${name}: overall total still improves on the same 8 rounds`)
   }
-  const withoutWeeks = name => { const { followUpWeeks, ...rest } = report[name]; return rest }
-  assert.deepEqual(withoutWeeks('A'), withoutWeeks('B'), 'existing public report stays identical between A and B')
-  assert.deepEqual(withoutWeeks('B'), withoutWeeks('C'), 'existing public report stays identical between B and C')
+  const withoutNewReadTimeViews = name => {
+    const { followUpWeeks, sampleCoverage, ...rest } = report[name]
+    return rest
+  }
+  assert.deepEqual(withoutNewReadTimeViews('A'), withoutNewReadTimeViews('B'), 'existing public report stays identical between A and B')
+  assert.deepEqual(withoutNewReadTimeViews('B'), withoutNewReadTimeViews('C'), 'existing public report stays identical between B and C')
+  const prior = { n:30, training:26, reserved:4, overlaps:4 }
+  assert.deepEqual(report.A.sampleCoverage, coverageFor(F1_MONDAYS, {
+    rows:{ 5:{ n:8, training:0, reserved:8, overlaps:0 } }, prior,
+  }), 'A retains all eight new rounds in the November 30 week; only four old reserved rounds overlap')
+  for (const name of ['B','C']) {
+    assert.deepEqual(report[name].sampleCoverage, coverageFor(F1_MONDAYS, {
+      rows:{ 5:{ n:4, training:0, reserved:4, overlaps:0 }, 6:{ n:4, training:0, reserved:4, overlaps:0 } }, prior,
+    }), `${name}: the same eight new rounds split into two weekly rows; the old report is unchanged`)
+  }
   const expected = { A:f1Weeks(), B:f1Weeks(), C:f1Weeks() }
   expected.A[5] = f1Week(5, { n:8, decisionDays:2, symbols:1, before:0.432756, after:0.409201 })
   expected.A = { weeks:expected.A, prior:0, weeksWithSamples:1 }
@@ -722,6 +734,10 @@ s.test('F3a: change on a Monday boundary, then a frozen ledger ages out after ni
   const phases = ['before','before','before','before','before','before','before','change']
   const expected1 = f3Weeks(mondays, phases, { 7:{ ...F1_LOSS_CELL } })
   assert.deepEqual(view1.followUpWeeks, { weeks:expected1, prior:0, weeksWithSamples:1 }, 'the change week is the current week and only its first Monday is the change phase')
+  assert.deepEqual(view1.sampleCoverage, coverageFor(mondays, {
+    rows:{ 7:{ n:1, training:0, reserved:1, overlaps:0 } },
+    prior:{ n:30, training:21, reserved:9, overlaps:9 },
+  }), 'the new round is a non-overlapping reserved sample in the change week; nine old reserved rounds remain prior overlaps')
   a.env.time += 3600000
   assert.deepEqual(a.open().inspect(), view1, 'reading again later in the same week changes nothing')
   a.env.time = bj('2027-01-25T10:00:00.000')
@@ -733,8 +749,11 @@ s.test('F3a: change on a Monday boundary, then a frozen ledger ages out after ni
   const nextMondays = ['2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18','2027-01-25']
   const expected2 = f3Weeks(nextMondays, Array(8).fill('after'))
   assert.deepEqual(view2.followUpWeeks, { weeks:expected2, prior:1, weeksWithSamples:0 }, 'stored samples never expire, but the change week has slid out of the eight displayed weeks and is counted as prior')
-  const { followUpWeeks: w1, ...rest1 } = view1
-  const { followUpWeeks: w2, ...rest2 } = view2
+  assert.deepEqual(view2.sampleCoverage, coverageFor(nextMondays, {
+    prior:{ n:31, training:21, reserved:10, overlaps:9 },
+  }), 'when the change week ages out, all 31 retained samples are prior with the same global bins and nine old overlaps')
+  const { followUpWeeks: w1, sampleCoverage: c1, ...rest1 } = view1
+  const { followUpWeeks: w2, sampleCoverage: c2, ...rest2 } = view2
   assert.deepEqual(rest2, rest1, 'only the weekly window changed; every other field is identical')
 })
 s.test('F3b: earliest-week boundaries use the Beijing decision instant and the change week can slide out',()=>{
@@ -1532,5 +1551,612 @@ s.test('S5: raw-order changes invalidate an approval without changing the same i
     assert.throws(()=>reopened.commit(vote),{code:'TRIAL_CONFIRM'},`${change}: reopen does not revive a directly consumed approval`)
     assert.deepEqual(dbBytes(a),beforeDb,`${change}: rejected replay after reopen writes nothing`)
   }
+})
+
+// review-paper-sample-coverage: expected retained-cohort distribution. Every
+// count is hand-derived from the fixture below; the helper only lays out the
+// eight fixed Beijing Monday rows and the earlier-than-window bucket.
+const COVERAGE_ZERO = Object.freeze({ n:0, training:0, reserved:0, overlaps:0 })
+function coverageFor(mondays = F1_MONDAYS, { rows = {}, prior = {} } = {}) {
+  const weeks = mondays.map((monday, i) => ({
+    monday, current:i === mondays.length - 1, ...COVERAGE_ZERO, ...(rows[i] ?? {}),
+  }))
+  return { weeks, prior:{ ...COVERAGE_ZERO, ...prior }, weeksWithSamples:weeks.filter(week => week.n > 0).length }
+}
+function assertCoverageTotals(view) {
+  const { weeks, prior } = view.sampleCoverage
+  assert.deepEqual({
+    n:weeks.reduce((sum,week) => sum + week.n,prior.n),
+    training:weeks.reduce((sum,week) => sum + week.training,prior.training),
+    reserved:weeks.reduce((sum,week) => sum + week.reserved,prior.reserved),
+    overlaps:weeks.reduce((sum,week) => sum + week.overlaps,prior.overlaps),
+  },{
+    n:view.samples, training:view.quality.training, reserved:view.quality.reserved, overlaps:view.quality.overlaps,
+  },'displayed weeks plus prior must conserve retained samples and all three pre-split bins')
+}
+function legacyReport(view) {
+  const { sampleCoverage, ...legacy } = view
+  return legacy
+}
+s.test('V1: initial reads at 0/1/28/29 keep legacy numbers and expose only retained pre-split buckets',()=>{
+  const cases = [
+    { n:0, training:0, reserved:0, code:'NOT_ENOUGH_SAMPLES', canApply:false },
+    { n:1, training:0, reserved:1, code:'NOT_ENOUGH_SAMPLES', canApply:false },
+    { n:28, training:19, reserved:9, code:'NOT_ENOUGH_SAMPLES', canApply:false },
+    { n:29, training:20, reserved:9, code:'READY', canApply:true },
+  ]
+  for (const { n, training, reserved, code, canApply } of cases) {
+    const a = setup(n)
+    a.env.time = bj('2026-12-18T14:20:00')
+    const view = a.inspect()
+    assert.equal(view.generation,0)
+    assert.equal(view.samples,n,`${n} retained valid rounds`)
+    assert.equal(view.excluded,0)
+    assert.equal(view.older,0)
+    assert.equal(view.code,code)
+    assert.equal(view.canApply,canApply)
+    assert.deepEqual(view.quality,{
+      reasons:{ timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 },
+      open:0, training, reserved, overlaps:0, minTraining:20, minFresh:8,
+      symbols:n === 0 ? 0 : 1, decisionDays:n === 0 ? 0 : 1,
+    },`${n}: the old quality split is unchanged`)
+    assert.equal('followUp' in view,false,'generation zero has no changed-model follow-up')
+    assert.equal('followUpWeeks' in view,false,'generation zero has no changed-model weekly report')
+    assert.equal(view.token,undefined)
+    assert.equal(existsSync(a.file),false,'an initial read must not create trial storage')
+    // All default rounds were decided in January 2025, before the displayed
+    // window, so every retained row belongs to `prior`, including training rows.
+    assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+      prior:{ n, training, reserved, overlaps:0 },
+    }),`${n}: initial coverage exists without trial history and counts only prior`)
+  }
+})
+s.test('V1: three 15+15 cohorts keep READY 21/9 and the same legacy report while decision weeks differ',()=>{
+  const firstDays = ['2026-12-14','2026-12-07','2026-10-25']
+  const expectedRows = [
+    { 7:{ n:30, training:21, reserved:9, overlaps:0 } },
+    { 6:{ n:15, training:15, reserved:0, overlaps:0 }, 7:{ n:15, training:6, reserved:9, overlaps:0 } },
+    { 7:{ n:15, training:6, reserved:9, overlaps:0 } },
+  ]
+  const expectedPrior = [
+    {},
+    {},
+    { n:15, training:15, reserved:0, overlaps:0 },
+  ]
+  const secondDay = bj('2026-12-15T09:30:00')
+  const views = firstDays.map((day, group) => {
+    const a = setup(0)
+    a.env.time = bj('2026-12-18T14:20:00')
+    // Batch one closes first on its decision day; batch two follows the next
+    // day. Each batch uses the global round number as its minute offset.
+    for (let i = 0; i < 30; i++) {
+      const at = (i < 15 ? bj(`${day}T09:30:00`) : secondDay) + i * 60000
+      addFilledRound(a,31 + i,{ decision:at, buyFill:at, sellFill:at + 1000 })
+    }
+    const view = a.inspect()
+    assert.equal(view.samples,30)
+    assert.equal(view.excluded,0)
+    assert.equal(view.older,0)
+    assert.equal(view.code,'READY',`group ${group}: candidate remains ready`)
+    assert.equal(view.canApply,true)
+    assert.equal(view.quality.training,21)
+    assert.equal(view.quality.reserved,9)
+    assert.equal(view.quality.overlaps,0)
+    assert.equal(view.quality.symbols,1)
+    assert.equal(view.quality.decisionDays,2)
+    assert.deepEqual(view.validation,{ n:9, before:0.860256, after:0.808201 },
+      `group ${group}: validation errors come from the same nine synthetic losing rounds`)
+    assert.equal('followUp' in view,false)
+    assert.equal('followUpWeeks' in view,false)
+    assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+      rows:expectedRows[group], prior:expectedPrior[group],
+    }),`group ${group}: buckets follow Buy creation week, not end order`)
+    return view
+  })
+  // Moving the same 15 early decisions before the displayed window changes
+  // only the new field; the complete previous report stays identical.
+  assert.deepEqual(legacyReport(views[0]),legacyReport(views[1]),'current/current and lastweek/current share every old field')
+  assert.deepEqual(legacyReport(views[1]),legacyReport(views[2]),'lastweek/current and early/current share every old field')
+})
+s.test('V1: one prior and one current-week round have the same legacy report but different coverage',()=>{
+  const build = day => {
+    const a = setup(0)
+    a.env.time = bj('2026-12-18T14:20:00')
+    addRound(a,31,{ at:`${day}T09:30:00` })
+    return a.inspect()
+  }
+  const beforeWindow = build('2026-10-25')
+  const thisWeek = build('2026-12-14')
+  for (const view of [beforeWindow,thisWeek]) {
+    assert.equal(view.generation,0)
+    assert.equal(view.samples,1)
+    assert.equal(view.excluded,0)
+    assert.equal(view.older,0)
+    assert.equal(view.code,'NOT_ENOUGH_SAMPLES')
+    assert.equal(view.canApply,false)
+    assert.equal(view.quality.training,0)
+    assert.equal(view.quality.reserved,1)
+    assert.equal(view.quality.overlaps,0)
+    assert.equal(view.quality.decisionDays,1)
+    assert.equal('followUp' in view,false)
+    assert.equal('followUpWeeks' in view,false)
+  }
+  assert.deepEqual(legacyReport(beforeWindow),legacyReport(thisWeek),
+    'the previous public report could not distinguish an early decision from a current-week one')
+  assert.deepEqual(beforeWindow.sampleCoverage,coverageFor(F1_MONDAYS,{
+    prior:{ n:1, training:0, reserved:1, overlaps:0 },
+  }),'October 25 is the Sunday before the first displayed Monday and is prior')
+  assert.deepEqual(thisWeek.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{ 7:{ n:1, training:0, reserved:1, overlaps:0 } },
+  }),'December 14 is the current Beijing week')
+})
+s.test('V1: unverifiable ledgers withhold coverage and recovery recomputes without reviving approval',()=>{
+  const cases = [
+    ['unparseable buy creation time', a => { a.paper.state.orders[0].createdAt = 'not-a-date' }],
+    ['cash mismatch', a => { a.paper.state.cash.HKD += 1 }],
+  ]
+  for (const [label, damage] of cases) {
+    const a = setup()
+    a.env.time = bj('2026-12-18T14:20:00')
+    const saved = structuredClone(a.paper.state)
+    const preview = a.inspect(true)
+    assert.equal(preview.code,'READY',`${label}: fixture starts verifiable`)
+    assert.equal(preview.generation,0)
+    assert.ok(preview.token)
+    damage(a)
+    const broken = a.inspect()
+    assert.equal(broken.code,'LEDGER',`${label}: unverifiable ledger fails closed`)
+    assert.equal(broken.samples,null)
+    assert.equal(broken.excluded,null)
+    assert.equal(broken.older,null)
+    assert.equal(broken.canApply,false)
+    assert.equal(broken.generation,0)
+    for (const key of ['quality','validation','followUp','followUpWeeks','sampleCoverage','token'])
+      assert.equal(key in broken,false,`${label}: no stale ${key} while data cannot be verified`)
+    // Restoring the exact previous raw data makes the ordinary report equal
+    // the prior public report, but cannot revive the already invalidated vote.
+    a.paper.state = structuredClone(saved)
+    const recovered = a.inspect()
+    const { token, expiresAt, ...oldPreviewReport } = preview
+    assert.deepEqual(recovered,oldPreviewReport,`${label}: recovery recomputes the complete current report`)
+    assert.deepEqual(recovered.sampleCoverage,coverageFor(F1_MONDAYS,{
+      prior:{ n:30, training:21, reserved:9, overlaps:0 },
+    }),`${label}: recovery restores hand-counted coverage`)
+    assert.throws(()=>a.commit(accept(preview)),{ code:'TRIAL_CONFIRM' },
+      `${label}: the pre-damage confirmation stays dead after recovery`)
+    assert.equal(a.open().inspect().generation,0,`${label}: rejected confirmation changes nothing`)
+  }
+})
+s.test('V2: Beijing week boundaries, a delayed sell, offset-independent input and winter rollover',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00')
+  // October 25 23:59:59.999 Beijing is prior even though both fills happen on
+  // Monday October 26. The next decision at Monday 00:00 opens the first row.
+  addTimedRound(a,31,{ decision:'2026-10-25T23:59:59.999', buyFill:'2026-10-26T09:30:00.000', sellFill:'2026-10-26T09:31:00.000', symbol:'1.HK' })
+  addTimedRound(a,32,{ decision:'2026-10-26T00:00:00.000', buyFill:'2026-10-26T09:32:00.000', sellFill:'2026-10-26T09:33:00.000', symbol:'2.HK' })
+  // A decision at the start of the November 2 week leaves the displayed window
+  // when the read advances to January 8, 2027.
+  addTimedRound(a,33,{ decision:'2026-11-02T00:00:00.000', buyFill:'2026-11-02T09:30:00.000', sellFill:'2026-11-02T09:31:00.000', symbol:'3.HK' })
+  // One millisecond before the Beijing Monday boundary is still last week,
+  // although both fills and the sell creation are in the new week.
+  addTimedRound(a,34,{ decision:'2026-12-13T23:59:59.999', buyFill:'2026-12-14T09:30:00.000', sellFill:'2026-12-14T09:31:00.000', symbol:'4.HK' })
+  addTimedRound(a,35,{ decision:'2026-12-14T00:00:00.000', buyFill:'2026-12-14T09:32:00.000', sellFill:'2026-12-14T09:33:00.000', symbol:'5.HK' })
+  // This first-window-week buy is still open at the first read.
+  addOpen(a,'2026-10-29T09:30:00.000','6.HK')
+  const openView = a.inspect()
+  assert.equal(openView.samples,5,'the open buy is not a complete retained sample yet')
+  assert.equal(openView.excluded,0)
+  assert.equal(openView.older,0)
+  assert.equal(openView.quality.open,1)
+  assert.equal(openView.quality.training,3)
+  assert.equal(openView.quality.reserved,2)
+  assert.equal(openView.quality.overlaps,0)
+  assert.equal(openView.quality.symbols,5)
+  assert.equal(openView.quality.decisionDays,5)
+  assert.equal(openView.code,'NOT_ENOUGH_SAMPLES')
+  assert.equal(openView.canApply,false)
+  assert.equal('followUp' in openView,false)
+  assert.deepEqual(openView.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{
+      0:{ n:1, training:1 },
+      1:{ n:1, training:1 },
+      6:{ n:1, training:0, reserved:1 },
+      7:{ n:1, training:0, reserved:1 },
+    },
+    prior:{ n:1, training:1 },
+  }),'while open, the first displayed week shows only its already-closed Monday round')
+  // Close the old decision on this Friday afternoon. The sell has to be
+  // attributed to October 29, the week of the original Buy creation.
+  const closedAt = bj('2026-12-18T14:25:00.000')
+  const closedTime = new Date(closedAt).toISOString()
+  a.paper.state.orders.push({
+    id:`P${String(++a.paper.state.seq).padStart(6,'0')}`,
+    symbol:'6.HK', currency:'HKD', mode:'paper', book:'paper', status:'Filled',
+    createdAt:closedTime, filledAt:closedTime, side:'Sell', quantity:1, filledQuantity:1,
+    avgFillPrice:99, fees:{ total:1 }, notional:99, claimedConfidence:0.95,
+    evidenceSnapshot:[{ tier:'filing', freshness:1, site:'PRIVATE', direction:'bullish', verified:true }],
+    realizedPnl:-3, note:'PRIVATE late close',
+  })
+  a.paper.state.cash.HKD += 98
+  delete a.paper.state.positions['6.HK']
+  a.env.time = bj('2026-12-18T14:26:00.000')
+  const closed = a.inspect()
+  assert.equal(closed.samples,6,'the verified late sell adds the original decision to the retained cohort')
+  assert.equal(closed.excluded,0)
+  assert.equal(closed.older,0)
+  assert.equal(closed.quality.open,0)
+  assert.equal(closed.quality.training,4)
+  assert.equal(closed.quality.reserved,2)
+  assert.equal(closed.quality.overlaps,2,'the late-closed old decision and December 14 are both in the reserved slice with opened <= cutoff')
+  assert.equal(closed.quality.symbols,6)
+  assert.equal(closed.quality.decisionDays,6)
+  assert.equal(closed.code,'NOT_ENOUGH_SAMPLES')
+  assert.equal(closed.canApply,false)
+  assert.equal('followUp' in closed,false)
+  const decemberCoverage = coverageFor(F1_MONDAYS,{
+    rows:{
+      0:{ n:2, training:1, reserved:1, overlaps:1 },
+      1:{ n:1, training:1 },
+      6:{ n:1, training:1 },
+      7:{ n:1, training:0, reserved:1, overlaps:1 },
+    },
+    prior:{ n:1, training:1 },
+  })
+  assert.deepEqual(closed.sampleCoverage,decemberCoverage,
+    'the late sale lands in October 26 week, not the December 14 sell week')
+  // Equivalent offset text and reversing the raw order must not move a week.
+  const rawOrders = structuredClone(a.paper.state.orders)
+  const lateBuy = a.paper.state.orders.find(order => order.symbol === '6.HK' && order.side === 'Buy')
+  assert.ok(lateBuy)
+  lateBuy.createdAt = '2026-10-29T09:30:00.000+08:00'
+  a.paper.state.orders.reverse()
+  const represented = a.inspect()
+  assert.deepEqual(represented.sampleCoverage,decemberCoverage,
+    'same instant in +08:00 and reversed raw input order keep every week')
+  a.paper.state.orders = rawOrders
+  assert.deepEqual(a.inspect().sampleCoverage,decemberCoverage,'restoring the raw order restores the same report')
+  // January 8, 2027: the fixed eight rows cross the year boundary, the
+  // November 2 decision has rolled into prior, and the ledger did not change.
+  const winterMondays = ['2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04']
+  a.env.time = bj('2027-01-08T12:00:00.000')
+  const rolled = a.inspect()
+  for (const key of ['samples','excluded','older','quality','code','canApply','canRevert','validation','candidate','parameters','token'])
+    assert.deepEqual(rolled[key],closed[key],`rollover without ledger change keeps ${key}`)
+  assert.deepEqual(legacyReport(rolled),legacyReport(closed),'only the new coverage may change when the week rolls over')
+  assert.deepEqual(rolled.sampleCoverage,coverageFor(winterMondays,{
+    rows:{
+      3:{ n:1, training:1 },
+      4:{ n:1, training:0, reserved:1, overlaps:1 },
+    },
+    prior:{ n:4, training:3, reserved:1, overlaps:1 },
+  }),'fixed cross-year rows move October 26, November 2, the late close and the prior Sunday into prior')
+  // A new late-December decision in the winter window shows the 2026/2027
+  // labels together without changing the already computed global split rules.
+  addRound(a,36,{ at:'2026-12-29T10:00:00.000', symbol:'7.HK' })
+  const winter = a.inspect()
+  assert.equal(winter.samples,7)
+  assert.equal(winter.excluded,0)
+  assert.equal(winter.older,0)
+  assert.equal(winter.quality.training,4)
+  assert.equal(winter.quality.reserved,3)
+  assert.equal(winter.quality.overlaps,2)
+  assert.equal(winter.quality.symbols,7)
+  assert.equal(winter.quality.decisionDays,7)
+  assert.equal(winter.code,'NOT_ENOUGH_SAMPLES')
+  assert.equal(winter.canApply,false)
+  assert.deepEqual(winter.sampleCoverage,coverageFor(winterMondays,{
+    rows:{
+      3:{ n:1, training:1 },
+      4:{ n:1, training:0, reserved:1, overlaps:1 },
+      6:{ n:1, training:0, reserved:1, overlaps:0 },
+    },
+    prior:{ n:4, training:3, reserved:1, overlaps:1 },
+  }),'December 29 falls in the 2026-12-28 row; the 2027-01-04 row stays an empty current week')
+})
+
+s.test('V3: ten rounds with the eighth close decided in an earlier week split 7/3 and keep 1/0/1/1 plus 9/7/2/0',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00.000')
+  const base = bj('2026-12-14T09:30:00.000')
+  // Seven current-week closes, then the eighth round closes late even though
+  // its decision week is almost two months old and it is held on another symbol.
+  for (let i = 0; i < 7; i++) {
+    addFilledRound(a,31 + i,{ decision:base + i * 60000, buyFill:base + i * 60000, sellFill:base + i * 60000 + 1000 })
+  }
+  const earlyBuy = bj('2026-10-26T10:00:00.000')
+  addFilledRound(a,38,{ decision:earlyBuy, buyFill:earlyBuy, sellFill:bj('2026-12-15T09:00:00.000'), symbol:'1.HK' })
+  addFilledRound(a,39,{ decision:bj('2026-12-15T09:01:00.000'), buyFill:bj('2026-12-15T09:01:00.000'), sellFill:bj('2026-12-15T09:01:01.000') })
+  addFilledRound(a,40,{ decision:bj('2026-12-15T09:02:00.000'), buyFill:bj('2026-12-15T09:02:00.000'), sellFill:bj('2026-12-15T09:02:01.000') })
+  const view = a.inspect()
+  assert.equal(view.generation,0)
+  assert.equal(view.samples,10)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,0)
+  assert.deepEqual(view.quality,{
+    reasons:{ timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 },
+    open:0, training:7, reserved:3, overlaps:1, minTraining:20, minFresh:8, symbols:2, decisionDays:3,
+  },'the eighth sorted close is a reserved round, while the first seven closes form training')
+  assert.equal(view.code,'NOT_ENOUGH_SAMPLES')
+  assert.equal(view.canApply,false)
+  assert.equal('followUp' in view,false)
+  assert.equal('token' in view,false)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{
+      0:{ n:1, training:0, reserved:1, overlaps:1 },
+      7:{ n:9, training:7, reserved:2, overlaps:0 },
+    },
+  }),'the early decision is one held-out overlap in its own week; nine current-week rounds keep 7/2')
+  assertCoverageTotals(view)
+})
+
+s.test('V3: split-cutoff equality overlaps while one millisecond later does not',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00.000')
+  const base = bj('2026-12-14T09:00:00.000')
+  for (let i = 0; i < 21; i++) {
+    addFilledRound(a,31 + i,{ decision:base + i * 60000, buyFill:base + i * 60000, sellFill:base + i * 60000 + 1000 })
+  }
+  // The 350/150 analogue at 30 samples is 21/9. The training-last close is
+  // T; the first held-out round opens exactly at T, the next at T-1 ms and
+  // the third at T+1 ms. Separate symbols keep each cycle independently valid.
+  const T = base + 20 * 60000 + 1000
+  addFilledRound(a,52,{ decision:T, buyFill:T, sellFill:T + 60000, symbol:'A.HK' })
+  addFilledRound(a,53,{ decision:T - 1, buyFill:T - 1, sellFill:T + 120000, symbol:'B.HK' })
+  addFilledRound(a,54,{ decision:T + 1, buyFill:T + 1, sellFill:T + 180000, symbol:'C.HK' })
+  for (let i = 24; i < 30; i++) {
+    addFilledRound(a,31 + i,{ decision:base + i * 60000, buyFill:base + i * 60000, sellFill:base + i * 60000 + 1000 })
+  }
+  const view = a.inspect()
+  assert.equal(view.samples,30)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,0)
+  assert.equal(view.quality.training,21)
+  assert.equal(view.quality.reserved,9)
+  assert.equal(view.quality.overlaps,2,'equality and the earlier opening overlap; only T+1 ms is fresh')
+  assert.equal(view.quality.symbols,4)
+  assert.equal(view.quality.decisionDays,1)
+  assert.equal(view.code,'OVERLAP','sufficient volume still refuses use when two held-out openings are at or before the split cutoff')
+  assert.equal(view.canApply,false)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{ 7:{ n:30, training:21, reserved:9, overlaps:2 } },
+  }),'the whole cohort is in one displayed week and its overlap count is exactly the two at-or-before T')
+})
+
+s.test('V3: apply, rollback and a new post-rollback round preserve bins while validity overlap follows the current tip',()=>{
+  const a = setup()
+  const applyMondays = ['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23']
+  const trialMondays = ['2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30']
+  a.env.time = bj('2026-11-29T12:00:00.000')
+  const applied = a.inspect(true)
+  assert.equal(applied.generation,0)
+  assert.equal(applied.code,'READY')
+  assert.equal(a.commit(accept(applied)).generation,1)
+  const afterApply = a.open().inspect()
+  assert.equal(afterApply.samples,30)
+  assert.equal(afterApply.quality.training,21)
+  assert.equal(afterApply.quality.reserved,9)
+  assert.equal(afterApply.quality.overlaps,9,'all nine old holdout samples opened before the change time')
+  // Sunday November 29 still belongs to the week beginning November 23, so
+  // the displayed eight rows end on November 23, not on December 14.
+  assert.deepEqual(afterApply.sampleCoverage,coverageFor(applyMondays,{
+    prior:{ n:30, training:21, reserved:9, overlaps:9 },
+  }),'the Sunday-afternoon read displays October 5 through November 23; all 30 old samples are prior and kept their bins')
+  addRound(a,31,{ at:'2026-11-30T10:00:00.000' })
+  a.env.time = bj('2026-12-03T15:00:00.000')
+  const afterNew = a.open().inspect()
+  assert.equal(afterNew.generation,1)
+  assert.equal(afterNew.samples,31)
+  assert.equal(afterNew.excluded,0)
+  assert.equal(afterNew.older,0)
+  assert.equal(afterNew.quality.training,21)
+  assert.equal(afterNew.quality.reserved,10)
+  assert.equal(afterNew.quality.overlaps,9)
+  assert.equal(afterNew.code,'HOLDOUT_EXHAUSTED')
+  assert.equal(afterNew.canApply,false)
+  assert.equal(afterNew.canRevert,true)
+  assert.deepEqual(afterNew.followUp,{ n:1, before:0.860256, after:0.808201 })
+  assert.deepEqual(afterNew.sampleCoverage,coverageFor(trialMondays,{
+    rows:{ 7:{ n:1, training:0, reserved:1, overlaps:0 } },
+    prior:{ n:30, training:21, reserved:9, overlaps:9 },
+  }),'the newly decided round belongs to the current change week, while old rounds count as prior')
+  const beforeRollback = a.inspect(true)
+  assert.equal(a.commit(rollback(beforeRollback)).generation,2)
+  const rolledBack = a.open().inspect()
+  assert.equal(rolledBack.generation,2)
+  assert.equal(rolledBack.samples,31)
+  assert.equal(rolledBack.excluded,0)
+  assert.equal(rolledBack.older,0)
+  assert.equal(rolledBack.quality.training,21)
+  assert.equal(rolledBack.quality.reserved,10)
+  assert.equal(rolledBack.quality.overlaps,10,'after rollback both old reserved bins and the new reserved round opened before the rollback tip')
+  assert.equal(rolledBack.code,'HOLDOUT_EXHAUSTED')
+  assert.equal(rolledBack.canApply,false)
+  assert.equal(rolledBack.canRevert,false)
+  assert.deepEqual(rolledBack.followUp,{ n:0, before:null, after:null })
+  assert.deepEqual(rolledBack.sampleCoverage,coverageFor(trialMondays,{
+    rows:{ 7:{ n:1, training:0, reserved:1, overlaps:1 } },
+    prior:{ n:30, training:21, reserved:9, overlaps:9 },
+  }),'rollback keeps every retained round and its training/reserved bin, only adding the new held-out overlap')
+  // A round decided after the rollback read advances the global split from
+  // 21/10 to 22/10. The new round opens after the rollback tip, so it is the
+  // one reserved sample that does not overlap; the prior reserved bin shrinks
+  // from nine to eight and remains overlapped.
+  addRound(a,32,{ at:'2026-12-04T10:00:00.000' })
+  a.env.time = bj('2026-12-04T15:00:00.000')
+  const afterPostRollback = a.open().inspect()
+  assert.equal(afterPostRollback.generation,2)
+  assert.equal(afterPostRollback.samples,32)
+  assert.equal(afterPostRollback.excluded,0)
+  assert.equal(afterPostRollback.older,0)
+  assert.equal(afterPostRollback.quality.training,22)
+  assert.equal(afterPostRollback.quality.reserved,10)
+  assert.equal(afterPostRollback.quality.overlaps,9)
+  assert.equal(afterPostRollback.code,'HOLDOUT_EXHAUSTED')
+  assert.equal(afterPostRollback.canApply,false)
+  assert.equal(afterPostRollback.canRevert,false)
+  assert.deepEqual(afterPostRollback.followUp,{ n:1, before:0.808201, after:0.860256 })
+  assert.deepEqual(afterPostRollback.sampleCoverage,coverageFor(trialMondays,{
+    rows:{ 7:{ n:2, training:0, reserved:2, overlaps:1 } },
+    prior:{ n:30, training:22, reserved:8, overlaps:8 },
+  }),'the December 4 decision joins the November 30 week; only that new row gains one fresh reserved sample')
+  assertCoverageTotals(afterPostRollback)
+})
+
+s.test('V3: ninety concentrated current-week rounds keep the legacy global 62/28 split and one coverage row',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00.000')
+  const base = bj('2026-12-14T09:00:00.000')
+  for (let i = 0; i < 90; i++) {
+    addFilledRound(a,31 + i,{ decision:base + i * 60000, buyFill:base + i * 60000, sellFill:base + i * 60000 + 1000 })
+  }
+  const view = a.inspect()
+  assert.equal(view.samples,90)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,0)
+  assert.deepEqual(view.quality,{
+    reasons:{ timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 },
+    open:0, training:62, reserved:28, overlaps:0, minTraining:20, minFresh:8, symbols:1, decisionDays:1,
+  },'Math.floor(90 * 0.7) is 62, not 63; coverage must not introduce a rounding adjustment')
+  assert.equal(view.code,'READY')
+  assert.equal(view.canApply,true)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{ 7:{ n:90, training:62, reserved:28, overlaps:0 } },
+  }),'all 90 retained rounds sit in one current row with the same 62/28 bins')
+})
+
+s.test('V4: retained 500 are one prior plus 499 current, while two older, two excluded and one open stay outside bins',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00.000')
+  // Two October 19 closes are the earliest valid rounds and age out of the
+  // 500-sample window. The October 20 close is still valid history but its
+  // week predates the eight displayed weeks, so it belongs to prior.
+  addRound(a,31,{ at:'2026-10-19T09:00:00.000' })
+  addRound(a,32,{ at:'2026-10-19T09:01:00.000' })
+  addRound(a,33,{ at:'2026-10-20T09:00:00.000' })
+  const base = bj('2026-12-14T09:00:00.000')
+  for (let i = 0; i < 499; i++) {
+    addRound(a,34 + i,{ at:new Date(base + i * 2000 + 28800000).toISOString().slice(0,23) })
+  }
+  // These completed trades fail different checks and therefore never enter
+  // samples/older. The unfinished round is counted as open only.
+  addFilledRound(a,533,{ decision:base + 499 * 2000, buyFill:base + 499 * 2000, sellFill:base + 499 * 2000 + 1000, unverified:true })
+  addFilledRound(a,534,{ decision:base + 500 * 2000, buyFill:base + 500 * 2000, sellFill:base + 500 * 2000 + 1000, flat:true })
+  addOpen(a,'2026-12-14T09:16:42.000','OPEN.HK')
+  const view = a.inspect()
+  assert.equal(view.generation,0)
+  assert.equal(view.samples,500)
+  assert.equal(view.excluded,2,'one unverified and one flat completed round are excluded')
+  assert.equal(view.older,2,'only valid rounds that fell before the retained 500 count as older')
+  assert.deepEqual(view.quality,{
+    reasons:{ timing:0, structure:0, confidence:0, evidence:0, unverified:1, mismatch:0, flat:1 },
+    open:1, training:350, reserved:150, overlaps:0, minTraining:20, minFresh:8, symbols:1, decisionDays:2,
+  },'the global split uses the 500 retained valid rounds, not older, excluded or open entries')
+  assert.equal(view.code,'READY')
+  assert.equal(view.canApply,true)
+  assert.equal('followUp' in view,false)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{ 7:{ n:499, training:349, reserved:150, overlaps:0 } },
+    prior:{ n:1, training:1, reserved:0, overlaps:0 },
+  }),'the retained window is one prior training round plus 499 current rounds: 349 training and 150 reserved')
+  assertCoverageTotals(view)
+})
+
+s.test('V4: a same-tick training/holdout tie keeps its single overlap and bins all 500 rounds once',()=>{
+  const a = boundaryOverlapCohort()
+  const view = a.inspect()
+  assert.equal(view.generation,1)
+  assert.equal(view.samples,500)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,0)
+  assert.equal(view.quality.training,350)
+  assert.equal(view.quality.reserved,150)
+  assert.equal(view.quality.overlaps,1,'the first held-out round opened before the tied training-last close')
+  assert.equal(view.code,'OVERLAP')
+  assert.equal(view.canApply,false)
+  assert.equal(view.canRevert,true)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{
+      5:{ n:321, training:320, reserved:1, overlaps:1 },
+      6:{ n:149, training:0, reserved:149, overlaps:0 },
+    },
+    prior:{ n:30, training:30, reserved:0, overlaps:0 },
+  }),'the tie crosses the 350/150 global split; week bins follow creation weeks while membership follows the global cutoff')
+  assertCoverageTotals(view)
+})
+
+s.test('V4: three equal-close buys at the 500 retention edge keep only the highest sell ID and ignore raw sell order',()=>{
+  const a = setup(0)
+  a.env.time = bj('2026-12-18T14:20:00.000')
+  const T = bj('2026-12-14T08:00:00.000')
+  const buys = [
+    ['1.HK',bj('2026-10-26T10:00:00.000')],
+    ['2.HK',bj('2026-11-02T10:00:00.000')],
+    ['3.HK',bj('2026-11-09T10:00:00.000')],
+  ]
+  // All three sell at the same instant, so the ascending full sell-order ID
+  // chooses the retained third round; its decision week is November 9.
+  for (let k = 0; k < 3; k++) {
+    addFilledRound(a,31 + k,{ decision:buys[k][1], buyFill:buys[k][1], sellFill:T, symbol:buys[k][0] })
+  }
+  const base = bj('2026-12-14T09:00:00.000')
+  for (let i = 0; i < 499; i++) {
+    addRound(a,34 + i,{ at:new Date(base + i * 2000 + 28800000).toISOString().slice(0,23) })
+  }
+  const fixtureOrders = a.paper.state.orders
+  const tiedSells = fixtureOrders.filter(order => order.side === 'Sell' && Date.parse(order.filledAt) === T)
+  const originalSellIds = fixtureOrders.filter(order => order.side === 'Sell').map(order => order.id)
+  assert.deepEqual(tiedSells.map(order => order.symbol),['1.HK','2.HK','3.HK'])
+  assert.deepEqual(tiedSells.map(order => order.id),['P000002','P000004','P000006'])
+  const view = a.open().inspect()
+  assert.equal(view.samples,500)
+  assert.equal(view.excluded,0)
+  assert.equal(view.older,2,'the two low-ID tied closes are dropped together')
+  assert.deepEqual(view.quality,{
+    reasons:{ timing:0, structure:0, confidence:0, evidence:0, unverified:0, mismatch:0, flat:0 },
+    open:0, training:350, reserved:150, overlaps:0, minTraining:20, minFresh:8, symbols:2, decisionDays:2,
+  })
+  assert.equal(view.code,'READY')
+  assert.equal(view.canApply,true)
+  assert.deepEqual(view.sampleCoverage,coverageFor(F1_MONDAYS,{
+    rows:{
+      2:{ n:1, training:1, reserved:0, overlaps:0 },
+      7:{ n:499, training:349, reserved:150, overlaps:0 },
+    },
+  }),'only the November 9 tied round remains; the October 26 and November 2 ones are older, not prior or empty-week samples')
+  assert.equal(view.sampleCoverage.weeksWithSamples,2)
+  assert.equal(view.sampleCoverage.prior.n,0)
+  // Change only the raw order of the sell orders. Sorting by close time then
+  // full sell ID must retain the same round, bins, conclusion and approval.
+  const sells = a.paper.state.orders.filter(order => order.side === 'Sell').reverse()
+  let sellIndex = 0
+  for (let i = 0; i < a.paper.state.orders.length; i++) {
+    if (a.paper.state.orders[i].side === 'Sell') a.paper.state.orders[i] = sells[sellIndex++]
+  }
+  assert.notDeepEqual(a.paper.state.orders.filter(order => order.side === 'Sell').map(order => order.id),originalSellIds)
+  const afterRawSwap = a.open().inspect()
+  assert.deepEqual(afterRawSwap,view,'reordering only raw sells cannot change retained tied selection, coverage or readiness')
+})
+
+s.test('V2/date range: 9999-12-27 is a usable four-digit Beijing Monday, while the next week refuses TRIAL_CHANGED before creating the trial store',()=>{
+  const a = setup()
+  assert.equal(existsSync(a.file),false,'fixture: the trial store does not exist before its first write')
+  const lateMondays = ['9999-11-08','9999-11-15','9999-11-22','9999-11-29','9999-12-06','9999-12-13','9999-12-20','9999-12-27']
+  const noon = bj('9999-12-27T12:00:00.000')
+  assert.equal(new Date(noon + 28800000).toISOString().slice(0,10),'9999-12-27','fixture: 9999-12-27 is Monday in Beijing')
+  a.env.time = noon
+  const view = a.open().inspect()
+  assert.equal(view.samples,30)
+  assert.equal(view.code,'READY')
+  assert.equal(view.quality.overlaps,0,'fixture: with no approved change, the nine held-out rounds open after the training cutoff')
+  assert.deepEqual(view.sampleCoverage,coverageFor(lateMondays,{
+    prior:{ n:30, training:21, reserved:9, overlaps:0 },
+  }),'the latest four-digit Monday is displayed normally; all 30 old fixture rounds are prior and every bin is intact')
+  assert.equal(existsSync(a.file),false,'a successful read at the latest four-digit Monday still writes nothing')
+  const nextMonday = noon + 7 * 86400000
+  assert.equal(new Date(nextMonday).toISOString().startsWith('+010000-01-03T'),true,'fixture: the following Beijing Monday has an expanded five/plus-digit ISO year')
+  a.env.time = nextMonday
+  assert.throws(()=>a.open().inspect(),{ code:'TRIAL_CHANGED' },
+    'a Monday label with a non-four-digit year must not be sliced into a plausible YYYY-MM-DD')
+  assert.equal(existsSync(a.file),false,'the out-of-range week is refused before creating any scoring/trial database')
 })
 await s.run()

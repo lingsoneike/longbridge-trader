@@ -88,8 +88,56 @@ const f5Weeks = (mondays, phases, cells = {}) => mondays.map((monday, i) => ({
 }))
 const f5Cell = (n, value) => ({ n, decisionDays: 1, symbols: 1, ...value })
 const weekLines = text => text.split('\n').filter(line => /^决策周 \d{4}-\d{2}-\d{2}：/.test(line))
+const covExpected = (mondays, cells = {}, prior = [0, 0, 0, 0]) => {
+  const weeks = mondays.map((monday, i) => {
+    const [n = 0, training = 0, reserved = 0, overlaps = 0] = cells[i] ?? []
+    return { monday, current: i === 7, n, training, reserved, overlaps }
+  })
+  return {
+    weeks,
+    prior: { n: prior[0], training: prior[1], reserved: prior[2], overlaps: prior[3] },
+    weeksWithSamples: weeks.filter(week => week.n > 0).length,
+  }
+}
+function assertCoverage(view, expected, text, label = 'sampleCoverage') {
+  const coverage = view?.sampleCoverage
+  assert.ok(coverage && typeof coverage === 'object' && !Array.isArray(coverage),
+    `${label}: public report must carry sampleCoverage`)
+  // One deep comparison also enforces the public shape: unexpected fields on
+  // coverage, a week row or prior fail just as wrong counters or Mondays do.
+  assert.deepEqual(coverage, expected, `${label}: unexpected sampleCoverage for the current Beijing eight-week window`)
+
+  // The bucket totals must conserve the same global retained sample and the
+  // same global training/holdout/overlap projection; there is no per-week split.
+  const totals = { n: coverage.prior.n }
+  for (const key of ['training', 'reserved', 'overlaps']) totals[key] = coverage.prior[key]
+  for (const week of coverage.weeks) for (const key of Object.keys(totals)) totals[key] += week[key]
+  assert.equal(totals.n, view.samples, `${label}: weeks plus prior must conserve the retained sample count`)
+  for (const key of ['training', 'reserved', 'overlaps']) {
+    assert.equal(totals[key], view.quality?.[key], `${label}: weeks plus prior must conserve quality.${key}`)
+  }
+  if (text !== undefined) {
+    const inWindow = expected.weeks.reduce((sum, week) => sum + week.n, 0)
+    const nonEmpty = expected.weeks.filter(week => week.n > 0).length
+    const current = expected.weeks[7].n, earlier = expected.prior.n
+    assert.match(text, /按北京(?:时间)?买入决策周/, `${label}: text must say scheduling is by Beijing buy decision week`)
+    assert.match(text, new RegExp(`最近八周有\\s*${nonEmpty}\\s*周共\\s*${inWindow}\\s*个有效回合`),
+      `${label}: text must state how many of the last eight weeks have samples and their total rounds`)
+    assert.match(text, new RegExp(`本周\\s*${current}\\s*（未完）`),
+      `${label}: text must state this week's count and that the week is unfinished`)
+    assert.match(text, new RegExp(`另有\\s*${earlier}\\s*个更早回合仍在样本中`),
+      `${label}: text must state retained rounds decided before the eight-week window`)
+    assert.match(text, /留出是预分[，,]?不等于独立验证/, `${label}: text must distinguish holdout pre-split from independent validation`)
+    assert.match(text, /空周[^。\n]*(?:不表示|不代表|不等于|不能推断|不推断|无法推断)[^。\n]*(?:没有交易|未交易|未运行|持续在线|零收益)/,
+      `${label}: text must not turn an empty week into a trading or uptime claim`)
+    assert.match(text, /(?:零收益|没有收益|无收益|收益为零|不盈利|没有盈利|无盈利)/,
+      `${label}: text must not imply an empty week means zero return`)
+  }
+}
 const wall=Date.now
-let fixtureTime=wall()
+// Pin the initial fixture clock instead of the host wall clock: the suite must
+// not depend on today's date, and a caller may already have preset Date.now.
+let fixtureTime=Date.parse('2026-12-18T14:20:00+08:00')
 Date.now=()=>fixtureTime
 try {
   app=await boot(config)
@@ -122,8 +170,12 @@ try {
   for(const view of [await observe(),await ok(read),await ok(preview)]) {
     assert.equal(view.code,'LEDGER'); assert.equal(view.samples,null)
     assert.equal(view.canApply || view.canRevert,false)
+    assert.equal('sampleCoverage' in view,false,'unavailable ledger must not carry stale coverage')
     assert.doesNotMatch(JSON.stringify(view),/candidate|token|PRIVATE|700\.HK/)
   }
+  const damagedText=await describe()
+  assert.match(damagedText,/暂时无法核对账本/)
+  assert.doesNotMatch(damagedText,/最近八周有|按北京(?:时间)?买入决策周/)
   assert.equal(readFileSync(paperFile,'utf8'),changed)
   writeFileSync(paperFile,original)
   assert.equal((await post(vote(stale.token))).status,400)
@@ -161,6 +213,9 @@ try {
   assert.equal(publicView.quality.training,21)
   assert.equal(publicView.quality.reserved,9)
   const text = await describe()
+  assertCoverage(publicView, covExpected(
+    ['2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14'],
+    {}, [30,21,9,0]), text, 'initial read on 2026-12-20')
   assert.match(text,/训练 21，留出 9/)
   assert.match(text,/样本集中/)
   assert.match(text,/历史验证 9/)
@@ -175,6 +230,13 @@ try {
   assert(!JSON.stringify(snap).includes(token))
   assert.equal((await post({...vote(token),candidate:{}})).status,400)
   assert.equal((await post({...vote(token),confirm:''})).status,400)
+  for (const [label, body] of [['read', read], ['preview', preview], ['confirm', vote(token)]]) {
+    const forged = await post({...body, sampleCoverage: {...publicView.sampleCoverage, prior: 999}})
+    assert.equal(forged.status, 400, `sampleCoverage must not be accepted as ${label} input`)
+    assert.equal(forged.json.error.code, 'TRIAL_INPUT')
+  }
+  assert.equal((await observe()).generation, 0, 'forged coverage input must not change trial state')
+  assert.deepEqual((await ok(read)).sampleCoverage, publicView.sampleCoverage)
   gate.browser=false
   assert.deepEqual(await ok(read),{ ...publicView, readOnly:true })
   assert.equal((await post(vote(token))).status,403)
@@ -242,7 +304,11 @@ try {
   assert.deepEqual(await ok(preview),rejected)
   assert.equal(rejected.canApply,false)
   assert.equal(rejected.token,undefined)
-  assert.match(await describe(),/无已核验证据 15，扣费后持平 15/)
+  const rejectedText=await describe()
+  assert.match(rejectedText,/无已核验证据 15，扣费后持平 15/)
+  assertCoverage(rejected, covExpected(
+    ['2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21']),
+    rejectedText, 'all 30 rounds excluded on 2026-12-21')
   assert.doesNotMatch(JSON.stringify(rejected),/PRIVATE|700.HK|P000|inputDigest/)
   assert(!existsSync(isolatedModel+'.paper-trial.sqlite'))
   assert.deepEqual(JSON.parse(readFileSync(rejectedFile,'utf8')).orders,bad.orders)
@@ -253,6 +319,9 @@ try {
     await close()
     const tag=`${entry}-${change}`, cellPaper=join(home(),`t4-paper-${tag}.json`), cellModel=join(home(),`t4-model-${tag}.json`)
     const dbPath=cellModel+'.paper-trial.sqlite'
+    const t4Coverage=covExpected(
+      ['2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21'],
+      {}, change==='apply' ? [30,21,9,0] : [30,21,9,9])
     writeFileSync(cellPaper,ledger)
     app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
     if (change==='revert') {
@@ -285,6 +354,7 @@ try {
     const after=await observe()
     assert.equal(after.generation,change==='apply'?0:1,`${tag}: rejected confirmation must not add a generation`)
     assert.equal(after.token,undefined)
+    assertCoverage(after,t4Coverage,undefined,`${tag}: restored read must recompute coverage from the live ledger, not a failed read`)
     assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: learning state must stay unchanged`)
     if (saved) assert.deepEqual(readFileSync(dbPath),saved,`${tag}: existing trial bytes must stay unchanged`)
     else assert.equal(existsSync(dbPath),false,`${tag}: restoring a nonexistent trial database must not create it`)
@@ -295,6 +365,7 @@ try {
     const reopened=await observe()
     assert.equal(reopened.generation,change==='apply'?0:1,`${tag}: reopening must keep the generation`)
     assert.equal(reopened.token,undefined,`${tag}: reopening must not issue a token`)
+    assertCoverage(reopened,t4Coverage,undefined,`${tag}: reopening must expose freshly recomputed coverage without a credential`)
     const afterReopen=await post(vote(ticket.token,change))
     assert.equal(afterReopen.status,400,`${tag}: reopening must not revive the old ${change} confirmation`)
     assert.equal(afterReopen.json.error.code,'TRIAL_CONFIRM',`${tag}: reopened rejection must be TRIAL_CONFIRM`)
@@ -311,6 +382,9 @@ try {
     await close()
     const tag=`t5-${change}`, cellPaper=join(home(),`t5-paper-${tag}.json`), cellModel=join(home(),`t5-model-${tag}.json`)
     const dbPath=cellModel+'.paper-trial.sqlite'
+    const t5Mondays=['2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21']
+    const t5Before=covExpected(t5Mondays,{},change==='apply' ? [30,21,9,0] : [30,21,9,9])
+    const t5After=covExpected(t5Mondays,{},[30,21,9,9])
     writeFileSync(cellPaper,ledger)
     app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
     if (change==='revert') {
@@ -339,6 +413,7 @@ try {
     const fresh=await ok(preview)
     assert.equal(change==='apply'?fresh.canApply:fresh.canRevert,true,`${tag}: re-preview after restoration must offer ${change}`)
     assert.notEqual(fresh.token,old.token)
+    assertCoverage(fresh,t5Before,undefined,`${tag}: fresh preview after storage restoration`)
     assert.equal((await observe()).generation,expectedBefore,`${tag}: preview must not write before confirmation`)
     const readData=await ok(read)
     const readTool=await observe()
@@ -347,6 +422,7 @@ try {
       assert.equal(view.token,undefined)
       assert.equal(view.canApply,change==='apply')
       assert.equal(view.canRevert,change==='revert')
+      assertCoverage(view,t5Before,undefined,`${tag}: consistent read after storage restoration`)
       assert.doesNotMatch(JSON.stringify(view),/PRIVATE|P000|700\.HK|inputDigest|token/)
       assert.equal(JSON.stringify(view).includes(fresh.token),false)
     }
@@ -364,7 +440,9 @@ try {
     const replay=await post(vote(fresh.token,change))
     assert.equal(replay.status,400,`${tag}: replay of the new credential must be rejected`)
     assert.equal(replay.json.error.code,'TRIAL_CONFIRM')
-    assert.equal((await observe()).generation,expectedBefore+1)
+    const committed=await observe()
+    assert.equal(committed.generation,expectedBefore+1)
+    assertCoverage(committed,t5After,undefined,`${tag}: confirmed action advances coverage with the new generation`)
     assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: trading learning state must be unchanged`)
     assert.deepEqual((await app.call(route+'snapshot')).json.data.learning,beforeModel,`${tag}: trading model view must be unchanged`)
     assert.deepEqual(JSON.parse(readFileSync(cellPaper,'utf8')).orders,JSON.parse(ledger).orders,`${tag}: simulated orders must be unchanged`)
@@ -373,6 +451,7 @@ try {
     app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
     const reopened=await observe()
     assert.equal(reopened.generation,expectedBefore+1,`${tag}: restart must keep exactly one new generation`)
+    assertCoverage(reopened,t5After,undefined,`${tag}: restart keeps the committed coverage`)
     assert.equal(reopened.token,undefined)
     assert.equal((await post(vote(fresh.token,change))).status,400,`${tag}: restart must not revive the consumed credential`)
     assert.equal((await post(vote(old.token,change))).status,400,`${tag}: restart must not revive the invalid old credential`)
@@ -427,6 +506,9 @@ try {
       prior:0,weeksWithSamples:0,
     },'F5 just applied: eight empty weeks, change week is also current')
     const t0Text=await describe()
+    assertCoverage(t0, covExpected(
+      ['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23'],
+      {}, [30,21,9,9]), t0Text, 'F5 just applied: baseline rounds are earlier but still reserved holdout')
     assert.deepEqual(readFileSync(dbA),dbAfterApplyA,'F5: ordinary tool/panel/preview reads must not change trial bytes')
     assert.deepEqual(readFileSync(paperFileA),applyPaperA,'F5: a trial must not write the simulated ledger')
     await close()
@@ -452,6 +534,9 @@ try {
       prior:0,weeksWithSamples:1,
     })
     const t1Text=await describe()
+    assertCoverage(t1, covExpected(
+      ['2026-10-05','2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23'],
+      {7:[2,0,2,0]}, [30,22,8,8]), t1Text, 'F5 change week: new rounds are reserved and not overlapping the training cutoff')
     assert.deepEqual(readFileSync(dbA),dbT1,'F5: change-week reads must not change trial bytes')
     assert.deepEqual(readFileSync(paperFileA),paperT1,'F5: change-week reads must not change the simulated ledger')
     await close()
@@ -484,6 +569,10 @@ try {
     assert.doesNotMatch(JSON.stringify(cw),/PRIVATE|P000|700\.HK|inputDigest/,'F5: trial JSON must not leak paper evidence or symbols')
     assert.equal(JSON.stringify(cw).includes(cwToken),false,'F5: trial JSON must not leak the operator credential')
     const cwText=await describe()
+    assertCoverage(cw, covExpected(
+      ['2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28'],
+      {2:[2,0,2,0],3:[4,0,4,0],4:[4,0,4,0],5:[1,0,1,0],6:[1,0,1,0],7:[1,0,1,0]}, [30,30,0,0]),
+      cwText, 'F5 six-week: global split leaves all change-week and later rounds in holdout')
     assert.match(cwText,/^变差周：2026-12-07、2026-12-21。$/m,'F5: Chinese report must point out both worsening weeks by full Monday date')
     assert.deepEqual(weekLines(cwText),[
       '决策周 2026-11-23：2 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好（变更周）。',
@@ -545,6 +634,10 @@ try {
     assert.doesNotMatch(JSON.stringify(eight),/PRIVATE|P000|700\.HK|inputDigest/)
     assert.equal(JSON.stringify(eight).includes(eightToken),false)
     const eightText=await describe()
+    assertCoverage(eight, covExpected(
+      ['2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18'],
+      {0:[4,0,4,0],1:[4,0,4,0],2:[1,0,1,0],3:[1,0,1,0],4:[1,0,1,0],5:[1,0,1,0],6:[1,0,1,0],7:[1,0,1,0]}, [32,32,0,0]),
+      eightText, 'F5 eight-week: all eight weeks populated, two change-week rounds are earlier than the window')
     assert.ok(Buffer.byteLength(eightText,'utf8')<=24000,'F5: eight-week trial text stays within the 24000-byte tool budget')
     assert.deepEqual(weekLines(eightText),[
       '决策周 2026-11-30：4 个回合来自 1 个决策日、1 个标的，预测误差 0.860256 → 0.808201，变好。',
@@ -604,6 +697,9 @@ try {
     assert.equal(JSON.stringify(midTool).includes(crossToken),false)
     assert.deepEqual(readFileSync(dbA),dbCross,'F5: cross-week reads must not write trial bytes')
     const midText=await describe()
+    assertCoverage(midTool, covExpected(midMondays,
+      {0:[4,0,4,0],1:[1,0,1,0],2:[1,0,1,0],3:[1,0,1,0],4:[1,0,1,0],5:[1,0,1,0],6:[1,0,1,0]}, [36,32,4,0]),
+      midText, 'F5 across Monday midnight: the same retained rounds slide from current weeks into prior')
     assert.ok(Buffer.byteLength(midText,'utf8')<=24000)
     assert.equal(weekLines(midText).length,7)
     assert.deepEqual(weekLines(midText).slice(0,3),weekLines(eightText).slice(1,4),'F5: past weeks keep their dates and errors across the week boundary')
@@ -629,6 +725,9 @@ try {
       prior:0,weeksWithSamples:0,
     },'F5 after rollback: only decisions after the rollback count; old follow-ups are not carried over')
     const revertedText=await describe()
+    assertCoverage(reverted, covExpected(midMondays,
+      {0:[4,0,4,4],1:[1,0,1,1],2:[1,0,1,1],3:[1,0,1,1],4:[1,0,1,1],5:[1,0,1,1],6:[1,0,1,1]}, [36,32,4,4]),
+      revertedText, 'F5 after rollback: retained coverage still exists even though post-change follow-up count is zero')
     assert.match(revertedText,/^变更后暂无新的有效结果。$/m)
     assert.equal(weekLines(revertedText).length,0)
     assert.doesNotMatch(revertedText,/0\.000000|null/)
@@ -689,6 +788,9 @@ try {
     assert.deepEqual(eBase.followUpWeeks.weeks[6],{monday:'2026-11-23',current:false,phase:'change',n:0,decisionDays:0,symbols:0,before:null,after:null})
     assert.deepEqual(eBase.followUpWeeks.weeks[7],{monday:'2026-11-30',current:true,phase:'after',n:1,decisionDays:1,symbols:1,...F5_LOSS})
     const eText=await describe()
+    assertCoverage(eBase, covExpected(
+      ['2026-10-12','2026-10-19','2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30'],
+      {7:[1,0,1,0]}, [30,21,9,9]), eText, 'F5 cell B: current-week sample coexists with earlier overlapping holdout')
     assert.match(eText,/^决策周 2026-11-30：1 个回合来自 1 个决策日、1 个标的，预测误差 0\.860256 → 0\.808201，变好（本周未完）。$/m)
     assert.match(eText,/^这些非空周中没有变差周。$/m)
     assert.match(eText,/^变更周范围：最近一次变更所在周为 2026-11-23（北京时间周一 00:00 至下周一 00:00）/m)
@@ -795,6 +897,9 @@ try {
       prior:2,weeksWithSamples:0,
     },'F5 only earlier: overall follow-ups exist, but all eight displayed weeks are empty and two are earlier')
     const earlierText=await describe()
+    assertCoverage(earlier, covExpected(
+      ['2026-11-30','2026-12-07','2026-12-14','2026-12-21','2026-12-28','2027-01-04','2027-01-11','2027-01-18'],
+      {}, [32,22,10,8]), earlierText, 'F5 only earlier: empty displayed weeks still retain prior training and holdout buckets')
     assert.deepEqual(readFileSync(dbP),dbPBefore,'F5 only earlier: reads must not write trial storage')
     assert.deepEqual(readFileSync(paperFileP),paperPBefore,'F5 only earlier: reads must not write the simulated ledger')
     assert.equal(weekLines(earlierText).length,0,'F5 only earlier: no empty week may be listed as a row')
@@ -855,6 +960,8 @@ try {
       prior:0,weeksWithSamples:1,
     },'F5 cross-week first read: the open decision is unfinished and the past week shows one closed round')
     assert.deepEqual(tFirst.followUpWeeks.weeks[7],{monday:'2026-12-07',current:true,phase:'after',n:0,decisionDays:0,symbols:0,before:null,after:null})
+    assertCoverage(tFirst, covExpected(tMondays,{6:[1,0,1,0]},[30,21,9,9]),
+      tFirstText, 'F5 cross-week first read: open decision is outside coverage; one closed reserved round is in the prior week')
     assert.match(tFirstText,/^决策周 2026-11-30：1 个回合来自 1 个决策日、1 个标的，预测误差 0\.005256 → 0\.010201，变差。$/m)
     assert.match(tFirstText,/^变差周：2026-11-30。$/m)
     assert.match(tFirstText,/^以上 1 个非空周共 1 个回合；另有 0 个更早的变更后回合在这八周之前，仍计入总对照。$/m)
@@ -885,6 +992,8 @@ try {
     },'F5 cross-week sale: the already-shown past week is recomputed from two rounds, not frozen')
     assert.deepEqual(tSecond.followUpWeeks.weeks[7],{monday:'2026-12-07',current:true,phase:'after',n:0,decisionDays:0,symbols:0,before:null,after:null},
       'F5 cross-week sale: selling in the new week does not create a new-week round; it belongs to the decision week')
+    assertCoverage(tSecond, covExpected(tMondays,{6:[2,0,2,0]},[30,22,8,8]),
+      tSecondText, 'F5 cross-week sale: the newly closed decision joins its decision week and shifts the global split')
     assert.notDeepEqual(tSecond.followUpWeeks.weeks[6],tFirst.followUpWeeks.weeks[6],
       'F5 cross-week sale: the past week changes after a decision from that week settles in a later week')
     assert.match(tSecondText,/^决策周 2026-11-30：2 个回合来自 2 个决策日、1 个标的，预测误差 0\.432756 → 0\.409201，变好。$/m)
@@ -913,6 +1022,8 @@ try {
     const tTieText=await describe()
     const tTieMondays=['2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14']
     const tTiePhases=['before','before','before','before','change','after','after','after']
+    assertCoverage(tTie, covExpected(tTieMondays,{5:[2,0,2,0],7:[1,0,1,0]},[30,23,7,7]),
+      tTieText, 'F5 tie week: coverage follows decision weeks and the same global buckets')
     assert.equal(tTie.generation,1)
     assert.equal(tTie.samples,33)
     assert.deepEqual(tTie.followUp,{n:3,before:0.371838,after:0.356134})
@@ -951,6 +1062,9 @@ try {
     await close()
     const tag = `s5-${change}`, cellPaper = join(home(),`s5-paper-${tag}.json`), cellModel = join(home(),`s5-model-${tag}.json`)
     const dbPath = cellModel + '.paper-trial.sqlite'
+    const s5Coverage = covExpected(
+      ['2026-10-26','2026-11-02','2026-11-09','2026-11-16','2026-11-23','2026-11-30','2026-12-07','2026-12-14'],
+      {6:[500,350,150,0]}, [0,0,0,0])
     fixtureTime = bjTime('2026-11-29T12:00:00.000')
     writeFileSync(cellPaper, JSON.stringify(trialLedger().state))
     app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
@@ -978,6 +1092,7 @@ try {
     assert.equal(first.code,change==='apply' ? 'READY' : 'NO_IMPROVEMENT',`${tag}: S2 is ready and S1 is not an improvement`)
     assert.equal(change === 'apply' ? first.canApply : first.canRevert,true,`${tag}: preview must offer ${change}`)
     assert.equal(typeof first.token,'string',`${tag}: preview issues an approval credential`)
+    assertCoverage(first,s5Coverage,undefined,`${tag}: first preview derives coverage from the same retained samples`)
     const { token, expiresAt, ...publicView } = first
     assert.ok(token && expiresAt,`${tag}: preview carries credential metadata`)
     const saved = existsSync(dbPath) ? readFileSync(dbPath) : null
@@ -1007,6 +1122,7 @@ try {
     assert.equal(second.generation,generation,`${tag}: a fresh preview is still available after restoration`)
     assert.equal(typeof second.token,'string',`${tag}: a fresh preview issues a new credential`)
     assert.equal(second.code,first.code,`${tag}: restored ledger reproduces the original conclusion`)
+    assertCoverage(second,s5Coverage,undefined,`${tag}: restored ledger reproduces the same coverage`)
     const fresh = vote(second.token,change)
     writeFileSync(cellPaper,JSON.stringify(swapped))
     const direct = await post(fresh)
@@ -1030,12 +1146,16 @@ try {
     app = await boot({...config, paperFile:cellPaper, learningFile:cellModel})
     const reorderedPanel = await ok(read)
     assert.deepEqual(reorderedPanel,{...publicView,readOnly:false},`${tag}: restart on reordered raw ledger keeps the same panel report`)
+    assertCoverage(reorderedPanel,s5Coverage,undefined,`${tag}: reordered restart panel recomputes the same coverage`)
     assert.equal('token' in reorderedPanel,false,`${tag}: ordinary reordered panel read leaks no credential`)
-    assert.deepEqual(await observe(),publicView,`${tag}: restart on reordered raw ledger keeps the same tool report`)
+    const reorderedTool = await observe()
+    assert.deepEqual(reorderedTool,publicView,`${tag}: restart on reordered raw ledger keeps the same tool report`)
+    assertCoverage(reorderedTool,s5Coverage,undefined,`${tag}: reordered restart tool recomputes the same coverage`)
     const restarted = await ok(preview)
     const { token: restartToken, expiresAt: restartExpiresAt, ...restartPublic } = restarted
     assert.ok(restartToken && restartExpiresAt,`${tag}: reordered restart can still preview its action`)
     assert.deepEqual(restartPublic,publicView,`${tag}: reordered restart preview has the same public fields`)
+    assertCoverage(restarted,s5Coverage,undefined,`${tag}: reordered restart preview retains the same coverage`)
     assert.equal(restartPublic.generation,generation)
     assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: reordered restart does not change trading learning state`)
     // Positive control on the unchanged original ledger: one confirmation is
@@ -1047,6 +1167,7 @@ try {
     const control = await ok(preview)
     assert.equal(control.generation,generation,`${tag}: unchanged control is still generation 1`)
     assert.equal(control.code,first.code,`${tag}: unchanged control keeps the original conclusion`)
+    assertCoverage(control,s5Coverage,undefined,`${tag}: unchanged control preview keeps the same coverage`)
     const controlVote = vote(control.token,change)
     const accepted = await post(controlVote)
     assert.equal(accepted.status,200,`${tag}: unchanged original ledger accepts the ${change} once`)
@@ -1064,7 +1185,106 @@ try {
     assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0,`${tag}: positive control performs no broker order write`)
     await close()
   }
+
+  // V6: a Sunday preview followed by a Monday read keeps the original
+  // authorization across the week boundary. Just inside the 120s window both
+  // operations commit once; at the exact expiry the original credential is a
+  // 409 stale approval, and its same-time replay is 400 with no second write.
+  for (const change of ['apply','revert']) for (const boundary of ['before','expired']) {
+    await close()
+    const tag=`v6-${change}-${boundary}`
+    const cellPaper=join(home(),`v6-paper-${tag}.json`), cellModel=join(home(),`v6-model-${tag}.json`)
+    const dbPath=cellModel+'.paper-trial.sqlite'
+    writeFileSync(cellPaper,JSON.stringify(trialLedger().state))
+    fixtureTime=bjTime('2026-12-20T12:00:00.000')
+    app=await boot({...config,paperFile:cellPaper,learningFile:cellModel})
+    let generation=0
+    if (change==='revert') {
+      const seed=await ok(preview)
+      assert.equal(seed.canApply,true,`${tag}: fixture offers the initial apply`)
+      assert.equal((await ok(vote(seed.token,'apply'))).generation,1,`${tag}: fixture commits generation 1 before revert`)
+      generation=1
+    }
+    fixtureTime=bjTime('2026-12-20T23:59:30.000')
+    const beforeLearning=await observe('learning')
+    const beforeDb=existsSync(dbPath)?readFileSync(dbPath):null
+    const beforePaper=readFileSync(cellPaper)
+    const view=await ok(preview)
+    assert.equal(view.generation,generation,`${tag}: preview starts on the expected generation`)
+    assert.equal(change==='apply'?view.canApply:view.canRevert,true,`${tag}: Sunday preview offers ${change}`)
+    const {token,expiresAt}=view
+    assert.ok(token && expiresAt===fixtureTime+120000,`${tag}: preview starts a fresh 120s window`)
+    assert.deepEqual(existsSync(dbPath)?readFileSync(dbPath):null,beforeDb,`${tag}: preview leaves trial storage unchanged`)
+    // Monday 00:00:00 is 30s after the Sunday preview and moves the week window.
+    fixtureTime=bjTime('2026-12-21T00:00:00.000')
+    const weekRead=await ok(read)
+    assert.equal(weekRead.generation,generation,`${tag}: cross-week read keeps the generation`)
+    assert.equal('token' in weekRead,false,`${tag}: cross-week read exposes no credential`)
+    assert.equal(weekRead.sampleCoverage.weeks[7].monday,'2026-12-21',`${tag}: cross-week read slides the current week to Monday`)
+    assert.deepEqual(existsSync(dbPath)?readFileSync(dbPath):null,beforeDb,`${tag}: cross-week read leaves trial storage unchanged`)
+    assert.deepEqual(readFileSync(cellPaper),beforePaper,`${tag}: cross-week read leaves the simulated ledger unchanged`)
+    fixtureTime=boundary==='before'?expiresAt-1:expiresAt
+    if (boundary==='before') {
+      const edge=await observe()
+      assert.equal(edge.generation,generation,`${tag}: 119999ms read keeps the generation`)
+      assert.equal('token' in edge,false,`${tag}: 119999ms read exposes no credential`)
+    }
+    const submitted=await post(vote(token,change))
+    if (boundary==='before') {
+      assert.equal(submitted.status,200,`${tag}: 119999ms after preview the ${change} commits`)
+      assert.equal(submitted.json.data.generation,generation+1,`${tag}: 119999ms commit advances exactly one generation`)
+      assert.equal(submitted.json.data.change,change,`${tag}: 119999ms commit records ${change}`)
+      assert.ok(existsSync(dbPath),`${tag}: 119999ms commit persists trial storage`)
+      const afterDb=readFileSync(dbPath)
+      if(beforeDb) assert.notDeepEqual(afterDb,beforeDb,`${tag}: 119999ms commit changes trial storage`)
+      const replay=await post(vote(token,change))
+      assert.equal(replay.status,400,`${tag}: replay of the 119999ms commit is rejected`)
+      assert.equal(replay.json.error.code,'TRIAL_CONFIRM',`${tag}: replay of the 119999ms commit is TRIAL_CONFIRM`)
+      const after=await observe()
+      assert.equal(after.generation,generation+1,`${tag}: replay does not add a generation`)
+      assert.equal('token' in after,false,`${tag}: ordinary read after commit exposes no credential`)
+      assert.deepEqual(readFileSync(dbPath),afterDb,`${tag}: replay leaves committed trial storage unchanged`)
+      assert.deepEqual(readFileSync(cellPaper),beforePaper,`${tag}: commit and replay leave simulated orders unchanged`)
+    } else {
+      assert.equal(submitted.status,409,`${tag}: direct confirm at 120000ms sees a stale window`)
+      assert.equal(submitted.json.error.code,'TRIAL_CHANGED',`${tag}: 120000ms submission is TRIAL_CHANGED`)
+      const beforeReplay=existsSync(dbPath)?readFileSync(dbPath):null
+      assert.deepEqual(beforeReplay,beforeDb,`${tag}: expired submit leaves trial storage unchanged`)
+      const replay=await post(vote(token,change))
+      assert.equal(replay.status,400,`${tag}: replay of the expired credential is rejected`)
+      assert.equal(replay.json.error.code,'TRIAL_CONFIRM',`${tag}: expired replay is TRIAL_CONFIRM`)
+      const after=await observe()
+      assert.equal(after.generation,generation,`${tag}: expired submit and replay add no generation`)
+      assert.equal('token' in after,false,`${tag}: read after expiry exposes no credential`)
+      assert.deepEqual(existsSync(dbPath)?readFileSync(dbPath):null,beforeDb,`${tag}: expired submit and replay leave trial storage unchanged`)
+      assert.deepEqual(readFileSync(cellPaper),beforePaper,`${tag}: expired submit and replay leave simulated orders unchanged`)
+    }
+    assert.deepEqual(await observe('learning'),beforeLearning,`${tag}: trial outcome leaves trading learning state unchanged`)
+    assert.equal(fake.state.submitted.length+fake.state.cancelled.length,0,`${tag}: no broker order write`)
+    await close()
+  }
+
+  // V5: paper mode without the locked paperOnly restriction cannot expose the
+  // trial through the tool, HTTP read/preview/confirm or panel snapshot.
+  {
+    await close()
+    const unlockedPaper=join(home(),'v5-unlocked-paper.json'), unlockedModel=join(home(),'v5-unlocked-model.json')
+    writeFileSync(unlockedPaper,ledger)
+    fixtureTime=bjTime('2026-12-18T12:00:00.000')
+    app=await boot({...config,paperOnly:false,paperFile:unlockedPaper,learningFile:unlockedModel})
+    await assert.rejects(()=>observe(),/仅支持锁定实盘的本地模拟评分试用/,'paperOnly:false: trial tool must reject observation')
+    for (const [label,body,code] of [['read',read,'TRIAL_SCOPE'],['preview',preview,'TEAM_PAPER_ONLY'],['confirm',vote('unused'),'TEAM_PAPER_ONLY']]) {
+      const refused=await post(body)
+      assert.equal(refused.status,409,`paperOnly:false: ${label} must be rejected`)
+      assert.equal(refused.json.error.code,code,`paperOnly:false: ${label} is ${code}`)
+    }
+    const unlockedSnapshot=(await app.call(route+'snapshot')).json.data
+    assert.equal(unlockedSnapshot.paperTrialAvailable,false,'paperOnly:false: snapshot hides trial availability')
+    assert(!existsSync(unlockedModel+'.paper-trial.sqlite'),'paperOnly:false: refusals create no trial storage')
+    assert.equal(readFileSync(unlockedPaper,'utf8'),ledger,'paperOnly:false: refusals leave the simulated ledger unchanged')
+    await close()
+  }
   await close()
   assert.equal(fake.state.submitted.length + fake.state.cancelled.length,0)
-  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged; F5 weekly follow-up tool/panel/preview agree on eight weeks, only-empty and only-earlier cases, Chinese text names every non-empty Monday with direction and both worse weeks, cross-week consistent reads keep the original revert credential, expiry/mode fences write nothing, rollback reverses follow-ups, replays 400 and simulated orders unchanged; S5 seeded S1/S2 direct disk swaps are LEDGER/refused, restored old tickets are 400/409, fresh restart on reordered ledger keeps the same panel/tool report, unchanged control applies/reverts once 200 then replay 400 without broker or learning writes')
+  console.log('PASS: local trial operator-only, disk drift and 120s expiry stop apply and revert, no clock or restart revival, redaction, one commit, mode fence, restart and rollback; 15 flat + 15 unverified excluded, no token; T4 panel/tool × apply/revert read failure invalidates each old confirmation after restore; T5 consistent reads keep fresh credential, old/new/replay 400/200/400 with one generation after restart, no privilege gain; trading scores and orders unchanged; F5 weekly follow-up tool/panel/preview agree on eight weeks, only-empty and only-earlier cases, Chinese text names every non-empty Monday with direction and both worse weeks, cross-week consistent reads keep the original revert credential, expiry/mode fences write nothing, rollback reverses follow-ups, replays 400 and simulated orders unchanged; S5 seeded S1/S2 direct disk swaps are LEDGER/refused, restored old tickets are 400/409, fresh restart on reordered ledger keeps the same panel/tool report, unchanged control applies/reverts once 200 then replay 400 without broker or learning writes; V6 both actions commit once at 119999ms after a cross-week read and fail closed at 120000ms with unchanged storage on deny/replay; V5 paperOnly:false rejects tool/panel with no storage write; unavailable ledger text/JSON carry no coverage')
 } finally { Date.now=wall; await close(); fake.restore(); cleanup() }
