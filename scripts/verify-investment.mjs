@@ -13,7 +13,8 @@ const checks = {
   A02:['unit/research-native-adapter','unit/research-native-worker','unit/research-native-bootstrap',
     'unit/research-runtime','unit/research-identity','unit/research-wire-v2','unit/research-windows-sdk-pipes',
     'unit/research-job-tree','unit/research-windows-pins','desktop/research-runtime-quadrants.test'],
-  A03:['unit/knowledge-references','unit/research-drafts','unit/timed-research'],
+  A03:['unit/knowledge-references','unit/research-drafts','unit/timed-research',
+    'unit/research-claim-atomic','unit/research-claim-keys','unit/research-claim-clocks','unit/research-claim-faults'],
   A04:['unit/broker-credentials','unit/agent-paper-pairing-tool','unit/agent-paper-binding','unit/agent-paper-confirmation','unit/agent-paper-approval','unit/agent-paper-management','unit/reconcile','unit/reconcile-gate','unit/snapshot-reconcile',
     'unit/live-sync','unit/live-journal','unit/sdk','unit/tool-status','unit/tool-orders','unit/tool-cancel-order','unit/tickets','blackbox/account-switch',
     'blackbox/local-paper-operator','blackbox/broker-paper-operator','blackbox/submit-crash'],
@@ -24,7 +25,7 @@ const checks = {
   A07:['unit/team-diagnosis','unit/observe','blackbox/timed-research'],
   B01:['unit/simulation-watch','unit/watch-history','unit/check-paper-watch','blackbox/simulator-observe'],
   B02:['unit/paper-period-report','unit/paper-fill-days','unit/paper','unit/fill-model','unit/reconcile-paper-week'],
-  B03:['unit/team-runtime','blackbox/paper-team-continuity'],
+  B03:['unit/team-runtime','blackbox/paper-team-continuity','blackbox/research-claim-host'],
   C01:['unit/paper-evaluation','unit/paper-cycle-fees','unit/tool-performance','unit/performance-report'],
   C02:['unit/paper-team-attribution','unit/team-learning','blackbox/team-paper-operator'],
   C03:['unit/forecast-review','unit/outlook-report','unit/tool-outlook','unit/outlook','unit/confidence-eval','blackbox/forecast-review'],
@@ -32,6 +33,7 @@ const checks = {
   D02:['unit/paper-trial','blackbox/paper-trial'],
 }
 const commands = Object.entries(checks).flatMap(([id,files]) => files.map(file=>[id,`test/${file}.mjs`]))
+for (const setup of ['fresh','existing']) commands.push(['B03',`test/blackbox/research-claim-race.mjs ${setup}`])
 for (const name of ['test/architecture.mjs','test/exposure.mjs','scripts/check-schema.mjs','scripts/gen-tool-docs.mjs --check','scripts/build-ui.mjs --check']) {
   commands.push(['基础',name])
 }
